@@ -1,0 +1,46 @@
+name: Rolling Adler-32 laboratory checks
+
+on:
+  push:
+    branches: [rolling-adler32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-adler32-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "~1.26.0"
+          cache: true
+          check-latest: true
+      - name: Generate protobuf with repository configuration
+        run: |
+          go install github.com/bufbuild/buf/cmd/buf@v1.61.0
+          "$(go env GOPATH)/bin/buf" generate
+          git diff --stat -- internal/gen
+          sha256sum internal/gen/bep/bep.pb.go
+          base64 -w 4096 internal/gen/bep/bep.pb.go | sed 's/^/ADLER_PROTO:/'
+      - name: Archive generated protobuf
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rolling-adler32-generated
+          path: internal/gen/bep/bep.pb.go
+          if-no-files-found: error
+      - name: Check Go formatting
+        run: |
+          git diff --name-only 1b69230710f543435f5273eca6d05992b63a444a -- '*.go' | xargs -r gofmt -l | tee /tmp/rolling-gofmt.txt
+          test ! -s /tmp/rolling-gofmt.txt
+      - name: Test protocol, scanner, SQLite, model and configuration
+        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config
+      - name: Check concurrent puller state
+        run: go test -race -count=1 -timeout=5m ./lib/model -run 'Test.*(WeakHash|SharedPullerState|Shifted)'

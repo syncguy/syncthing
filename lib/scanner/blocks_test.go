@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"hash/adler32"
 	mrand "math/rand"
 	"testing"
 )
@@ -136,6 +137,32 @@ func BenchmarkValidate(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for _, b := range blocks {
 			Validate(b.data, b.hash[:])
+		}
+	}
+}
+
+func TestBlocksWithWeakHash(t *testing.T) {
+	for _, test := range blocksTestData {
+		strong, err := Blocks(context.Background(), bytes.NewReader(test.data), test.blocksize, int64(len(test.data)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		both, err := blocksWithWeakHash(context.Background(), bytes.NewReader(test.data), test.blocksize, int64(len(test.data)), nil, true)
+		if err != nil || len(strong) != len(both) {
+			t.Fatalf("block lists: %v", err)
+		}
+		for i, b := range both {
+			if !bytes.Equal(b.Hash, strong[i].Hash) || b.Offset != strong[i].Offset || b.Size != strong[i].Size || strong[i].WeakHash != 0 || strong[i].WeakHashLocal {
+				t.Fatalf("strong block identity changed: %v", b)
+			}
+			if b.Size > 0 {
+				want := adler32.Checksum(test.data[b.Offset : b.Offset+int64(b.Size)])
+				if !b.WeakHashLocal || b.WeakHash != want {
+					t.Fatalf("weak hash: got %x, want %x", b.WeakHash, want)
+				}
+			} else if b.WeakHash != 0 || b.WeakHashLocal {
+				t.Fatal("empty file has a weak hash")
+			}
 		}
 	}
 }

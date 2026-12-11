@@ -395,3 +395,46 @@ func TestRemoteSequence(t *testing.T) {
 		t.Error("bad seqs")
 	}
 }
+
+func TestWeakHashBlockListEnrichment(t *testing.T) {
+	sdb, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sdb.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	file := genFile("weak", 2, 0)
+	update := func(value uint32, computed bool) {
+		t.Helper()
+		file.Blocks[0].WeakHash = value
+		file.Blocks[0].WeakHashLocal = computed
+		if err := sdb.Update(folderID, protocol.LocalDeviceID, []protocol.FileInfo{file}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want uint32) {
+		t.Helper()
+		got, ok, err := sdb.GetDeviceFile(folderID, protocol.LocalDeviceID, file.Name)
+		if err != nil || !ok || len(got.Blocks) == 0 {
+			t.Fatalf("get file: %v, %v", ok, err)
+		}
+		if got.Blocks[0].WeakHash != want || got.Blocks[0].WeakHashLocal {
+			t.Fatalf("weak hash: got %x, want %x", got.Blocks[0].WeakHash, want)
+		}
+	}
+	update(0, false)
+	check(0)
+	update(123, false)
+	check(123)
+	update(456, false)
+	check(123)
+	update(0, false)
+	check(123)
+	update(456, true)
+	check(456)
+	update(0, true)
+	check(0)
+}

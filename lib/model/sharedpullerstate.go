@@ -9,7 +9,9 @@ package model
 import (
 	"encoding/binary"
 	"fmt"
+	"hash/adler32"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +40,7 @@ type sharedPullerState struct {
 	sparse        bool
 	created       time.Time
 	fsync         bool
+	collectWeak   bool
 
 	// Mutable, must be locked for access
 	err              error           // The first error we hit
@@ -51,6 +54,8 @@ type sharedPullerState struct {
 	closed           bool            // True if the file has been finalClosed.
 	available        []int           // Indexes of the blocks that are available in the temporary file
 	availableUpdated time.Time       // Time when list of available blocks was last updated
+	weakHashes       []uint32        // locally computed Adler-32 values
+	weakComputed     []bool          // distinguishes absent from computed zero
 	mut              sync.RWMutex    // Protects the above
 }
 
@@ -258,6 +263,53 @@ func (s *sharedPullerState) failed() error {
 	s.mut.RUnlock()
 
 	return err
+}
+
+// rememberWeak is called only after SHA verification and successful writing of buf.
+func (s *sharedPullerState) rememberWeak(block protocol.BlockInfo, buf []byte) {
+	if s.collectWeak && block.Size > 0 && len(buf) == block.Size {
+		s.rememberWeakValue(block, adler32.Checksum(buf))
+	}
+}
+
+func (s *sharedPullerState) rememberWeakZero(block protocol.BlockInfo) {
+	if s.collectWeak && block.IsEmpty() {
+		s.rememberWeakValue(block, uint32(block.Size%65521)<<16|1)
+	}
+}
+
+// The completion counters are decremented only after recording the value.
+func (s *sharedPullerState) rememberWeakValue(block protocol.BlockInfo, value uint32) {
+	idx := int(block.Offset / int64(s.file.BlockSize()))
+	if idx < 0 || idx >= len(s.weakHashes) {
+		return
+	}
+	target := s.file.Blocks[idx]
+	if target.Offset != block.Offset || target.Size != block.Size || !slices.Equal(target.Hash, block.Hash) {
+		return
+	}
+	s.mut.Lock()
+	s.weakHashes[idx] = value
+	s.weakComputed[idx] = true
+	s.mut.Unlock()
+}
+
+// finishedFile is used after successful finalClose, never to publish partial files.
+func (s *sharedPullerState) finishedFile() protocol.FileInfo {
+	if !s.collectWeak {
+		return s.file
+	}
+	s.mut.RLock()
+	defer s.mut.RUnlock()
+	file := s.file
+	file.Blocks = slices.Clone(file.Blocks)
+	for i := range file.Blocks {
+		if s.weakComputed[i] {
+			file.Blocks[i].WeakHash = s.weakHashes[i]
+			file.Blocks[i].WeakHashLocal = true
+		}
+	}
+	return file
 }
 
 func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {

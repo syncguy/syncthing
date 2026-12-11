@@ -1164,6 +1164,10 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 
 	tempName := fs.TempName(file.Name)
 
+	collectWeak := f.WeakHashEnabled(file.Size)
+	if collectWeak {
+		file.Blocks = slices.Clone(file.Blocks)
+	}
 	populateOffsets(file.Blocks)
 
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
@@ -1193,6 +1197,11 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	})
 
 	s := newSharedPullerState(file, f.mtimefs, f.folderID, tempName, blocks, reused, f.IgnorePerms || file.NoPermissions, hasCurFile, curFile, !f.DisableSparseFiles, !f.DisableFsync)
+	if collectWeak {
+		s.collectWeak = true
+		s.weakHashes = make([]uint32, len(file.Blocks))
+		s.weakComputed = make([]bool, len(file.Blocks))
+	}
 
 	f.sl.DebugContext(ctx, "Handling file", slogutil.FilePath(file.Name), "blocksToCopy", len(blocks), "reused", len(reused))
 
@@ -1209,12 +1218,16 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int) {
 	// Check for an old temporary file which might have some blocks we could
 	// reuse.
-	tempBlocks, err := scanner.HashFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil)
+	var minWeakSize int64
+	if f.WeakHashEnabled(file.Size) {
+		minWeakSize = f.WeakHashMinSizeMiB
+	}
+	tempBlocks, err := scanner.HashFileWithWeakHash(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil, minWeakSize)
 	if err != nil {
 		var caseErr *fs.CaseConflictError
 		if errors.As(err, &caseErr) {
 			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr == nil {
-				tempBlocks, err = scanner.HashFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil)
+				tempBlocks, err = scanner.HashFileWithWeakHash(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil, minWeakSize)
 			}
 		}
 	}
@@ -1239,6 +1252,13 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 			blocks = append(blocks, block)
 		} else {
 			reused = append(reused, i)
+			if minWeakSize > 0 && i < len(tempBlocks) {
+				temp := tempBlocks[i]
+				if temp.WeakHashLocal && temp.Offset == block.Offset && temp.Size == block.Size && bytes.Equal(temp.Hash, block.Hash) {
+					file.Blocks[i].WeakHash = temp.WeakHash
+					file.Blocks[i].WeakHashLocal = true
+				}
+			}
 		}
 	}
 
@@ -1407,6 +1427,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 				// Pretend we copied it.
 				state.skippedSparseBlock(block.Size)
+				state.rememberWeakZero(block)
 				state.copyDone(block)
 				continue
 			}
@@ -1553,6 +1574,11 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 		state.fail(fmt.Errorf("dst write: %w", err))
 		return false
 	}
+	// CopyRange may read the source again; only the buffered path can attest
+	// that the same verified bytes were written.
+	if f.CopyRangeMethod == config.CopyRangeMethodStandard {
+		state.rememberWeak(block, buf)
+	}
 	return true
 }
 
@@ -1631,6 +1657,7 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
+			state.rememberWeakZero(state.block)
 			state.pullDone(state.block)
 		}
 		out <- state.sharedPullerState
@@ -1695,6 +1722,7 @@ loop:
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
+			state.rememberWeak(state.block, buf)
 			state.pullDone(state.block)
 		}
 		break
@@ -1764,7 +1792,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 			f.queue.Done(state.file.Name)
 
 			if err == nil {
-				err = f.performFinish(state.file, state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan)
+				err = f.performFinish(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan)
 			}
 
 			if err != nil {

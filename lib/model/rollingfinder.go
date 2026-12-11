@@ -66,11 +66,14 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	// path before and after the scan and each candidate read. SHA verification
 	// of the actual write buffer remains mandatory even with these checks.
 	name := state.curFile.Name
-	before, err := f.mtimefs.Lstat(name)
+	// Physical metadata is needed here; virtual mtime wrappers can obscure
+	// identity checks and change the apparent timestamp.
+	ffs := f.Filesystem()
+	before, err := ffs.Lstat(name)
 	if err != nil || !before.IsRegular() || before.Size() < int64(state.file.BlockSize()) {
 		return blocks
 	}
-	fd, err := f.mtimefs.Open(name)
+	fd, err := ffs.Open(name)
 	if err != nil {
 		return blocks
 	}
@@ -80,9 +83,9 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		if err != nil || !current.IsRegular() || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
 			return false
 		}
-		path, err := f.mtimefs.Lstat(name)
+		path, err := ffs.Lstat(name)
 		return err == nil && path.IsRegular() && path.Size() == before.Size() &&
-			path.ModTime().Equal(before.ModTime()) && f.mtimefs.SameFile(before, current) && f.mtimefs.SameFile(before, path)
+			path.ModTime().Equal(before.ModTime()) && ffs.SameFile(before, current) && ffs.SameFile(before, path)
 	}
 	if !stable() {
 		return blocks

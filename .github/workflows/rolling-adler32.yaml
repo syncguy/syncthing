@@ -41,7 +41,10 @@ jobs:
       - name: Check Go formatting
         run: |
           git diff --name-only 1b69230710f543435f5273eca6d05992b63a444a -- '*.go' | xargs -r gofmt -l | tee /tmp/rolling-gofmt.txt
-          test ! -s /tmp/rolling-gofmt.txt
+          if test -s /tmp/rolling-gofmt.txt; then
+            xargs -r gofmt -d < /tmp/rolling-gofmt.txt
+            exit 1
+          fi
       - name: Test protocol, scanner, SQLite, model and configuration
         run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash
       - name: Check concurrent puller state
@@ -49,3 +52,4 @@ jobs:
         run: |
           go test -race -count=1 -timeout=5m -v ./lib/model -run '^Test(WeakHashPullerState|RollingFinder)' | tee /tmp/rolling-race.txt
           grep -q '^--- PASS: TestWeakHashPullerStateConcurrent' /tmp/rolling-race.txt
+          grep -q '^--- PASS: TestRollingFinderCopier' /tmp/rolling-race.txt

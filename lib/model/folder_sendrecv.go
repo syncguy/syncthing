@@ -1483,9 +1483,6 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				state.fail(ctx.Err())
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			state.fail(err)
-		}
 		// If there are no blocks to pull/copy, we still need the temporary file in place.
 		if len(state.blocks) == 0 {
 			_, err := state.tempFile()

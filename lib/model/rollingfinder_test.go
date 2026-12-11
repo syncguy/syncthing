@@ -155,6 +155,7 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	old.BlocksHash = protocol.BlocksHash(old.Blocks)
 	_, f := setupSendReceiveFolder(t, old)
 	f.WeakHashMinSizeMiB = 1
+	f.blockPullReorderer = inOrderBlockPullReorderer{}
 	writeFile(t, f.Filesystem(), old.Name, oldData)
 
 	target := old
@@ -174,7 +175,7 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	}
 	state := <-in
 	defer cleanupSharedPullerState(state.sharedPullerState)
-	if len(state.blocks) != 9 {
+	if len(state.blocks) != 9 || state.blocks[8].Size != 17 {
 		t.Fatalf("expected eight eligible blocks and one tail, got %d", len(state.blocks))
 	}
 	// The ordinary copier has already handed the short tail to the puller.
@@ -184,9 +185,12 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	started := make(chan struct{})
 	failed := make(chan struct{})
 	go func() {
-		<-started
-		state.fail(wantErr)
-		close(failed)
+		select {
+		case <-started:
+			state.fail(wantErr)
+			close(failed)
+		case <-t.Context().Done():
+		}
 	}()
 
 	reads := 0

@@ -1,0 +1,102 @@
+name: Rolling Adler-32 SQLite GC qualification
+
+on:
+  push:
+    branches: [rolling-adler32]
+    paths:
+      - '.github/workflows/rolling-db-gc.yaml'
+      - '.github/scripts/rolling-db-gc_test.go'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-db-gc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sqlite-gc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODIFIED_SHA: 8a9940d0a5f24a37e0746bc0aa2af81d8c965690
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+          check-latest: true
+      - name: Verify exact production source and test-only delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rolling-db-reports"
+          git merge-base --is-ancestor "$MODIFIED_SHA" "$GITHUB_SHA"
+          git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA" | tee "$RUNNER_TEMP/rolling-db-reports/delta.txt"
+          python3 - <<'PY'
+          import os, pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"rolling-db-reports"/"delta.txt"
+          allowed={
+              ".github/workflows/rolling-integration.yaml",
+              ".github/workflows/rolling-qualification.yaml",
+              ".github/workflows/rolling-active-off.yaml",
+              ".github/workflows/rolling-db-gc.yaml",
+              ".github/scripts/rolling-integration.py",
+              ".github/scripts/rolling-rollback-unique.py",
+              ".github/scripts/rolling-qualification_test.go",
+              ".github/scripts/rolling-active-off.py",
+              ".github/scripts/rolling-active-off-gate.go",
+              ".github/scripts/rolling-db-gc_test.go",
+          }
+          assert set(p.read_text().splitlines()) == allowed, p.read_text()
+          PY
+          git worktree add --detach "$RUNNER_TEMP/rolling-db-source" "$MODIFIED_SHA"
+          cd "$RUNNER_TEMP/rolling-db-source"
+          test "$(git rev-parse HEAD)" = "$MODIFIED_SHA"
+          go version | tee "$RUNNER_TEMP/rolling-db-reports/go-version.txt"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/rolling-db-reports/source.txt"
+          cp "$GITHUB_WORKSPACE/.github/scripts/rolling-db-gc_test.go" internal/db/sqlite/rolling_db_gc_test.go
+          gofmt -w internal/db/sqlite/rolling_db_gc_test.go
+          git diff --exit-code
+          cp internal/db/sqlite/rolling_db_gc_test.go "$RUNNER_TEMP/rolling-db-reports/test.go.txt"
+      - name: Shared blocklist and GC on pure Go SQLite
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rolling-db-source"
+          go test -p 2 -count=3 -v -timeout 5m -run '^TestRollingDBSharedUpdateGC$' ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/rolling-db-reports/pure-go.log"
+          test "$(grep -c '^--- PASS: TestRollingDBSharedUpdateGC (' "$RUNNER_TEMP/rolling-db-reports/pure-go.log")" -eq 3
+          for marker in 'shared blocklist: 8 concurrent' 'delete/reinsert: collected' 'SQLite integrity_check=ok'; do
+            test "$(grep -cF "$marker" "$RUNNER_TEMP/rolling-db-reports/pure-go.log")" -eq 3
+          done
+      - name: Shared blocklist and GC under race detector
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rolling-db-source"
+          go test -p 2 -race -count=5 -v -timeout 6m -run '^TestRollingDBSharedUpdateGC$' ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/rolling-db-reports/race.log"
+          test "$(grep -c '^--- PASS: TestRollingDBSharedUpdateGC (' "$RUNNER_TEMP/rolling-db-reports/race.log")" -eq 5
+          for marker in 'shared blocklist: 8 concurrent' 'delete/reinsert: collected' 'SQLite integrity_check=ok'; do
+            test "$(grep -cF "$marker" "$RUNNER_TEMP/rolling-db-reports/race.log")" -eq 5
+          done
+          echo 'FINAL: SQLite GC 3/3 pure Go + 5/5 race PASS' | tee "$RUNNER_TEMP/rolling-db-reports/result.txt"
+      - name: Preserve reports even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-db-gc-${{ github.sha }}
+          path: ${{ runner.temp }}/rolling-db-reports/
+          if-no-files-found: error
+          retention-days: 14

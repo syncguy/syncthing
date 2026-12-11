@@ -62,6 +62,7 @@ jobs:
             if [ "$kind" = modified ]; then version=v2.2.0-rh; fi
             (
               cd "$RUNNER_TEMP/rolling-$kind"
+              go run build.go assets
               go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/rolling-bins/$kind" ./cmd/syncthing
             ) 2>&1 | tee "$RUNNER_TEMP/rolling-reports/build-$kind.log"
             "$RUNNER_TEMP/rolling-bins/$kind" --version | tee "$RUNNER_TEMP/rolling-reports/version-$kind.txt"

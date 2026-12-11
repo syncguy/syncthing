@@ -1159,6 +1159,7 @@ type BlockInfo struct {
 	Hash          []byte                 `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
 	Offset        int64                  `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
 	Size          int32                  `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
+	WeakHash      uint32                 `protobuf:"varint,4,opt,name=weak_hash,json=weakHash,proto3" json:"weak_hash,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1210,6 +1211,13 @@ func (x *BlockInfo) GetOffset() int64 {
 func (x *BlockInfo) GetSize() int32 {
 	if x != nil {
 		return x.Size
+	}
+	return 0
+}
+
+func (x *BlockInfo) GetWeakHash() uint32 {
+	if x != nil {
+		return x.WeakHash
 	}
 	return 0
 }
@@ -2064,12 +2072,13 @@ const file_bep_bep_proto_rawDesc = "" +
 	"\x17encryption_trailer_size\x18\xeb\a \x01(\x05R\x15encryptionTrailerSize\x12\x18\n" +
 	"\adeleted\x18\x06 \x01(\bR\adeleted\x12\x18\n" +
 	"\ainvalid\x18\a \x01(\bR\ainvalid\x12%\n" +
-	"\x0eno_permissions\x18\b \x01(\bR\rnoPermissionsJ\x06\b\xea\a\x10\xeb\a\"\xe8\x01\n" +
+	"\x0eno_permissions\x18\b \x01(\bR\rnoPermissionsJ\x06\b\xea\a\x10\xeb\a\"\xff\x01\n" +
 	"\tBlockInfo\x12\x96\x01\n" +
 	"\x04hash\x18\x03 \x01(\fB\x81\x01\xbaH~\xba\x01{\n" +
 	"\x12blockinfo.hash.len\x12?block hash must be 32 bytes (plaintext) or 48 bytes (encrypted)\x1a$size(this) == 32 || size(this) == 48R\x04hash\x12\x1f\n" +
 	"\x06offset\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\x06offset\x12\x1b\n" +
-	"\x04size\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x04sizeJ\x04\b\x04\x10\x05\"=\n" +
+	"\x04size\x18\x02 \x01(\x05B\a\xbaH\x04\x1a\x02(\x00R\x04size\x12\x1b\n" +
+	"\tweak_hash\x18\x04 \x01(\rR\bweakHash\"=\n" +
 	"\x06Vector\x123\n" +
 	"\bcounters\x18\x01 \x03(\v2\f.bep.CounterB\t\xbaH\x06\x92\x01\x03\x10\x80\bR\bcounters\"/\n" +
 	"\aCounter\x12\x0e\n" +

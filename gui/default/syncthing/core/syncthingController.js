@@ -455,6 +455,8 @@ angular.module('syncthing.core')
                     var s = stats[folder][file];
                     var reused = 100 * s.reused / s.total;
                     var copiedFromOrigin = 100 * s.copiedFromOrigin / s.total;
+                    // Shifted blocks are already included in copiedFromOrigin.
+                    var copiedFromOriginShifted = 100 * (s.copiedFromOriginShifted || 0) / s.total;
                     var copiedFromElsewhere = 100 * s.copiedFromElsewhere / s.total;
                     var pulled = 100 * s.pulled / s.total;
                     var pulling = 100 * s.pulling / s.total;
@@ -465,6 +467,7 @@ angular.module('syncthing.core')
                     progress[folder][file] = {
                         reused: reused,
                         copiedFromOrigin: copiedFromOrigin,
+                        copiedFromOriginShifted: copiedFromOriginShifted,
                         copiedFromElsewhere: copiedFromElsewhere,
                         pulled: pulled,
                         pulling: pulling,
@@ -2434,6 +2437,9 @@ angular.module('syncthing.core')
         }
 
         function editFolder(initialTab) {
+            if ($scope.currentFolder.weakHashMinSizeMiB === undefined) {
+                $scope.currentFolder.weakHashMinSizeMiB = 0;
+            }
             if ($scope.currentFolder.path.length > 1 && $scope.currentFolder.path.slice(-1) === $scope.system.pathSeparator) {
                 $scope.currentFolder.path = $scope.currentFolder.path.slice(0, -1);
             } else if (!$scope.currentFolder.path) {
@@ -3460,7 +3466,8 @@ angular.module('syncthing.core')
         };
 
         $scope.inputTypeFor = function (key, value) {
-            if (key.substr(0, 1) === '_') {
+            // Rolling Adler-32 has a dedicated, validated folder editor field.
+            if (key.substr(0, 1) === '_' || key === 'weakHashMinSizeMiB') {
                 return 'skip';
             }
             if (value === null) {

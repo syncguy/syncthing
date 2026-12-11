@@ -49,6 +49,9 @@
                 {{progress[neededFolder][f.name].bytesDone | binary}}B / {{progress[neededFolder][f.name].bytesTotal | binary}}B
               </span>
             </div>
+            <div class="small-data text-right" ng-if="progress[neededFolder][f.name].copiedFromOriginShifted > 0">
+              <span translate>Copied from shifted blocks</span>: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:1}}%
+            </div>
           </div>
           <div ng-if="f.type != 'progress' || f.action != 'sync' || !progress[neededFolder] || !progress[neededFolder][f.name]" class="text-right small-data">
             <span ng-if="f.size > 0">{{f.size | binary}}B</span>

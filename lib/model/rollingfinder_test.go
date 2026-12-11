@@ -104,7 +104,7 @@ func TestRollingFinderCopier(t *testing.T) {
 				if n, err := fd.ReadAt(buf, b.Offset); err != nil || n != len(buf) {
 					t.Fatalf("read copied data: %d, %v", n, err)
 				}
-				if !bytes.Equal(buf, payload[b.Offset : b.Offset+int64(b.Size)]) {
+				if !bytes.Equal(buf, payload[b.Offset:b.Offset+int64(b.Size)]) {
 					t.Fatalf("wrong data at %d", b.Offset)
 				}
 			}

@@ -407,6 +407,19 @@
                 Maintain an index of all blocks in the folder, enabling reuse of blocks from other files when syncing changes. Disable to reduce database size at the cost of not being able to reuse blocks across files.
               </p>
             </div>
+            <div class="col-md-6 form-group" ng-if="currentFolder.type != 'receiveencrypted'" ng-class="{'has-error': folderEditor.weakHashMinSizeMiB.$invalid && folderEditor.weakHashMinSizeMiB.$dirty}">
+              <label for="weakHashMinSizeMiB" translate>Rolling Adler-32 minimum file size</label>
+              <div class="input-group">
+                <input name="weakHashMinSizeMiB" id="weakHashMinSizeMiB" class="form-control text-right" type="number" ng-model="currentFolder.weakHashMinSizeMiB" required="" aria-required="true" min="0" max="8796093022207" step="1" aria-describedby="weakHashMinSizeHelp" />
+                <div class="input-group-addon">MiB</div>
+              </div>
+              <div id="weakHashMinSizeHelp" class="help-block">
+                <p translate>Zero disables Rolling Adler-32. A positive value enables it for files of at least this size.</p>
+                <p ng-if="currentFolder.type == 'sendonly'" translate>Calculate Adler-32 signatures for new or changed files when scanning.</p>
+                <p ng-if="currentFolder.type != 'sendonly'" translate>Find shifted blocks in the previous local file to reduce network traffic. Missing Adler-32 signatures are calculated when possible; received signatures are preserved. Searching may increase disk and CPU load.</p>
+                <p ng-if="folderEditor.weakHashMinSizeMiB.$invalid && folderEditor.weakHashMinSizeMiB.$dirty" translate>The minimum file size must be a whole number from 0 to 8796093022207 MiB.</p>
+              </div>
+            </div>
           </div>
 
           <div class="row" ng-if="currentFolder.syncXattrs || currentFolder.sendXattrs">

@@ -490,8 +490,8 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 		CopiedFromElsewhere:     s.copyTotal - s.copyNeeded - s.copyOrigin,
 		Pulled:                  s.pullTotal - s.pullNeeded,
 		Pulling:                 s.pullNeeded,
-		BytesTotal:             blocksToSize(total, file, s.file.BlockSize(), s.file.Size),
-		BytesDone:              blocksToSize(done, file, s.file.BlockSize(), s.file.Size),
+		BytesTotal:              blocksToSize(total, file, s.file.BlockSize(), s.file.Size),
+		BytesDone:               blocksToSize(done, file, s.file.BlockSize(), s.file.Size),
 	}
 }
 

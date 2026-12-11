@@ -5,6 +5,8 @@ on:
     branches: [rolling-adler32]
     paths:
       - '.github/workflows/rolling-qualification.yaml'
+      - '.github/scripts/rolling-rollback-unique.py'
+      - '.github/scripts/rolling-qualification_test.go'
   workflow_dispatch:
 
 permissions:
@@ -46,7 +48,7 @@ jobs:
             git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA"
           } | tee "$RUNNER_TEMP/rolling-reports/preflight.txt"
           git merge-base --is-ancestor "$MODIFIED_SHA" "$GITHUB_SHA"
-          test -z "$(git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA" | grep -vE '^\.github/(workflows/rolling-(integration|qualification)\.yaml|scripts/rolling-(integration\.py|rollback-unique\.py|qualification_test\.go))
+          test -z "$(git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA" | grep -vE '^\.github/(workflows/rolling-(integration|qualification)\.yaml|scripts/rolling-(integration\.py|rollback-unique\.py|qualification_test\.go))$' || true)"
           python3 -m py_compile .github/scripts/rolling-integration.py .github/scripts/rolling-rollback-unique.py
           git worktree add --detach "$RUNNER_TEMP/rolling-original" "$ORIGINAL_SHA"
           git worktree add --detach "$RUNNER_TEMP/rolling-modified" "$MODIFIED_SHA"
@@ -103,71 +105,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/.github/scripts/rolling-qualification_test.go" lib/model/rolling_qualification_test.go
           gofmt -w lib/model/rolling_qualification_test.go
           git diff --exit-code
-          go test -p 2 -race -count=3 -v -timeout 5m -run '^TestRollingQualification(FolderContextCancellation|WriteFailure)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rolling-qualification-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rolling-reports/
-            ${{ runner.temp }}/rolling-work/**/*.log
-          if-no-files-found: error
-          retention-days: 14
- || true)"
-          python3 -m py_compile .github/scripts/rolling-integration.py
-          git worktree add --detach "$RUNNER_TEMP/rolling-original" "$ORIGINAL_SHA"
-          git worktree add --detach "$RUNNER_TEMP/rolling-modified" "$MODIFIED_SHA"
-          test "$(git -C "$RUNNER_TEMP/rolling-original" rev-parse HEAD)" = "$ORIGINAL_SHA"
-          test "$(git -C "$RUNNER_TEMP/rolling-modified" rev-parse HEAD)" = "$MODIFIED_SHA"
-      - name: Compile exact original and modified sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          for kind in original modified; do
-            version=v2.2.0
-            if [ "$kind" = modified ]; then version=v2.2.0-rh; fi
-            (
-              cd "$RUNNER_TEMP/rolling-$kind"
-              go run build.go assets
-              go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/rolling-bins/$kind" ./cmd/syncthing
-            ) 2>&1 | tee "$RUNNER_TEMP/rolling-reports/build-$kind.log"
-            "$RUNNER_TEMP/rolling-bins/$kind" --version | tee "$RUNNER_TEMP/rolling-reports/version-$kind.txt"
-            sha256sum "$RUNNER_TEMP/rolling-bins/$kind" | tee -a "$RUNNER_TEMP/rolling-reports/binary-sha256.txt"
-          done
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          root = pathlib.Path(os.environ["RUNNER_TEMP"])
-          info = {"workflowCommit":os.environ["GITHUB_SHA"],"runner":"linux-amd64","CGO_ENABLED":0}
-          for kind in ("original","modified"):
-              info[kind] = {"commit":os.environ[kind.upper()+"_SHA"],
-                            "sha256":hashlib.sha256((root/"rolling-bins"/kind).read_bytes()).hexdigest(),
-                            "version":(root/"rolling-reports"/("version-"+kind+".txt")).read_text().strip()}
-          (root/"rolling-reports"/"build-identity.json").write_text(json.dumps(info,indent=2))
-          PY
-      - name: Execute isolated real Syncthing processes
-        shell: bash
-        timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          # Separate network namespace with only loopback; drop privileges before running binaries.
-          # Each case uses a fresh home/data tree, at most three processes and a 2 MiB fixture.
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 1400s python3 "$1" --original "$2" --modified "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-integration.py" "$RUNNER_TEMP/rolling-bins/original" "$RUNNER_TEMP/rolling-bins/modified" "$RUNNER_TEMP/rolling-work" "$RUNNER_TEMP/rolling-reports" | tee "$RUNNER_TEMP/rolling-reports/matrix.log"
-          grep -Fx 'FINAL: 11/11 scenarios PASS; comparisons=7' "$RUNNER_TEMP/rolling-reports/matrix.log"
-      - name: Preserve reports and logs even on failure
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rolling-integration-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rolling-reports/
-            ${{ runner.temp }}/rolling-work/**/*.log
-          if-no-files-found: error
-          retention-days: 14
- ./lib/model 2>&1 | tee "$RUNNER_TEMP/rolling-reports/faults.log"
+          go test -p 2 -race -count=3 -v -timeout 5m -run '^TestRollingQualification(FolderContextCancellation|WriteFailure)$' ./lib/model 2>&1 | tee "$RUNNER_TEMP/rolling-reports/faults.log"
           test "$(grep -c '^--- PASS: TestRollingQualificationFolderContextCancellation (' "$RUNNER_TEMP/rolling-reports/faults.log")" -eq 3
           test "$(grep -c '^--- PASS: TestRollingQualificationWriteFailure (' "$RUNNER_TEMP/rolling-reports/faults.log")" -eq 3
           for case in FolderContextCancellation/scan FolderContextCancellation/candidate WriteFailure/short WriteFailure/error; do
@@ -177,61 +115,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rolling-integration-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/rolling-reports/
-            ${{ runner.temp }}/rolling-work/**/*.log
-          if-no-files-found: error
-          retention-days: 14
- || true)"
-          python3 -m py_compile .github/scripts/rolling-integration.py
-          git worktree add --detach "$RUNNER_TEMP/rolling-original" "$ORIGINAL_SHA"
-          git worktree add --detach "$RUNNER_TEMP/rolling-modified" "$MODIFIED_SHA"
-          test "$(git -C "$RUNNER_TEMP/rolling-original" rev-parse HEAD)" = "$ORIGINAL_SHA"
-          test "$(git -C "$RUNNER_TEMP/rolling-modified" rev-parse HEAD)" = "$MODIFIED_SHA"
-      - name: Compile exact original and modified sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          for kind in original modified; do
-            version=v2.2.0
-            if [ "$kind" = modified ]; then version=v2.2.0-rh; fi
-            (
-              cd "$RUNNER_TEMP/rolling-$kind"
-              go run build.go assets
-              go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/rolling-bins/$kind" ./cmd/syncthing
-            ) 2>&1 | tee "$RUNNER_TEMP/rolling-reports/build-$kind.log"
-            "$RUNNER_TEMP/rolling-bins/$kind" --version | tee "$RUNNER_TEMP/rolling-reports/version-$kind.txt"
-            sha256sum "$RUNNER_TEMP/rolling-bins/$kind" | tee -a "$RUNNER_TEMP/rolling-reports/binary-sha256.txt"
-          done
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          root = pathlib.Path(os.environ["RUNNER_TEMP"])
-          info = {"workflowCommit":os.environ["GITHUB_SHA"],"runner":"linux-amd64","CGO_ENABLED":0}
-          for kind in ("original","modified"):
-              info[kind] = {"commit":os.environ[kind.upper()+"_SHA"],
-                            "sha256":hashlib.sha256((root/"rolling-bins"/kind).read_bytes()).hexdigest(),
-                            "version":(root/"rolling-reports"/("version-"+kind+".txt")).read_text().strip()}
-          (root/"rolling-reports"/"build-identity.json").write_text(json.dumps(info,indent=2))
-          PY
-      - name: Execute isolated real Syncthing processes
-        shell: bash
-        timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          # Separate network namespace with only loopback; drop privileges before running binaries.
-          # Each case uses a fresh home/data tree, at most three processes and a 2 MiB fixture.
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 1400s python3 "$1" --original "$2" --modified "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-integration.py" "$RUNNER_TEMP/rolling-bins/original" "$RUNNER_TEMP/rolling-bins/modified" "$RUNNER_TEMP/rolling-work" "$RUNNER_TEMP/rolling-reports" | tee "$RUNNER_TEMP/rolling-reports/matrix.log"
-          grep -Fx 'FINAL: 11/11 scenarios PASS; comparisons=7' "$RUNNER_TEMP/rolling-reports/matrix.log"
-      - name: Preserve reports and logs even on failure
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rolling-integration-${{ github.sha }}
+          name: rolling-qualification-${{ github.sha }}
           path: |
             ${{ runner.temp }}/rolling-reports/
             ${{ runner.temp }}/rolling-work/**/*.log

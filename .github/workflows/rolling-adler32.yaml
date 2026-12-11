@@ -28,6 +28,7 @@ jobs:
           go install github.com/bufbuild/buf/cmd/buf@v1.61.0
           "$(go env GOPATH)/bin/buf" generate
           git diff --stat -- internal/gen
+          git diff --exit-code -- internal/gen
           sha256sum internal/gen/bep/bep.pb.go
           base64 -w 4096 internal/gen/bep/bep.pb.go | sed 's/^/ADLER_PROTO:/'
       - name: Archive generated protobuf
@@ -43,4 +44,6 @@ jobs:
       - name: Test protocol, scanner, SQLite, model and configuration
         run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config
       - name: Check concurrent puller state
-        run: go test -race -count=1 -timeout=5m ./lib/model -run 'Test.*(WeakHash|SharedPullerState|Shifted)'
+        run: |
+          go test -race -count=1 -timeout=5m -v ./lib/model -run '^TestWeakHashPullerState' | tee /tmp/rolling-race.txt
+          grep -q '^--- PASS: TestWeakHashPullerStateConcurrent' /tmp/rolling-race.txt

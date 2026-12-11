@@ -1,0 +1,113 @@
+name: Rolling Adler-32 active OFF qualification
+
+on:
+  push:
+    branches: [rolling-adler32]
+    paths:
+      - '.github/workflows/rolling-active-off.yaml'
+      - '.github/scripts/rolling-active-off.py'
+      - '.github/scripts/rolling-active-off-gate.go'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-active-off-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  active-off:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODIFIED_SHA: 8a9940d0a5f24a37e0746bc0aa2af81d8c965690
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+          check-latest: true
+      - name: Verify source identity and prepare reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/active-off-reports" "$RUNNER_TEMP/active-off-bins"
+          git merge-base --is-ancestor "$MODIFIED_SHA" "$GITHUB_SHA"
+          git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA" | tee "$RUNNER_TEMP/active-off-reports/delta.txt"
+          python3 - <<'PY'
+          import os, pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"active-off-reports"/"delta.txt"
+          allowed={
+              ".github/workflows/rolling-integration.yaml",
+              ".github/workflows/rolling-qualification.yaml",
+              ".github/workflows/rolling-active-off.yaml",
+              ".github/scripts/rolling-integration.py",
+              ".github/scripts/rolling-rollback-unique.py",
+              ".github/scripts/rolling-qualification_test.go",
+              ".github/scripts/rolling-active-off.py",
+              ".github/scripts/rolling-active-off-gate.go",
+          }
+          assert set(p.read_text().splitlines()) == allowed, p.read_text()
+          PY
+          python3 -m py_compile .github/scripts/rolling-integration.py .github/scripts/rolling-active-off.py
+          git worktree add --detach "$RUNNER_TEMP/active-off-source" "$MODIFIED_SHA"
+          test "$(git -C "$RUNNER_TEMP/active-off-source" rev-parse HEAD)" = "$MODIFIED_SHA"
+          go version | tee "$RUNNER_TEMP/active-off-reports/go-version.txt"
+      - name: Compile disposable exact-source and gated test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/active-off-source"
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/active-off-bins/source" ./cmd/syncthing
+          cp "$GITHUB_WORKSPACE/.github/scripts/rolling-active-off-gate.go" lib/model/rolling_active_off_gate.go
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("lib/model/rollingfinder.go")
+          s=p.read_text()
+          for old,new in [
+              ("defer func() { <-rollingSearchSlot }()", "defer func() { <-rollingSearchSlot; qualificationSlotReleased() }()"),
+              ("weakhash.NewFinder(searchCtx, fd,", "weakhash.NewFinder(searchCtx, qualificationReader(ctx, fd, before.Size()),"),
+          ]:
+              assert s.count(old)==1, old
+              s=s.replace(old,new)
+          p.write_text(s)
+          PY
+          gofmt -w lib/model/rolling_active_off_gate.go lib/model/rollingfinder.go
+          test "$(git diff --name-only)" = "lib/model/rollingfinder.go"
+          git diff -- lib/model/rollingfinder.go | tee "$RUNNER_TEMP/active-off-reports/instrumentation.diff"
+          cp lib/model/rolling_active_off_gate.go "$RUNNER_TEMP/active-off-reports/gate.go.txt"
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/active-off-bins/gated" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/active-off-bins/"* | tee "$RUNNER_TEMP/active-off-reports/binary-sha256.txt"
+          "$RUNNER_TEMP/active-off-bins/source" --version | tee "$RUNNER_TEMP/active-off-reports/version-source.txt"
+          "$RUNNER_TEMP/active-off-bins/gated" --version | tee "$RUNNER_TEMP/active-off-reports/version-gated.txt"
+      - name: Real config commit during scan and candidate read
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-active-off.py" "$RUNNER_TEMP/active-off-bins/source" "$RUNNER_TEMP/active-off-bins/gated" "$RUNNER_TEMP/active-off-work" "$RUNNER_TEMP/active-off-reports" | tee "$RUNNER_TEMP/active-off-reports/matrix.log"
+          grep -Fx 'active-off-scan: PASS' "$RUNNER_TEMP/active-off-reports/matrix.log"
+          grep -Fx 'active-off-candidate: PASS' "$RUNNER_TEMP/active-off-reports/matrix.log"
+          grep -Fx 'FINAL: active OFF 2/2 PASS' "$RUNNER_TEMP/active-off-reports/matrix.log"
+      - name: Preserve reports only (no binaries)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-active-off-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/active-off-reports/
+            ${{ runner.temp }}/active-off-work/**/*.log
+          if-no-files-found: error
+          retention-days: 14

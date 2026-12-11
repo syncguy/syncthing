@@ -8,10 +8,13 @@ package model
 
 import (
 	"bytes"
+	"errors"
 	"hash/adler32"
+	"io"
 	"math/rand"
 	"testing"
 
+	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
 )
@@ -109,5 +112,154 @@ func TestRollingFinderCopier(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// rollingFailFilesystem injects failure at a deterministic read of the real
+// old file without changing the production Finder or filesystem implementation.
+type rollingFailFilesystem struct {
+	fs.Filesystem
+	name   string
+	onRead func()
+}
+
+func (f rollingFailFilesystem) Open(name string) (fs.File, error) {
+	fd, err := f.Filesystem.Open(name)
+	if err != nil || name != f.name {
+		return fd, err
+	}
+	return rollingFailFile{File: fd, onRead: f.onRead}, nil
+}
+
+type rollingFailFile struct {
+	fs.File
+	onRead func()
+}
+
+func (f rollingFailFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	f.onRead()
+	return n, err
+}
+
+func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
+	const size = protocol.MinBlockSize
+	payload := make([]byte, 8*size+17)
+	rand.New(rand.NewSource(43)).Read(payload)
+	oldData := append([]byte("shift"), payload...)
+	oldBlocks, err := scanner.Blocks(t.Context(), bytes.NewReader(oldData), size, int64(len(oldData)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := protocol.FileInfo{Name: "rolling-failure.bin", Size: int64(len(oldData)), RawBlockSize: size, Blocks: oldBlocks}
+	old.BlocksHash = protocol.BlocksHash(old.Blocks)
+	_, f := setupSendReceiveFolder(t, old)
+	f.WeakHashMinSizeMiB = 1
+	writeFile(t, f.Filesystem(), old.Name, oldData)
+
+	target := old
+	target.Size = int64(len(payload))
+	target.Blocks, err = scanner.Blocks(t.Context(), bytes.NewReader(payload), size, target.Size, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range target.Blocks {
+		b := &target.Blocks[i]
+		b.WeakHash = adler32.Checksum(payload[b.Offset : b.Offset+int64(b.Size)])
+	}
+	target.BlocksHash = protocol.BlocksHash(target.Blocks)
+	in := make(chan copyBlocksState, 1)
+	if err := f.handleFile(t.Context(), target, in); err != nil {
+		t.Fatal(err)
+	}
+	state := <-in
+	defer cleanupSharedPullerState(state.sharedPullerState)
+	if len(state.blocks) != 9 {
+		t.Fatalf("expected eight eligible blocks and one tail, got %d", len(state.blocks))
+	}
+	// The ordinary copier has already handed the short tail to the puller.
+	state.pullStarted()
+	pending := state.blocks[:8]
+	wantErr := errors.New("simulated network block failure")
+	started := make(chan struct{})
+	failed := make(chan struct{})
+	go func() {
+		<-started
+		state.fail(wantErr)
+		close(failed)
+	}()
+
+	reads := 0
+	ffs := rollingFailFilesystem{
+		Filesystem: f.Filesystem(),
+		name:       old.Name,
+		onRead: func() {
+			reads++
+			// Two 64 KiB reads initialize the 128 KiB window; fail after
+			// the next read, while the rolling scan is still in progress.
+			if reads == 3 {
+				close(started)
+				<-failed
+			}
+		},
+	}
+	remaining := f.copyShiftedBlocks(t.Context(), state, pending, ffs)
+	if reads != 3 {
+		t.Fatalf("rolling reads after failure: got %d total, want 3", reads)
+	}
+	if !errors.Is(state.failed(), wantErr) {
+		t.Fatalf("first file error lost: %v", state.failed())
+	}
+	if len(remaining) != len(pending) {
+		t.Fatalf("unmatched blocks: got %d, want %d", len(remaining), len(pending))
+	}
+	for i, b := range remaining {
+		if b.Offset != target.Blocks[i].Offset {
+			t.Fatalf("pending block %d changed offset: %d", i, b.Offset)
+		}
+	}
+	if p := state.Progress(); p.CopiedFromOrigin != 0 || p.Pulled != 0 || p.Pulling != 1 {
+		t.Fatalf("unexpected progress after failure: %+v", p)
+	}
+	if len(rollingSearchSlot) != 0 {
+		t.Fatal("rolling search slot was not released")
+	}
+	state.mut.RLock()
+	registered := state.rollingCancel != nil
+	state.mut.RUnlock()
+	if registered {
+		t.Fatal("rolling cancellation callback was not cleared")
+	}
+	if t.Context().Err() != nil {
+		t.Fatal("file failure canceled the parent folder context")
+	}
+
+	// The actual finisher must not publish the failed file as a local update.
+	finish := make(chan *sharedPullerState, 1)
+	finish <- state.sharedPullerState
+	close(finish)
+	updates := make(chan dbUpdateJob, 1)
+	f.finisherRoutine(t.Context(), finish, updates, make(chan string, 1))
+	if len(updates) != 0 {
+		t.Fatal("failed file was published")
+	}
+	fd, err := f.Filesystem().Open(old.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	data, err := io.ReadAll(fd)
+	if err != nil || !bytes.Equal(data, oldData) {
+		t.Fatalf("previous file was modified: %v", err)
+	}
+}
+
+func TestRollingFinderAlreadyFailed(t *testing.T) {
+	var state sharedPullerState
+	state.fail(errors.New("failure before search registration"))
+	ctx, cancel := state.rollingSearchContext(t.Context())
+	defer cancel()
+	if ctx.Err() == nil {
+		t.Fatal("already failed file did not cancel new search")
 	}
 }

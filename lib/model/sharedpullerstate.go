@@ -7,6 +7,7 @@
 package model
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/adler32"
@@ -43,21 +44,22 @@ type sharedPullerState struct {
 	collectWeak   bool
 
 	// Mutable, must be locked for access
-	err               error           // The first error we hit
-	writer            *lockedWriterAt // Wraps fd to prevent fd closing at the same time as writing
-	copyTotal         int             // Total number of copy actions for the whole job
-	pullTotal         int             // Total number of pull actions for the whole job
-	copyOrigin        int             // Number of blocks copied from the original file
-	copyOriginShifted int             // Subset found at shifted offsets
-	copyNeeded        int             // Number of copy actions still pending
-	pullNeeded        int             // Number of block pulls still pending
-	updated           time.Time       // Time when any of the counters above were last updated
-	closed            bool            // True if the file has been finalClosed.
-	available         []int           // Indexes of the blocks that are available in the temporary file
-	availableUpdated  time.Time       // Time when list of available blocks was last updated
-	weakHashes        []uint32        // locally computed Adler-32 values
-	weakComputed      []bool          // distinguishes absent from computed zero
-	mut               sync.RWMutex    // Protects the above
+	err               error              // The first error we hit
+	rollingCancel     context.CancelFunc // Cancels the optional active shifted-block search
+	writer            *lockedWriterAt    // Wraps fd to prevent fd closing at the same time as writing
+	copyTotal         int                // Total number of copy actions for the whole job
+	pullTotal         int                // Total number of pull actions for the whole job
+	copyOrigin        int                // Number of blocks copied from the original file
+	copyOriginShifted int                // Subset found at shifted offsets
+	copyNeeded        int                // Number of copy actions still pending
+	pullNeeded        int                // Number of block pulls still pending
+	updated           time.Time          // Time when any of the counters above were last updated
+	closed            bool               // True if the file has been finalClosed.
+	available         []int              // Indexes of the blocks that are available in the temporary file
+	availableUpdated  time.Time          // Time when list of available blocks was last updated
+	weakHashes        []uint32           // locally computed Adler-32 values
+	weakComputed      []bool             // distinguishes absent from computed zero
+	mut               sync.RWMutex       // Protects the above
 }
 
 func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, tempName string, blocks []protocol.BlockInfo, reused []int, ignorePerms, hasCurFile bool, curFile protocol.FileInfo, sparse bool, fsync bool) *sharedPullerState {
@@ -256,6 +258,9 @@ func (s *sharedPullerState) failLocked(err error) {
 	}
 
 	s.err = err
+	if s.rollingCancel != nil {
+		s.rollingCancel()
+	}
 }
 
 func (s *sharedPullerState) failed() error {

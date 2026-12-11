@@ -12,6 +12,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/weakhash"
 )
@@ -28,10 +29,30 @@ const (
 
 var rollingSearchSlot = make(chan struct{}, 1)
 
+// rollingSearchContext binds the optional search to both folder cancellation
+// and the first error of this file. The copier owns the sole search slot;
+// no other search can register a cancel function until it releases the slot.
+func (s *sharedPullerState) rollingSearchContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(parent, rollingDuration)
+	s.mut.Lock()
+	if s.err != nil {
+		cancel()
+	} else {
+		s.rollingCancel = cancel
+	}
+	s.mut.Unlock()
+	return ctx, func() {
+		s.mut.Lock()
+		s.rollingCancel = nil
+		s.mut.Unlock()
+		cancel()
+	}
+}
+
 // copyShiftedBlocks runs after native copy attempts. Every pending block
 // still belongs to the copier. Return unmatched blocks for the normal pull
 // queue; never enqueue a block that has already been written and completed.
-func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo) []protocol.BlockInfo {
+func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem) []protocol.BlockInfo {
 	if len(blocks) == 0 || !f.WeakHashEnabled(state.file.Size) || !state.hasCurFile || state.failed() != nil {
 		return blocks
 	}
@@ -46,7 +67,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		return blocks
 	}
 
-	searchCtx, cancel := context.WithTimeout(ctx, rollingDuration)
+	searchCtx, cancel := state.rollingSearchContext(ctx)
 	defer cancel()
 	if searchCtx.Err() != nil {
 		return blocks
@@ -66,9 +87,6 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	// path before and after the scan and each candidate read. SHA verification
 	// of the actual write buffer remains mandatory even with these checks.
 	name := state.curFile.Name
-	// Physical metadata is needed here; virtual mtime wrappers can obscure
-	// identity checks and change the apparent timestamp.
-	ffs := f.Filesystem()
 	before, err := ffs.Lstat(name)
 	if err != nil || !before.IsRegular() || before.Size() < int64(state.file.BlockSize()) {
 		return blocks

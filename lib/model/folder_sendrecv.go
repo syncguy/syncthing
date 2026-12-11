@@ -1466,7 +1466,8 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 		}
 
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
-			pending = f.copyShiftedBlocks(ctx, state, pending)
+			// Use physical metadata, not the virtual mtime wrapper, for identity checks.
+			pending = f.copyShiftedBlocks(ctx, state, pending, f.Filesystem())
 		}
 		for _, block := range pending {
 			if err := ctx.Err(); err != nil {

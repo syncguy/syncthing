@@ -88,3 +88,10 @@ jobs:
           go test -race -count=1 -timeout=5m -v ./lib/model -run '^Test(WeakHashPullerState|RollingFinder)' | tee /tmp/rolling-race.txt
           grep -q '^--- PASS: TestWeakHashPullerStateConcurrent' /tmp/rolling-race.txt
           grep -q '^--- PASS: TestRollingFinderCopier' /tmp/rolling-race.txt
+      - name: Regression - cancel rolling scan on file failure
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=10 -timeout=5m -v ./lib/model -run '^TestRollingFinder(CancelsOnFileFailure|AlreadyFailed)$' | tee /tmp/rolling-cancel.txt
+          test "$(grep -c '^--- PASS: TestRollingFinderCancelsOnFileFailure ' /tmp/rolling-cancel.txt)" -eq 10
+          test "$(grep -c '^--- PASS: TestRollingFinderAlreadyFailed ' /tmp/rolling-cancel.txt)" -eq 10

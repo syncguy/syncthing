@@ -1,0 +1,102 @@
+name: Rolling Adler-32 black-box integration
+
+on:
+  push:
+    branches: [rolling-adler32]
+    paths:
+      - '.github/workflows/rolling-integration.yaml'
+      - '.github/scripts/rolling-integration.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  black-box:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ORIGINAL_SHA: 4c7658921531133bfcb7f73679bf4263555d5332
+      MODIFIED_SHA: 8a9940d0a5f24a37e0746bc0aa2af81d8c965690
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "~1.26.0"
+          cache: true
+          check-latest: true
+      - name: Prepare evidence and validate test-only delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rolling-reports" "$RUNNER_TEMP/rolling-bins"
+          {
+            echo "Workflow commit: $GITHUB_SHA"
+            echo "Original source: $ORIGINAL_SHA"
+            echo "Modified source: $MODIFIED_SHA"
+            go version
+            git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA"
+          } | tee "$RUNNER_TEMP/rolling-reports/preflight.txt"
+          git merge-base --is-ancestor "$MODIFIED_SHA" "$GITHUB_SHA"
+          test -z "$(git diff --name-only "$MODIFIED_SHA" "$GITHUB_SHA" | grep -vE '^\.github/(workflows/rolling-integration\.yaml|scripts/rolling-integration\.py)$' || true)"
+          python3 -m py_compile .github/scripts/rolling-integration.py
+          git worktree add --detach "$RUNNER_TEMP/rolling-original" "$ORIGINAL_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rolling-modified" "$MODIFIED_SHA"
+          test "$(git -C "$RUNNER_TEMP/rolling-original" rev-parse HEAD)" = "$ORIGINAL_SHA"
+          test "$(git -C "$RUNNER_TEMP/rolling-modified" rev-parse HEAD)" = "$MODIFIED_SHA"
+      - name: Compile exact original and modified sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          for kind in original modified; do
+            version=v2.2.0
+            if [ "$kind" = modified ]; then version=v2.2.0-rh; fi
+            (
+              cd "$RUNNER_TEMP/rolling-$kind"
+              go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/rolling-bins/$kind" ./cmd/syncthing
+            ) 2>&1 | tee "$RUNNER_TEMP/rolling-reports/build-$kind.log"
+            "$RUNNER_TEMP/rolling-bins/$kind" --version | tee "$RUNNER_TEMP/rolling-reports/version-$kind.txt"
+            sha256sum "$RUNNER_TEMP/rolling-bins/$kind" | tee -a "$RUNNER_TEMP/rolling-reports/binary-sha256.txt"
+          done
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          info = {"workflowCommit":os.environ["GITHUB_SHA"],"runner":"linux-amd64","CGO_ENABLED":0}
+          for kind in ("original","modified"):
+              info[kind] = {"commit":os.environ[kind.upper()+"_SHA"],
+                            "sha256":hashlib.sha256((root/"rolling-bins"/kind).read_bytes()).hexdigest(),
+                            "version":(root/"rolling-reports"/("version-"+kind+".txt")).read_text().strip()}
+          (root/"rolling-reports"/"build-identity.json").write_text(json.dumps(info,indent=2))
+          PY
+      - name: Execute isolated real Syncthing processes
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          # Separate network namespace with only loopback; drop privileges before running binaries.
+          # Each case uses a fresh home/data tree, at most three processes and a 2 MiB fixture.
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 1400s python3 "$1" --original "$2" --modified "$3" --work "$4" --reports "$5"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-integration.py" "$RUNNER_TEMP/rolling-bins/original" "$RUNNER_TEMP/rolling-bins/modified" "$RUNNER_TEMP/rolling-work" "$RUNNER_TEMP/rolling-reports" | tee "$RUNNER_TEMP/rolling-reports/matrix.log"
+          grep -Fx 'FINAL: 11/11 scenarios PASS; comparisons=7' "$RUNNER_TEMP/rolling-reports/matrix.log"
+      - name: Preserve reports and logs even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rolling-integration-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/rolling-reports/
+            ${{ runner.temp }}/rolling-work/**/*.log
+          if-no-files-found: error
+          retention-days: 14

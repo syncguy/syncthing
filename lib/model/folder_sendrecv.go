@@ -1406,6 +1406,14 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 		f.setState(FolderSyncing) // Does nothing if already FolderSyncing
 
+		// Only native misses with usable weak hashes need to wait for the
+		// rolling search. The disabled path retains the original pipeline.
+		rolling := f.WeakHashEnabled(state.file.Size) && state.hasCurFile &&
+			state.curFile.Type == protocol.FileInfoTypeFile && !state.curFile.IsDeleted()
+		var pending []protocol.BlockInfo
+		if rolling {
+			pending = state.blocks[:0]
+		}
 	blocks:
 		for _, block := range state.blocks {
 			select {
@@ -1444,12 +1452,39 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				break
 			}
 
+			if rolling && block.Size == state.file.BlockSize() && block.WeakHash != 0 {
+				pending = append(pending, block)
+				continue
+			}
+
 			state.pullStarted()
 			ps := pullBlockState{
 				sharedPullerState: state.sharedPullerState,
 				block:             block,
 			}
 			pullChan <- ps
+		}
+
+		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
+			pending = f.copyShiftedBlocks(ctx, state, pending)
+		}
+		for _, block := range pending {
+			if err := ctx.Err(); err != nil {
+				state.fail(err)
+				break
+			}
+			if state.failed() != nil {
+				break
+			}
+			state.pullStarted()
+			select {
+			case pullChan <- pullBlockState{sharedPullerState: state.sharedPullerState, block: block}:
+			case <-ctx.Done():
+				state.fail(ctx.Err())
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			state.fail(err)
 		}
 		// If there are no blocks to pull/copy, we still need the temporary file in place.
 		if len(state.blocks) == 0 {
@@ -1810,7 +1845,8 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				blockStats["pulled"] += state.pullTotal * minBlocksPerBlock
 				// copyOriginShifted is counted towards copyOrigin due to progress bar reasons
 				// for reporting reasons we want to separate these.
-				blockStats["copyOrigin"] += state.copyOrigin * minBlocksPerBlock
+				blockStats["copyOrigin"] += (state.copyOrigin - state.copyOriginShifted) * minBlocksPerBlock
+				blockStats["copyOriginShifted"] += state.copyOriginShifted * minBlocksPerBlock
 				blockStats["copyElsewhere"] += (state.copyTotal - state.copyOrigin) * minBlocksPerBlock
 				blockStatsMut.Unlock()
 			}

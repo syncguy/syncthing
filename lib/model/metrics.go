@@ -67,10 +67,11 @@ var (
 )
 
 const (
-	metricSourceNetwork     = "network"      // from the network
-	metricSourceLocalOrigin = "local_origin" // from the existing version of the local file
-	metricSourceLocalOther  = "local_other"  // from a different local file
-	metricSourceSkipped     = "skipped"      // block of all zeroes, invented out of thin air
+	metricSourceNetwork      = "network"       // from the network
+	metricSourceLocalOrigin  = "local_origin"  // from the existing version of the local file
+	metricSourceLocalShifted = "local_shifted" // shifted block from the existing version
+	metricSourceLocalOther   = "local_other"   // from a different local file
+	metricSourceSkipped      = "skipped"       // block of all zeroes, invented out of thin air
 
 	metricScopeGlobal = "global"
 	metricScopeLocal  = "local"
@@ -93,6 +94,7 @@ func registerFolderMetrics(folderID string) {
 	metricFolderScanSeconds.WithLabelValues(folderID)
 	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceNetwork)
 	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceLocalOrigin)
+	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceLocalShifted)
 	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceLocalOther)
 	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceSkipped)
 	metricFolderConflictsTotal.WithLabelValues(folderID)

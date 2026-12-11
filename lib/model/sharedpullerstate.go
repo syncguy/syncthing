@@ -43,20 +43,21 @@ type sharedPullerState struct {
 	collectWeak   bool
 
 	// Mutable, must be locked for access
-	err              error           // The first error we hit
-	writer           *lockedWriterAt // Wraps fd to prevent fd closing at the same time as writing
-	copyTotal        int             // Total number of copy actions for the whole job
-	pullTotal        int             // Total number of pull actions for the whole job
-	copyOrigin       int             // Number of blocks copied from the original file
-	copyNeeded       int             // Number of copy actions still pending
-	pullNeeded       int             // Number of block pulls still pending
-	updated          time.Time       // Time when any of the counters above were last updated
-	closed           bool            // True if the file has been finalClosed.
-	available        []int           // Indexes of the blocks that are available in the temporary file
-	availableUpdated time.Time       // Time when list of available blocks was last updated
-	weakHashes       []uint32        // locally computed Adler-32 values
-	weakComputed     []bool          // distinguishes absent from computed zero
-	mut              sync.RWMutex    // Protects the above
+	err               error           // The first error we hit
+	writer            *lockedWriterAt // Wraps fd to prevent fd closing at the same time as writing
+	copyTotal         int             // Total number of copy actions for the whole job
+	pullTotal         int             // Total number of pull actions for the whole job
+	copyOrigin        int             // Number of blocks copied from the original file
+	copyOriginShifted int             // Subset found at shifted offsets
+	copyNeeded        int             // Number of copy actions still pending
+	pullNeeded        int             // Number of block pulls still pending
+	updated           time.Time       // Time when any of the counters above were last updated
+	closed            bool            // True if the file has been finalClosed.
+	available         []int           // Indexes of the blocks that are available in the temporary file
+	availableUpdated  time.Time       // Time when list of available blocks was last updated
+	weakHashes        []uint32        // locally computed Adler-32 values
+	weakComputed      []bool          // distinguishes absent from computed zero
+	mut               sync.RWMutex    // Protects the above
 }
 
 func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, tempName string, blocks []protocol.BlockInfo, reused []int, ignorePerms, hasCurFile bool, curFile protocol.FileInfo, sparse bool, fsync bool) *sharedPullerState {
@@ -341,6 +342,15 @@ func (s *sharedPullerState) copiedFromOrigin(bytes int) {
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOrigin).Add(float64(bytes))
 }
 
+func (s *sharedPullerState) copiedFromOriginShifted(bytes int) {
+	s.mut.Lock()
+	s.copyOrigin++
+	s.copyOriginShifted++
+	s.updated = time.Now()
+	s.mut.Unlock()
+	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalShifted).Add(float64(bytes))
+}
+
 func (s *sharedPullerState) copiedFromElsewhere(bytes int) {
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceLocalOther).Add(float64(bytes))
 }
@@ -473,14 +483,15 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 	done := total - s.copyNeeded - s.pullNeeded
 	file := len(s.file.Blocks)
 	return &PullerProgress{
-		Total:               total,
-		Reused:              s.reused,
-		CopiedFromOrigin:    s.copyOrigin,
-		CopiedFromElsewhere: s.copyTotal - s.copyNeeded - s.copyOrigin,
-		Pulled:              s.pullTotal - s.pullNeeded,
-		Pulling:             s.pullNeeded,
-		BytesTotal:          blocksToSize(total, file, s.file.BlockSize(), s.file.Size),
-		BytesDone:           blocksToSize(done, file, s.file.BlockSize(), s.file.Size),
+		Total:                   total,
+		Reused:                  s.reused,
+		CopiedFromOrigin:        s.copyOrigin,
+		CopiedFromOriginShifted: s.copyOriginShifted,
+		CopiedFromElsewhere:     s.copyTotal - s.copyNeeded - s.copyOrigin,
+		Pulled:                  s.pullTotal - s.pullNeeded,
+		Pulling:                 s.pullNeeded,
+		BytesTotal:             blocksToSize(total, file, s.file.BlockSize(), s.file.Size),
+		BytesDone:              blocksToSize(done, file, s.file.BlockSize(), s.file.Size),
 	}
 }
 

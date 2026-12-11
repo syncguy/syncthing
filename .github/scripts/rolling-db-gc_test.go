@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -153,7 +154,19 @@ func TestRollingDBSharedUpdateGC(t *testing.T) {
 		}
 	})
 	svc := sdb.Service(time.Hour).(*Service)
-	gc := func() error { return svc.periodic(context.Background()) }
+	// Service.periodic may legitimately skip collection if the local
+	// sequence has not advanced. For the concurrent rounds invoke the
+	// actual collector with the same production update lock.
+	folderGC := func() error {
+		fdb, err := sdb.getFolderDB(folderID, false)
+		if err != nil {
+			return err
+		}
+		fdb.updateLock.Lock()
+		defer fdb.updateLock.Unlock()
+		return garbageCollectBlocklistsAndBlocksLocked(context.Background(), fdb)
+	}
+	gc := folderGC
 	local, remoteA, remoteB := protocol.LocalDeviceID, protocol.DeviceID{42}, protocol.DeviceID{43}
 	bs := rollingDBFixture()
 	key := protocol.BlocksHash(bs)
@@ -194,15 +207,50 @@ func TestRollingDBSharedUpdateGC(t *testing.T) {
 	}
 	t.Log("shared blocklist: 8 concurrent Update/GC rounds, correct strong and weak lists on every reference")
 
-	// All references must disappear before collection. Recreate the same
-	// content with zero metadata; this must be a genuinely new blocklist.
+	// Record the maintenance watermark with a live reference, then drop
+	// all references without incrementing the local file sequence.
+	if err := svc.periodic(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fdb, err := sdb.getFolderDB(folderID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := db.NewTyped(fdb, internalMetaPrefix)
+	seq, err := fdb.GetDeviceSequence(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, _, err := meta.Int64(lastSuccessfulGCSeqKey)
+	if err != nil || seq != prev {
+		t.Fatalf("maintenance watermark: seq=%d prev=%d err=%v", seq, prev, err)
+	}
+	// All references must disappear before collection.
 	rollingDBDrop(t, sdb, local, "local-a")
 	rollingDBDrop(t, sdb, remoteA, "anchor-a")
 	rollingDBDrop(t, sdb, remoteB, "anchor-b")
-	if err := gc(); err != nil {
+	rollingDBCount(t, sdb, key, 1, 0, len(bs))
+	afterDrop, err := fdb.GetDeviceSequence(local)
+	if err != nil || afterDrop != seq {
+		t.Fatalf("drop unexpectedly advanced local sequence: before=%d after=%d err=%v", seq, afterDrop, err)
+	}
+	if err := svc.periodic(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rollingDBCount(t, sdb, key, 1, 0, len(bs))
+	t.Logf("periodic skip confirmed: local sequence unchanged at %d; orphan retained", seq)
+	// An ordinary local directory update advances the sequence, without
+	// creating another blocklist. Periodic must now actually collect.
+	rollingDBUpdate(t, sdb, local, genDir("gc-watermark", 0))
+	advanced, err := fdb.GetDeviceSequence(local)
+	if err != nil || advanced <= seq {
+		t.Fatalf("local sequence not advanced: before=%d after=%d err=%v", seq, advanced, err)
+	}
+	if err := svc.periodic(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	rollingDBCount(t, sdb, key, 0, 0, 0)
+	t.Logf("periodic collection confirmed: local sequence advanced %d -> %d; orphan removed", seq, advanced)
 	rollingDBUpdate(t, sdb, remoteA, rollingDBFile("recreated", 50, bs, "zero"))
 	rollingDBCount(t, sdb, key, 1, 1, 0)
 	rollingDBCheck(t, sdb, remoteA, "recreated", bs, "zero")
@@ -233,7 +281,7 @@ func TestRollingDBSharedUpdateGC(t *testing.T) {
 	}
 	rollingDBCount(t, sdb, key, 1, 1, len(bs))
 	rollingDBCheck(t, sdb, local, "recreated-local", bs, "verified")
-	fdb, err := sdb.getFolderDB(folderID, false)
+	fdb, err = sdb.getFolderDB(folderID, false)
 	if err != nil {
 		t.Fatal(err)
 	}

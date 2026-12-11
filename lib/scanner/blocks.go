@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"hash"
+	"hash/adler32"
 	"io"
 	"sync"
 
@@ -41,6 +42,10 @@ var hashPool = sync.Pool{
 
 // Blocks returns the blockwise hash of the reader.
 func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, counter Counter) ([]protocol.BlockInfo, error) {
+	return blocksWithWeakHash(ctx, r, blocksize, sizehint, counter, false)
+}
+
+func blocksWithWeakHash(ctx context.Context, r io.Reader, blocksize int, sizehint int64, counter Counter, weak bool) ([]protocol.BlockInfo, error) {
 	if counter == nil {
 		counter = &noopCounter{}
 	}
@@ -62,6 +67,12 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 	}
 
 	hf := hashPool.Get().(hash.Hash) //nolint:forcetypeassert
+	var wh hash.Hash32
+	var writer io.Writer = hf
+	if weak {
+		wh = adler32.New()
+		writer = io.MultiWriter(hf, wh)
+	}
 	// A 32k buffer is used for copying into the hash function.
 	buf := bufPool.Get().(*[bufSize]byte)[:] //nolint:forcetypeassert
 	defer func() {
@@ -80,7 +91,7 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 		}
 
 		lr.N = int64(blocksize)
-		n, err := io.CopyBuffer(hf, lr, buf)
+		n, err := io.CopyBuffer(writer, lr, buf)
 		if err != nil {
 			return nil, err
 		}
@@ -102,6 +113,11 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 			Hash:   thisHash,
 		}
 
+		if wh != nil {
+			b.WeakHash = wh.Sum32()
+			b.WeakHashLocal = true
+			wh.Reset()
+		}
 		blocks = append(blocks, b)
 		offset += n
 

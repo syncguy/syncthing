@@ -17,6 +17,11 @@ import (
 
 // HashFile hashes the files and returns a list of blocks representing the file.
 func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, counter Counter) ([]protocol.BlockInfo, error) {
+	return HashFileWithWeakHash(ctx, folderID, fs, path, blockSize, counter, 0)
+}
+
+// HashFileWithWeakHash computes Adler-32 in the same pass when the actual file size meets the positive MiB threshold.
+func HashFileWithWeakHash(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, counter Counter, minSizeMiB int64) ([]protocol.BlockInfo, error) {
 	fd, err := fs.Open(path)
 	if err != nil {
 		l.Debugln("open:", err)
@@ -36,7 +41,7 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 
 	// Hash the file. This may take a while for large files.
 
-	blocks, err := Blocks(ctx, fd, blockSize, size, counter)
+	blocks, err := blocksWithWeakHash(ctx, fd, blockSize, size, counter, minSizeMiB > 0 && size/(1<<20) >= minSizeMiB)
 	if err != nil {
 		l.Debugln("blocks:", err)
 		return nil, err
@@ -64,23 +69,25 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 // workers are used in parallel. The outbox will become closed when the inbox
 // is closed and all items handled.
 type parallelHasher struct {
-	folderID string
-	fs       fs.Filesystem
-	outbox   chan<- ScanResult
-	inbox    <-chan protocol.FileInfo
-	counter  Counter
-	done     chan<- struct{}
-	wg       sync.WaitGroup
+	folderID           string
+	fs                 fs.Filesystem
+	outbox             chan<- ScanResult
+	inbox              <-chan protocol.FileInfo
+	counter            Counter
+	done               chan<- struct{}
+	wg                 sync.WaitGroup
+	weakHashMinSizeMiB int64
 }
 
-func newParallelHasher(ctx context.Context, folderID string, fs fs.Filesystem, workers int, outbox chan<- ScanResult, inbox <-chan protocol.FileInfo, counter Counter, done chan<- struct{}) {
+func newParallelHasher(ctx context.Context, folderID string, fs fs.Filesystem, workers int, outbox chan<- ScanResult, inbox <-chan protocol.FileInfo, counter Counter, done chan<- struct{}, minSizeMiB int64) {
 	ph := &parallelHasher{
-		folderID: folderID,
-		fs:       fs,
-		outbox:   outbox,
-		inbox:    inbox,
-		counter:  counter,
-		done:     done,
+		folderID:           folderID,
+		fs:                 fs,
+		outbox:             outbox,
+		inbox:              inbox,
+		counter:            counter,
+		done:               done,
+		weakHashMinSizeMiB: minSizeMiB,
 	}
 
 	ph.wg.Add(workers)
@@ -107,7 +114,7 @@ func (ph *parallelHasher) hashFiles(ctx context.Context) {
 				panic("Bug. Asked to hash a directory or a deleted file.")
 			}
 
-			blocks, err := HashFile(ctx, ph.folderID, ph.fs, f.Name, f.BlockSize(), ph.counter)
+			blocks, err := HashFileWithWeakHash(ctx, ph.folderID, ph.fs, f.Name, f.BlockSize(), ph.counter, ph.weakHashMinSizeMiB)
 			if err != nil {
 				handleError(ctx, "hashing", f.Name, err, ph.outbox)
 				continue

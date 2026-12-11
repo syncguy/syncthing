@@ -146,9 +146,22 @@ func (s *folderDB) Update(device protocol.DeviceID, fs []protocol.FileInfo, opti
 			if err != nil {
 				return wrap(err, "marshal blocklist")
 			}
-			if _, err := insertBlockListStmt.Exec(f.BlocksHash, bs); err != nil {
+			result, err := insertBlockListStmt.Exec(f.BlocksHash, bs)
+			if err != nil {
 				return wrap(err, "insert blocklist")
-			} else if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
+			}
+			if hasWeakHashes(f.Blocks) {
+				inserted, err := result.RowsAffected()
+				if err != nil {
+					return wrap(err, "insert blocklist rows affected")
+				}
+				if inserted == 0 {
+					if err := mergeBlockListWeakHashes(tx, f.BlocksHash, f.Blocks, device == protocol.LocalDeviceID); err != nil {
+						return wrap(err, "merge blocklist weak hashes")
+					}
+				}
+			}
+			if device == protocol.LocalDeviceID && !options.SkipBlockIndex {
 				// Insert all blocks
 				if err := s.insertBlocksLocked(txp, f.BlocksHash, f.Blocks); err != nil {
 					return wrap(err, "insert blocks")

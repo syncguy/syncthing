@@ -608,24 +608,28 @@ func (f *FileInfo) setNoContent() {
 }
 
 type BlockInfo struct {
-	Hash   []byte
-	Offset int64
-	Size   int
+	Hash          []byte
+	Offset        int64
+	Size          int
+	WeakHash      uint32
+	WeakHashLocal bool // computed from verified local bytes; never serialized
 }
 
 func (b BlockInfo) ToWire() *bep.BlockInfo {
 	return &bep.BlockInfo{
-		Hash:   b.Hash,
-		Offset: b.Offset,
-		Size:   int32(b.Size),
+		Hash:     b.Hash,
+		Offset:   b.Offset,
+		Size:     int32(b.Size),
+		WeakHash: b.WeakHash,
 	}
 }
 
 func BlockInfoFromWire(w *bep.BlockInfo) BlockInfo {
 	return BlockInfo{
-		Hash:   w.Hash,
-		Offset: w.Offset,
-		Size:   int(w.Size),
+		Hash:     w.Hash,
+		Offset:   w.Offset,
+		Size:     int(w.Size),
+		WeakHash: w.WeakHash,
 	}
 }
 

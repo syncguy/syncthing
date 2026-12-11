@@ -87,6 +87,7 @@ type FolderConfiguration struct {
 	SyncXattrs              bool                        `json:"syncXattrs" xml:"syncXattrs"`
 	SendXattrs              bool                        `json:"sendXattrs" xml:"sendXattrs"`
 	BlockIndexing           bool                        `json:"blockIndexing" xml:"blockIndexing" default:"true"`
+	WeakHashMinSizeMiB      int64                       `json:"weakHashMinSizeMiB" xml:"weakHashMinSizeMiB"`
 	XattrFilter             XattrFilter                 `json:"xattrFilter" xml:"xattrFilter"`
 	// Legacy deprecated
 	DeprecatedReadOnly       bool    `json:"-" xml:"ro,attr,omitempty"`        // Deprecated: Do not use.
@@ -110,6 +111,11 @@ type XattrFilter struct {
 type XattrFilterEntry struct {
 	Match  string `json:"match" xml:"match,attr"`
 	Permit bool   `json:"permit" xml:"permit,attr"`
+}
+
+// WeakHashEnabled reports whether plaintext weak signatures are enabled for a file.
+func (f FolderConfiguration) WeakHashEnabled(size int64) bool {
+	return f.Type != FolderTypeReceiveEncrypted && f.WeakHashMinSizeMiB > 0 && size/(1<<20) >= f.WeakHashMinSizeMiB
 }
 
 func (f FolderConfiguration) Copy() FolderConfiguration {

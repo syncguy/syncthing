@@ -265,15 +265,26 @@ func (s *sharedPullerState) failed() error {
 	return err
 }
 
+// hasMissingWeakHashes avoids allocating receiver collection state for rich lists.
+func hasMissingWeakHashes(blocks []protocol.BlockInfo) bool {
+	for _, block := range blocks {
+		if block.Size > 0 && block.WeakHash == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // rememberWeak is called only after SHA verification and successful writing of buf.
+// A received nonzero signature is a hint, not something to rehash.
 func (s *sharedPullerState) rememberWeak(block protocol.BlockInfo, buf []byte) {
-	if s.collectWeak && block.Size > 0 && len(buf) == block.Size {
+	if s.collectWeak && block.WeakHash == 0 && block.Size > 0 && len(buf) == block.Size {
 		s.rememberWeakValue(block, adler32.Checksum(buf))
 	}
 }
 
 func (s *sharedPullerState) rememberWeakZero(block protocol.BlockInfo) {
-	if s.collectWeak && block.IsEmpty() {
+	if s.collectWeak && block.WeakHash == 0 && block.IsEmpty() {
 		s.rememberWeakValue(block, uint32(block.Size%65521)<<16|1)
 	}
 }
@@ -285,7 +296,7 @@ func (s *sharedPullerState) rememberWeakValue(block protocol.BlockInfo, value ui
 		return
 	}
 	target := s.file.Blocks[idx]
-	if target.Offset != block.Offset || target.Size != block.Size || !slices.Equal(target.Hash, block.Hash) {
+	if target.WeakHash != 0 || target.Offset != block.Offset || target.Size != block.Size || !slices.Equal(target.Hash, block.Hash) {
 		return
 	}
 	s.mut.Lock()

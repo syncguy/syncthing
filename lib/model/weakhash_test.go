@@ -25,8 +25,11 @@ func TestWeakHashPullerStateConcurrent(t *testing.T) {
 		buffers[i] = bytes.Repeat([]byte{byte(i)}, blockSize)
 		hash := sha256.Sum256(buffers[i])
 		file.Blocks = append(file.Blocks, protocol.BlockInfo{
-			Hash: hash[:], Offset: int64(i * blockSize), Size: blockSize, WeakHash: 42,
+			Hash: hash[:], Offset: int64(i * blockSize), Size: blockSize,
 		})
+		if i%2 == 1 {
+			file.Blocks[i].WeakHash = 42
+		}
 	}
 	state := &sharedPullerState{
 		file: file, collectWeak: true, pullNeeded: count,
@@ -53,10 +56,14 @@ func TestWeakHashPullerStateConcurrent(t *testing.T) {
 		t.Fatal("pending pulls remain")
 	}
 	for i, block := range got.Blocks {
-		if !block.WeakHashLocal || block.WeakHash != adler32.Checksum(buffers[i]) {
+		if i%2 == 1 {
+			if block.WeakHashLocal || block.WeakHash != 42 {
+				t.Fatalf("block %d: received signature changed", i)
+			}
+		} else if !block.WeakHashLocal || block.WeakHash != adler32.Checksum(buffers[i]) {
 			t.Fatalf("block %d: incorrect computed Adler-32", i)
 		}
-		if file.Blocks[i].WeakHash != 42 || file.Blocks[i].WeakHashLocal {
+		if file.Blocks[i].WeakHashLocal || file.Blocks[i].WeakHash != uint32(i%2)*42 {
 			t.Fatalf("block %d: immutable input modified", i)
 		}
 	}

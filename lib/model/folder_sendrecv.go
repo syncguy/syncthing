@@ -1197,7 +1197,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	})
 
 	s := newSharedPullerState(file, f.mtimefs, f.folderID, tempName, blocks, reused, f.IgnorePerms || file.NoPermissions, hasCurFile, curFile, !f.DisableSparseFiles, !f.DisableFsync)
-	if collectWeak {
+	if collectWeak && hasMissingWeakHashes(file.Blocks) {
 		s.collectWeak = true
 		s.weakHashes = make([]uint32, len(file.Blocks))
 		s.weakComputed = make([]bool, len(file.Blocks))
@@ -1218,16 +1218,19 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int) {
 	// Check for an old temporary file which might have some blocks we could
 	// reuse.
-	var minWeakSize int64
-	if f.WeakHashEnabled(file.Size) {
-		minWeakSize = f.WeakHashMinSizeMiB
+	collectMissing := f.WeakHashEnabled(file.Size) && hasMissingWeakHashes(file.Blocks)
+	hashTemp := func() ([]protocol.BlockInfo, error) {
+		if collectMissing {
+			return scanner.HashFileWithMissingWeakHashes(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), file.Blocks)
+		}
+		return scanner.HashFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil)
 	}
-	tempBlocks, err := scanner.HashFileWithWeakHash(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil, minWeakSize)
+	tempBlocks, err := hashTemp()
 	if err != nil {
 		var caseErr *fs.CaseConflictError
 		if errors.As(err, &caseErr) {
 			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr == nil {
-				tempBlocks, err = scanner.HashFileWithWeakHash(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil, minWeakSize)
+				tempBlocks, err = hashTemp()
 			}
 		}
 	}
@@ -1252,7 +1255,7 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 			blocks = append(blocks, block)
 		} else {
 			reused = append(reused, i)
-			if minWeakSize > 0 && i < len(tempBlocks) {
+			if collectMissing && block.WeakHash == 0 && i < len(tempBlocks) {
 				temp := tempBlocks[i]
 				if temp.WeakHashLocal && temp.Offset == block.Offset && temp.Size == block.Size && bytes.Equal(temp.Hash, block.Hash) {
 					file.Blocks[i].WeakHash = temp.WeakHash

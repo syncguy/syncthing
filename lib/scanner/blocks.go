@@ -46,6 +46,14 @@ func Blocks(ctx context.Context, r io.Reader, blocksize int, sizehint int64, cou
 }
 
 func blocksWithWeakHash(ctx context.Context, r io.Reader, blocksize int, sizehint int64, counter Counter, weak bool) ([]protocol.BlockInfo, error) {
+	var want func(int) bool
+	if weak {
+		want = func(int) bool { return true }
+	}
+	return blocksWithWeakHashSelection(ctx, r, blocksize, sizehint, counter, want)
+}
+
+func blocksWithWeakHashSelection(ctx context.Context, r io.Reader, blocksize int, sizehint int64, counter Counter, want func(int) bool) ([]protocol.BlockInfo, error) {
 	if counter == nil {
 		counter = &noopCounter{}
 	}
@@ -68,10 +76,10 @@ func blocksWithWeakHash(ctx context.Context, r io.Reader, blocksize int, sizehin
 
 	hf := hashPool.Get().(hash.Hash) //nolint:forcetypeassert
 	var wh hash.Hash32
-	var writer io.Writer = hf
-	if weak {
+	var both io.Writer
+	if want != nil {
 		wh = adler32.New()
-		writer = io.MultiWriter(hf, wh)
+		both = io.MultiWriter(hf, wh)
 	}
 	// A 32k buffer is used for copying into the hash function.
 	buf := bufPool.Get().(*[bufSize]byte)[:] //nolint:forcetypeassert
@@ -90,6 +98,11 @@ func blocksWithWeakHash(ctx context.Context, r io.Reader, blocksize int, sizehin
 		default:
 		}
 
+		var writer io.Writer = hf
+		collect := want != nil && want(len(blocks))
+		if collect {
+			writer = both
+		}
 		lr.N = int64(blocksize)
 		n, err := io.CopyBuffer(writer, lr, buf)
 		if err != nil {
@@ -113,7 +126,7 @@ func blocksWithWeakHash(ctx context.Context, r io.Reader, blocksize int, sizehin
 			Hash:   thisHash,
 		}
 
-		if wh != nil {
+		if collect {
 			b.WeakHash = wh.Sum32()
 			b.WeakHashLocal = true
 			wh.Reset()

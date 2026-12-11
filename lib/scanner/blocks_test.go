@@ -166,3 +166,20 @@ func TestBlocksWithWeakHash(t *testing.T) {
 		}
 	}
 }
+
+func TestBlocksWithMissingWeakHash(t *testing.T) {
+	data := []byte("abcdefghij")
+	got, err := blocksWithWeakHashSelection(t.Context(), bytes.NewReader(data), 3, int64(len(data)), nil, func(i int) bool { return i%2 == 0 })
+	if err != nil || len(got) != 4 {
+		t.Fatalf("blocks: %v", err)
+	}
+	for i, b := range got {
+		if i%2 == 0 {
+			if !b.WeakHashLocal || b.WeakHash != adler32.Checksum(data[b.Offset : b.Offset+int64(b.Size)]) {
+				t.Fatalf("block %d: missing signature", i)
+			}
+		} else if b.WeakHash != 0 || b.WeakHashLocal {
+			t.Fatalf("block %d: unnecessary signature", i)
+		}
+	}
+}

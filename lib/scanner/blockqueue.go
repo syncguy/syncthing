@@ -22,6 +22,19 @@ func HashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 
 // HashFileWithWeakHash computes Adler-32 in the same pass when the actual file size meets the positive MiB threshold.
 func HashFileWithWeakHash(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, counter Counter, minSizeMiB int64) ([]protocol.BlockInfo, error) {
+	return hashFile(ctx, folderID, fs, path, blockSize, counter, minSizeMiB, nil)
+}
+
+// HashFileWithMissingWeakHashes hashes a temporary file, collecting Adler-32
+// only for positions missing a signature in the desired file. The caller
+// has already checked the folder setting and the desired file size.
+func HashFileWithMissingWeakHashes(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, target []protocol.BlockInfo) ([]protocol.BlockInfo, error) {
+	return hashFile(ctx, folderID, fs, path, blockSize, nil, 0, func(i int) bool {
+		return i < len(target) && target[i].WeakHash == 0
+	})
+}
+
+func hashFile(ctx context.Context, folderID string, fs fs.Filesystem, path string, blockSize int, counter Counter, minSizeMiB int64, want func(int) bool) ([]protocol.BlockInfo, error) {
 	fd, err := fs.Open(path)
 	if err != nil {
 		l.Debugln("open:", err)
@@ -41,7 +54,10 @@ func HashFileWithWeakHash(ctx context.Context, folderID string, fs fs.Filesystem
 
 	// Hash the file. This may take a while for large files.
 
-	blocks, err := blocksWithWeakHash(ctx, fd, blockSize, size, counter, minSizeMiB > 0 && size/(1<<20) >= minSizeMiB)
+	if minSizeMiB > 0 && size/(1<<20) >= minSizeMiB {
+		want = func(int) bool { return true }
+	}
+	blocks, err := blocksWithWeakHashSelection(ctx, fd, blockSize, size, counter, want)
 	if err != nil {
 		l.Debugln("blocks:", err)
 		return nil, err

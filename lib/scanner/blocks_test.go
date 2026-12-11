@@ -175,7 +175,7 @@ func TestBlocksWithMissingWeakHash(t *testing.T) {
 	}
 	for i, b := range got {
 		if i%2 == 0 {
-			if !b.WeakHashLocal || b.WeakHash != adler32.Checksum(data[b.Offset : b.Offset+int64(b.Size)]) {
+			if !b.WeakHashLocal || b.WeakHash != adler32.Checksum(data[b.Offset:b.Offset+int64(b.Size)]) {
 				t.Fatalf("block %d: missing signature", i)
 			}
 		} else if b.WeakHash != 0 || b.WeakHashLocal {

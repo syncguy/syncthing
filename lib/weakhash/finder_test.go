@@ -1,0 +1,89 @@
+// Copyright (C) 2026 The Syncthing Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package weakhash
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"hash/adler32"
+	"io"
+	"math/rand"
+	"slices"
+	"testing"
+)
+
+func TestFinderMatchesEveryWindow(t *testing.T) {
+	data := make([]byte, 66000)
+	rand.New(rand.NewSource(1)).Read(data)
+	for _, size := range []int{1, 7, 257, 65521, 65529} {
+		hashes := []uint32{0}
+		want := make(map[uint32][]int64)
+		for _, off := range []int{0, 1, 100, min(65535, len(data)-size), len(data) - size} {
+			h := adler32.Checksum(data[off : off+size])
+			hashes = append(hashes, h)
+			want[h] = nil
+		}
+		for off := 0; off <= len(data)-size; off++ {
+			h := adler32.Checksum(data[off : off+size])
+			if hits, ok := want[h]; ok && len(hits) < maxHits {
+				want[h] = append(hits, int64(off))
+			}
+		}
+		f, err := NewFinder(t.Context(), bytes.NewReader(data), int64(len(data)), size, hashes, Limits{1 << 20, 2 << 20, 1 << 20, 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for h, offsets := range want {
+			if !slices.Equal(f.Offsets(h), offsets) {
+				t.Fatalf("size %d hash %x: got %v, want %v", size, h, f.Offsets(h), offsets)
+			}
+		}
+		if f.Stats().Windows != int64(len(data)-size+1) {
+			t.Fatal("wrong window count")
+		}
+	}
+}
+
+func TestFinderFirstTenAndBudgets(t *testing.T) {
+	data := bytes.Repeat([]byte{9}, 100)
+	h := adler32.Checksum(data[:4])
+	f, err := NewFinder(t.Context(), bytes.NewReader(data), int64(len(data)), 4, []uint32{h}, Limits{20, 24, 4, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.Offsets(h), []int64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) || f.Stats().ScanBytes != 20 {
+		t.Fatalf("cap or scan budget violated: %+v", f.Stats())
+	}
+	buf := make([]byte, 4)
+	if err := f.ReadCandidate(t.Context(), 9, buf); err != nil || !bytes.Equal(buf, data[:4]) {
+		t.Fatalf("candidate: %v", err)
+	}
+	if err := f.ReadCandidate(t.Context(), 0, buf); !errors.Is(err, ErrBudget) {
+		t.Fatalf("expected budget exhaustion, got %v", err)
+	}
+	if f.Stats().ReadBytes != 24 || f.Stats().SHABytes != 4 {
+		t.Fatalf("budget counters: %+v", f.Stats())
+	}
+}
+
+func TestFinderCancellationAndShortRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	limits := Limits{100, 100, 100, 2}
+	r := bytes.NewReader([]byte("abc"))
+	if _, err := NewFinder(ctx, r, 3, 3, []uint32{1}, limits); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	if _, err := NewFinder(t.Context(), r, 10, 4, []uint32{1}, limits); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short read: %v", err)
+	}
+	f, err := NewFinder(t.Context(), r, 3, 4, []uint32{1}, limits)
+	if err != nil || f.Stats().ReadBytes != 0 {
+		t.Fatalf("small source: %v", err)
+	}
+}

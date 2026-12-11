@@ -19,7 +19,7 @@ FOLDER = "rolling-lab"
 FILE = "payload.bin"
 MIB = 1024 * 1024
 OLD = random.Random(20261211).randbytes(2 * MIB - 17)
-NEW = b"rolling-shift-017" + b"!" + OLD
+NEW = b"rolling-shift-017" + OLD
 assert len(NEW) == 2 * MIB
 ENV = dict(os.environ, GOMAXPROCS="2", GOMEMLIMIT="256MiB",
            STNOUPGRADE="1", STNORESTART="1", STNOBROWSER="1")
@@ -280,6 +280,20 @@ def phase(nodes, data, label, report):
     path.write_bytes(data)
     # Explicit scan: no background watcher or rescan interval.
     src.api(f"db/scan?folder={FOLDER}", "POST")
+    # Observe the actual received index before local file completion. This separates
+    # received weak metadata from later local enrichment even though blocklists are shared.
+    pending = {}
+    if label in ("generation1", "generation2"):
+        def incoming():
+            for i,n in enumerate(nodes[1:], 1):
+                if i in pending:
+                    continue
+                rows = n.rows(data)
+                remote = [r for r in rows if r["device"] == nodes[i-1].id and r["remoteSequence"] is not None]
+                if remote and not any(r["remoteSequence"] is None for r in rows):
+                    pending[i] = remote[0]
+            return len(pending) == len(nodes)-1
+        wait(f"{label} received index before finish", incoming)
     for n in nodes:
         wait(f"{label} {n.name} convergence", lambda n=n: n.ready(data))
     for n in nodes:
@@ -301,9 +315,15 @@ def phase(nodes, data, label, report):
             check(req == downloaded, f"{n.name}: requests {req} != downloaded {downloaded}")
             check(local + downloaded == len(s["local"]["sizes"]), f"{n.name}: block accounting")
             shifted = sum(int(v) for v in re.findall(r'Rolling Adler-32 search.*?matched=(\d+)', log))
+            # Prove that the two fixture generations share no aligned block SHA.
+            blocksize = s["local"]["sizes"][0]
+            if label == "generation2":
+                old_aligned = {sha(OLD[j:j+blocksize]) for j in range(0,len(OLD),blocksize)}
+                new_aligned = {sha(NEW[j:j+blocksize]) for j in range(0,len(NEW),blocksize)}
+                check(not old_aligned & new_aligned, "fixture has native aligned reuse")
             # For this fixture every matched full block is necessarily shifted:
             # nonzero insertion, unique strong hashes, no equal aligned blocks.
-            s.update({"requests":req,"downloaded":downloaded,"localBlocks":local,
+            s.update({"incomingBeforeFinish":pending.get(i), "requests":req,"downloaded":downloaded,"localBlocks":local,
                       "finderMatched":shifted,"shiftedBlocks":shifted,
                       "payloadBytes":downloaded * s["local"]["sizes"][0]
                           if len(set(s["local"]["sizes"])) == 1 else None,
@@ -341,6 +361,11 @@ def case(root, topology, mode, binaries, report):
                 check(s["local"]["nonzero"] == (len(s["local"]["sizes"]) if expected else 0),
                       f"{n.name}: unexpected Adler count in {mode}")
             if i:
+                for s in (a,b):
+                    inbound = s["incomingBeforeFinish"]
+                    expected_inbound = n.kind == "mod" and nodes[i-1].kind == "mod" and mode in ("on","wire")
+                    check(inbound["nonzero"] == (len(inbound["sizes"]) if expected_inbound else 0),
+                          f"{n.name}: received weak before finish mismatch in {mode}")
                 check(b["indexUpdatesFromPrevious"] > 0, f"{n.name}: missing actual IndexUpdate")
                 should_shift = mode == "on" and n.kind == "mod" and nodes[i-1].kind == "mod"
                 check((b["shiftedBlocks"] > 0) == should_shift, f"{n.name}: shifted expectation")
@@ -413,7 +438,8 @@ def main():
         name = "-".join(topology) + "-" + mode
         root = work / name
         root.mkdir()
-        report = {"scenario":name, "topology":topology,"mode":mode,"phases":[],"result":"FAIL"}
+        report = {"scenario":name, "topology":topology,"mode":mode,"phases":[],"result":"FAIL",
+                  "buildIdentity":json.loads((reports/"build-identity.json").read_text())}
         try:
             case(root, topology, mode, binaries, report)
         except Exception:

@@ -99,3 +99,45 @@ func Test_standardBlockPullReorderer_Reorder(t *testing.T) {
 		})
 	}
 }
+
+func TestStandardBlockPullReordererPreparedDevices(t *testing.T) {
+	devices := []protocol.DeviceID{myID, device1, device2}
+	slices.SortFunc(devices, func(a, b protocol.DeviceID) int { return a.Compare(b) })
+	backing := []protocol.DeviceID{devices[2], devices[1], devices[0], devices[1], devices[2]}
+	before := slices.Clone(backing)
+	p := newStandardBlockPullReorderer(devices[1], backing[:4])
+	p.shuffle = func(any) {}
+	if p.count != 3 || p.myIndex != 1 || !slices.Equal(backing, before) {
+		t.Fatalf("Incorrect device partition: index=%d count=%d", p.myIndex, p.count)
+	}
+	blocks := make([]protocol.BlockInfo, 7)
+	for i := range blocks {
+		blocks[i].Offset = int64(i)
+	}
+	got := p.Reorder(blocks)
+	var offsets []int64
+	for _, b := range got {
+		offsets = append(offsets, b.Offset)
+	}
+	if !slices.Equal(offsets, []int64{3, 4, 5, 0, 1, 2, 6}) {
+		t.Fatalf("Unexpected order: %v", offsets)
+	}
+	withoutSelf := newStandardBlockPullReorderer(devices[1], []protocol.DeviceID{devices[2], devices[0]})
+	if withoutSelf.count != p.count || withoutSelf.myIndex != p.myIndex {
+		t.Fatal("Partition depends on presence of self")
+	}
+}
+
+func TestStandardBlockPullReordererPartition1914(t *testing.T) {
+	devices := []protocol.DeviceID{{1}, {2}, {3}, {4}}
+	p := newStandardBlockPullReorderer(devices[2], devices)
+	parts := chunk(make([]protocol.BlockInfo, 1914), p.count)
+	if p.count != 4 || p.myIndex != 2 || len(parts) != 4 {
+		t.Fatalf("Incorrect partition: count=%d index=%d parts=%d", p.count, p.myIndex, len(parts))
+	}
+	for i, want := range []int{479, 479, 479, 477} {
+		if len(parts[i]) != want {
+			t.Fatalf("Part %d length=%d, want %d", i, len(parts[i]), want)
+		}
+	}
+}

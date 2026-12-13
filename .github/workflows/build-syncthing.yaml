@@ -189,8 +189,17 @@ jobs:
       - name: Run standard short test suite on Windows
         shell: pwsh
         run: |
-          # build.go test uses extra tags directly, not the -no-upgrade flag.
-          go run build.go -tags "$env:TAGS noupgrade" test
+          # Same package scope and short-test timeout as build.go test.
+          # The upstream upgrade server requires APIs omitted by noupgrade
+          # and is not part of our Windows client package.
+          $tags = "$env:TAGS noupgrade"
+          $excluded = 'github.com/syncthing/syncthing/cmd/infra/stupgrades'
+          $all = @(go list -tags $tags ./internal/... ./lib/... ./cmd/...)
+          if ($LASTEXITCODE -ne 0 -or $all.Count -eq 0) { throw "Cannot enumerate test packages" }
+          $packages = @($all | Where-Object { $_ -cne $excluded })
+          if ($packages.Count -eq 0 -or $packages -cnotcontains 'github.com/syncthing/syncthing/cmd/syncthing') { throw "Client test package missing" }
+          if ($all -ccontains $excluded) { Write-Host "Excluded upgrade-only infrastructure package: $excluded" }
+          go test -short -timeout 120s -tags $tags @packages
           if ($LASTEXITCODE -ne 0) { throw "Syncthing tests failed" }
 
       - name: Run Finder diagnostics and I/O regression tests

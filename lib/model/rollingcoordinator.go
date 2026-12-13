@@ -51,7 +51,7 @@ type rollingProducer struct {
 	unregister  func()
 	snapshot    func() (net int, valid bool)
 	reserve     func(index int) bool
-	claim       func() bool
+	claim       func(deadline time.Time) bool
 	run         func(first int, grantedAt time.Time, release func())
 }
 
@@ -85,7 +85,7 @@ func (i *rollingIteration) sealAndWait() {
 	c := i.coord
 	c.mu.Lock()
 	i.sealed = true
-	actions := c.reconcileLocked(c.now(), nil)
+	actions := c.reconcileLocked(nil)
 	c.mu.Unlock()
 	runRollingActions(actions)
 	i.wg.Wait()
@@ -119,7 +119,7 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 			c.offers[p] = struct{}{}
 		}
 	}
-	actions := c.reconcileLocked(c.now(), nil)
+	actions := c.reconcileLocked(nil)
 	c.mu.Unlock()
 	runRollingActions(actions)
 }
@@ -148,7 +148,7 @@ func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode)
 			actions = c.withdrawLocked(p, rollingDirect, actions)
 		}
 	}
-	actions = c.reconcileLocked(c.now(), actions)
+	actions = c.reconcileLocked(actions)
 	mode := p.mode
 	c.mu.Unlock()
 	runRollingActions(actions)
@@ -157,7 +157,7 @@ func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode)
 
 func (c *rollingCoordinator) changed() {
 	c.mu.Lock()
-	actions := c.reconcileLocked(c.now(), nil)
+	actions := c.reconcileLocked(nil)
 	c.mu.Unlock()
 	runRollingActions(actions)
 }
@@ -217,7 +217,7 @@ func (c *rollingCoordinator) bestLocked(readyOnly bool) *rollingProducer {
 	return nil
 }
 
-func (c *rollingCoordinator) reconcileLocked(now time.Time, actions []func()) []func() {
+func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 	if c.active != nil {
 		return actions
 	}
@@ -234,7 +234,7 @@ func (c *rollingCoordinator) reconcileLocked(now time.Time, actions []func()) []
 		if d := c.draining; d != nil {
 			net, valid, eligible := c.eligibleLocked(d.p)
 			switch {
-			case !valid || !eligible || !now.Before(d.deadline):
+			case !valid || !eligible || !c.now().Before(d.deadline):
 				actions = c.withdrawLocked(d.p, rollingDirect, actions)
 				continue
 			case net == 0:
@@ -244,7 +244,6 @@ func (c *rollingCoordinator) reconcileLocked(now time.Time, actions []func()) []
 				if p == nil {
 					return actions
 				}
-				actions = c.withdrawLocked(d.p, rollingDirect, actions)
 			}
 		} else {
 			p = c.bestLocked(false)
@@ -258,22 +257,36 @@ func (c *rollingCoordinator) reconcileLocked(now time.Time, actions []func()) []
 			continue
 		}
 		if net != 0 {
-			p.mode = rollingFrozen
-			d := &rollingIntent{p: p, deadline: now.Add(rollingDrainTimeout), stop: make(chan struct{})}
-			c.draining = d
-			p.iter.wg.Add(1)
-			return append(actions, func() { go c.watch(d) })
+			// Prefer an immediately ready producer before freezing a busy one.
+			if ready := c.bestLocked(true); ready != nil {
+				p = ready
+			} else {
+				p.mode = rollingFrozen
+				d := &rollingIntent{p: p, deadline: c.now().Add(rollingDrainTimeout), stop: make(chan struct{})}
+				c.draining = d
+				p.iter.wg.Add(1)
+				return append(actions, func() { go c.watch(d) })
+			}
 		}
-		if !p.claim() {
+		var deadline time.Time
+		if d := c.draining; d != nil && d.p == p {
+			deadline = d.deadline
+		}
+		if !p.claim(deadline) {
 			actions = c.withdrawLocked(p, rollingDirect, actions)
 			continue
 		}
 		delete(c.offers, p)
-		if c.draining != nil {
-			actions = c.clearIntentLocked(actions)
+		if d := c.draining; d != nil {
+			if d.p != p {
+				// Only displace the frozen producer after a successful claim.
+				actions = c.withdrawLocked(d.p, rollingDirect, actions)
+			} else {
+				actions = c.clearIntentLocked(actions)
+			}
 		}
 		p.mode = rollingTaken
-		g := &rollingGrant{p: p, first: p.next, grantedAt: now}
+		g := &rollingGrant{p: p, first: p.next, grantedAt: c.now()}
 		c.active = g
 		c.lastFolder = p.policy.folder
 		p.iter.detached++
@@ -303,7 +316,7 @@ func (c *rollingCoordinator) watch(d *rollingIntent) {
 	c.mu.Lock()
 	var actions []func()
 	if c.draining == d {
-		actions = c.reconcileLocked(c.now(), nil)
+		actions = c.reconcileLocked(nil)
 	}
 	c.mu.Unlock()
 	runRollingActions(actions)
@@ -314,7 +327,7 @@ func (c *rollingCoordinator) release(g *rollingGrant) {
 	var actions []func()
 	if c.active == g {
 		c.active = nil
-		actions = c.reconcileLocked(c.now(), nil)
+		actions = c.reconcileLocked(nil)
 	}
 	c.mu.Unlock()
 	runRollingActions(actions)
@@ -326,7 +339,7 @@ func (c *rollingCoordinator) runGrant(g *rollingGrant) {
 	defer func() {
 		c.mu.Lock()
 		p.iter.detached--
-		actions := c.reconcileLocked(c.now(), nil)
+		actions := c.reconcileLocked(nil)
 		c.mu.Unlock()
 		runRollingActions(actions)
 	}()

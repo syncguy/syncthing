@@ -31,19 +31,15 @@ func New(max int) *Semaphore {
 }
 
 func (s *Semaphore) TakeWithContext(ctx context.Context, size int) error {
-	done := make(chan struct{})
-	var err error
-	go func() {
-		err = s.takeInner(ctx, size)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-ctx.Done():
+	// Synchronize the cancellation notification with the condition check and
+	// Wait so a broadcast cannot be lost just before the waiter registers.
+	stop := context.AfterFunc(ctx, func() {
+		s.mut.Lock()
 		s.cond.Broadcast()
-		<-done
-	}
-	return err
+		s.mut.Unlock()
+	})
+	defer stop()
+	return s.takeInner(ctx, size)
 }
 
 func (s *Semaphore) Take(size int) {
@@ -51,27 +47,19 @@ func (s *Semaphore) Take(size int) {
 }
 
 func (s *Semaphore) takeInner(ctx context.Context, size int) error {
-	// Checking context for size <= s.available is required for testing and doesn't do any harm.
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	if size > s.max {
-		size = s.max
-	}
-	for size > s.available {
-		s.cond.Wait()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if size > s.max {
 			size = s.max
 		}
+		if size <= s.available {
+			break
+		}
+		s.cond.Wait()
 	}
 	s.available -= size
 	return nil

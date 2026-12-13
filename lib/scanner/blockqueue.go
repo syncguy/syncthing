@@ -93,9 +93,10 @@ type parallelHasher struct {
 	done               chan<- struct{}
 	wg                 sync.WaitGroup
 	weakHashMinSizeMiB int64
+	computeWeak        bool
 }
 
-func newParallelHasher(ctx context.Context, folderID string, fs fs.Filesystem, workers int, outbox chan<- ScanResult, inbox <-chan protocol.FileInfo, counter Counter, done chan<- struct{}, minSizeMiB int64) {
+func newParallelHasher(ctx context.Context, folderID string, fs fs.Filesystem, workers int, outbox chan<- ScanResult, inbox <-chan protocol.FileInfo, counter Counter, done chan<- struct{}, minSizeMiB int64, computeWeak bool) {
 	ph := &parallelHasher{
 		folderID:           folderID,
 		fs:                 fs,
@@ -104,6 +105,7 @@ func newParallelHasher(ctx context.Context, folderID string, fs fs.Filesystem, w
 		counter:            counter,
 		done:               done,
 		weakHashMinSizeMiB: minSizeMiB,
+		computeWeak:        computeWeak,
 	}
 
 	ph.wg.Add(workers)
@@ -130,7 +132,11 @@ func (ph *parallelHasher) hashFiles(ctx context.Context) {
 				panic("Bug. Asked to hash a directory or a deleted file.")
 			}
 
-			blocks, err := HashFileWithWeakHash(ctx, ph.folderID, ph.fs, f.Name, f.BlockSize(), ph.counter, ph.weakHashMinSizeMiB)
+			var want func(int) bool
+			if ph.computeWeak {
+				want = func(int) bool { return true }
+			}
+			blocks, err := hashFile(ctx, ph.folderID, ph.fs, f.Name, f.BlockSize(), ph.counter, ph.weakHashMinSizeMiB, want)
 			if err != nil {
 				handleError(ctx, "hashing", f.Name, err, ph.outbox)
 				continue

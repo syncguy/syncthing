@@ -31,6 +31,21 @@ type ProgressEmitter struct {
 	mut                sync.Mutex
 
 	timer *time.Timer
+
+	// Last published UI values. Attempt identity matters even when the
+	// replacement has identical counters and clock timestamps.
+	lastUI map[progressKey]progressIdentity
+}
+
+type progressKey struct {
+	folder string
+	name   string
+}
+
+type progressIdentity struct {
+	attemptID uint64
+	created   time.Time
+	progress  PullerProgress
 }
 
 type progressUpdate struct {
@@ -67,38 +82,17 @@ func (t *ProgressEmitter) Serve(ctx context.Context) error {
 	t.cfg.Subscribe(t)
 	defer t.cfg.Unsubscribe(t)
 
-	var lastUpdate time.Time
-	var lastCount, newCount int
 	for {
 		select {
 		case <-ctx.Done():
 			slog.Debug("Progress emitter: stopping")
 			return nil
 		case <-t.timer.C:
-			t.mut.Lock()
-
-			newLastUpdated := lastUpdate
-			newCount = t.lenRegistryLocked()
-			var progressUpdates []progressUpdate
-			for _, pullers := range t.registry {
-				for _, puller := range pullers {
-					if updated := puller.Updated(); updated.After(newLastUpdated) {
-						newLastUpdated = updated
-					}
-				}
+			output, changed, progressUpdates := t.tick()
+			if changed {
+				t.evLogger.Log(events.DownloadProgress, output)
+				l.Debugf("progress emitter: emitting %#v", output)
 			}
-
-			if !newLastUpdated.Equal(lastUpdate) || newCount != lastCount {
-				lastUpdate = newLastUpdated
-				lastCount = newCount
-				t.sendDownloadProgressEventLocked()
-				progressUpdates = t.computeProgressUpdates()
-			}
-
-			if newCount != 0 {
-				t.timer.Reset(t.interval)
-			}
-			t.mut.Unlock()
 
 			// Do the sending outside of the lock.
 			// If these send block, the whole process of reporting progress to others stops, but that's probably fine.
@@ -114,26 +108,64 @@ func (t *ProgressEmitter) Serve(ctx context.Context) error {
 	}
 }
 
-func (t *ProgressEmitter) sendDownloadProgressEventLocked() {
+// tick compares and publishes the exact same snapshot. BEP deltas are
+// independent of UI changes (for example, a peer may just have subscribed).
+// The caller logs and sends outside the registry lock.
+func (t *ProgressEmitter) tick() (map[string]map[string]*PullerProgress, bool, []progressUpdate) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	snapshots := t.snapshotsLocked()
+	current := make(map[progressKey]progressIdentity)
 	output := make(map[string]map[string]*PullerProgress)
-	for folder, pullers := range t.registry {
-		if len(pullers) == 0 {
-			continue
-		}
-		output[folder] = make(map[string]*PullerProgress)
-		for name, puller := range pullers {
-			output[folder][name] = puller.Progress()
+	changed := false
+	for folder, pullers := range snapshots {
+		for _, puller := range pullers {
+			key := progressKey{folder, puller.file.Name}
+			value := progressIdentity{puller.attemptID, puller.created, puller.progress}
+			current[key] = value
+			if previous, ok := t.lastUI[key]; !ok || previous != value {
+				changed = true
+			}
+			if output[folder] == nil {
+				output[folder] = make(map[string]*PullerProgress)
+			}
+			progress := puller.progress
+			output[folder][puller.file.Name] = &progress
 		}
 	}
-	t.evLogger.Log(events.DownloadProgress, output)
-	l.Debugf("progress emitter: emitting %#v", output)
+	if len(current) != len(t.lastUI) {
+		changed = true
+	}
+	t.lastUI = current
+	updates := t.computeSnapshotUpdates(snapshots)
+	if len(current) != 0 {
+		t.timer.Reset(t.interval)
+	}
+	return output, changed, updates
+}
+
+func (t *ProgressEmitter) snapshotsLocked() map[string][]pullerTickSnapshot {
+	snapshots := make(map[string][]pullerTickSnapshot, len(t.registry))
+	for folder, pullers := range t.registry {
+		list := make([]pullerTickSnapshot, 0, len(pullers))
+		for _, puller := range pullers {
+			list = append(list, puller.tickSnapshot())
+		}
+		snapshots[folder] = list
+	}
+	return snapshots
 }
 
 func (t *ProgressEmitter) computeProgressUpdates() []progressUpdate {
+	return t.computeSnapshotUpdates(t.snapshotsLocked())
+}
+
+func (t *ProgressEmitter) computeSnapshotUpdates(snapshots map[string][]pullerTickSnapshot) []progressUpdate {
 	var progressUpdates []progressUpdate
 	for id, conn := range t.connections {
 		for _, folder := range t.foldersByConns[id] {
-			pullers, ok := t.registry[folder]
+			pullers, ok := snapshots[folder]
 			if !ok {
 				// There's never been any puller registered for this folder yet
 				continue
@@ -147,7 +179,7 @@ func (t *ProgressEmitter) computeProgressUpdates() []progressUpdate {
 				t.sentDownloadStates[id] = state
 			}
 
-			activePullers := make([]*sharedPullerState, 0, len(pullers))
+			activePullers := make([]pullerTickSnapshot, 0, len(pullers))
 			for _, puller := range pullers {
 				if puller.folder != folder || puller.file.IsSymlink() || puller.file.IsDirectory() || len(puller.file.Blocks) <= t.minBlocks {
 					continue
@@ -266,7 +298,9 @@ func (t *ProgressEmitter) Deregister(s *sharedPullerState) {
 	}
 
 	l.Debugln("progress emitter: deregistering", s.folder, s.file.Name)
-	delete(t.registry[s.folder], s.file.Name)
+	if t.registry[s.folder][s.file.Name] == s {
+		delete(t.registry[s.folder], s.file.Name)
+	}
 }
 
 // BytesCompleted returns the number of bytes completed in the given folder.
@@ -310,15 +344,24 @@ func (t *ProgressEmitter) emptyLocked() bool {
 func (t *ProgressEmitter) temporaryIndexSubscribe(conn protocol.Connection, folders []string) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
-	t.connections[conn.DeviceID()] = conn
-	t.foldersByConns[conn.DeviceID()] = folders
+	id := conn.DeviceID()
+	if old, ok := t.connections[id]; !ok || old != conn {
+		delete(t.sentDownloadStates, id)
+	}
+	t.connections[id] = conn
+	t.foldersByConns[id] = folders
 }
 
 func (t *ProgressEmitter) temporaryIndexUnsubscribe(conn protocol.Connection) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
-	delete(t.connections, conn.DeviceID())
-	delete(t.foldersByConns, conn.DeviceID())
+	id := conn.DeviceID()
+	if t.connections[id] != conn {
+		return
+	}
+	delete(t.connections, id)
+	delete(t.foldersByConns, id)
+	delete(t.sentDownloadStates, id)
 }
 
 func (t *ProgressEmitter) clearLocked() {

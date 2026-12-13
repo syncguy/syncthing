@@ -52,6 +52,8 @@ type Config struct {
 	Hashers int
 	// Positive MiB threshold for collecting Adler-32 while hashing; zero disables it.
 	WeakHashMinSizeMiB int64
+	// Compute Adler-32 during ordinary hashing regardless of size.
+	ComputeWeak bool
 	// Our vector clock id
 	ShortID protocol.ShortID
 	// Optional progress tick interval which defines how often FolderScanProgress
@@ -138,7 +140,7 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 	// We're not required to emit scan progress events, just kick off hashers,
 	// and feed inputs directly from the walker.
 	if w.ProgressTickIntervalS < 0 {
-		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, toHashChan, nil, nil, w.WeakHashMinSizeMiB)
+		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, toHashChan, nil, nil, w.WeakHashMinSizeMiB, w.ComputeWeak)
 		return finishedChan
 	}
 
@@ -172,7 +174,7 @@ func (w *walker) walk(ctx context.Context) chan ScanResult {
 		done := make(chan struct{})
 		progress := newByteCounter()
 
-		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, realToHashChan, progress, done, w.WeakHashMinSizeMiB)
+		newParallelHasher(ctx, w.Folder, w.Filesystem, w.Hashers, finishedChan, realToHashChan, progress, done, w.WeakHashMinSizeMiB, w.ComputeWeak)
 
 		// A routine which actually emits the FolderScanProgress events
 		// every w.ProgressTicker ticks, until the hasher routines terminate.

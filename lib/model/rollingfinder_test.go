@@ -11,7 +11,9 @@ import (
 	"errors"
 	"hash/adler32"
 	"io"
+	"math"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/syncthing/syncthing/lib/fs"
@@ -298,5 +300,53 @@ func TestRollingFinderAlreadyFailed(t *testing.T) {
 	defer cancel()
 	if ctx.Err() == nil {
 		t.Fatal("already failed file did not cancel new search")
+	}
+}
+
+func TestPreferredRollingCandidate(t *testing.T) {
+	const w = 16
+	for _, tc := range []struct {
+		name    string
+		prev    rollingPrevious
+		target  protocol.BlockInfo
+		offsets []int64
+		end     int64
+		want    int
+	}{
+		{"positive", rollingPrevious{true, 25, 16, w}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{0, 9, 41, 50}, 100, 2},
+		{"negative", rollingPrevious{true, 5, 32, w}, protocol.BlockInfo{Offset: 48, Size: w}, []int64{0, 21}, 100, 1},
+		{"same", rollingPrevious{true, 16, 16, w}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{32}, 100, 0},
+		{"gap", rollingPrevious{true, 25, 16, w}, protocol.BlockInfo{Offset: 48, Size: w}, []int64{41}, 100, -1},
+		{"tail", rollingPrevious{true, 25, 16, w}, protocol.BlockInfo{Offset: 32, Size: 7}, []int64{41}, 100, -1},
+		{"not retained", rollingPrevious{true, 25, 16, w}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{40}, 100, -1},
+		{"prefix end", rollingPrevious{true, 25, 16, w}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{41}, 56, -1},
+		{"overflow", rollingPrevious{true, 25, math.MaxInt64 - 1, w}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{41}, 100, -1},
+		{"no previous", rollingPrevious{}, protocol.BlockInfo{Offset: 32, Size: w}, []int64{41}, 100, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := preferredRollingCandidate(tc.prev, tc.target, tc.offsets, tc.end, w); got != tc.want {
+				t.Fatalf("Preferred index %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRollingCandidateOrder(t *testing.T) {
+	offsets := []int64{5, 10, 15, 20}
+	for preferred := -1; preferred < len(offsets); preferred++ {
+		var got []int64
+		for rank := range offsets {
+			got = append(got, offsets[candidateIndex(rank, preferred)])
+		}
+		want := slices.Clone(offsets)
+		if preferred >= 0 {
+			want = append([]int64{offsets[preferred]}, slices.Delete(want, preferred, preferred+1)...)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("Preferred %d: got %v, want %v", preferred, got, want)
+		}
+	}
+	if !slices.Equal(offsets, []int64{5, 10, 15, 20}) {
+		t.Fatal("Finder offsets mutated")
 	}
 }

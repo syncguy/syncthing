@@ -45,9 +45,9 @@ type sharedPullerState struct {
 	collectWeak   bool
 
 	// Mutable, must be locked for access
-	producerHeld      bool // copier or its successor still owns work
-	netOwners         int  // reserved, queued, waiting or active network tickets
-	finishQueued      bool // the last owner has elected the sole finisher
+	producerHeld      bool               // copier or its successor still owns work
+	netOwners         int                // reserved, queued, waiting or active network tickets
+	finishQueued      bool               // the last owner has elected the sole finisher
 	err               error              // The first error we hit
 	rollingCancel     context.CancelFunc // Cancels the optional active shifted-block search
 	writer            *lockedWriterAt    // Wraps fd to prevent fd closing at the same time as writing

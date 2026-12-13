@@ -25,6 +25,7 @@ type failingIndexDB struct {
 	sequenceErr error
 	updates     int
 	sequences   int
+	reads       int
 }
 
 func (d *failingIndexDB) Update(_ string, _ protocol.DeviceID, _ []protocol.FileInfo, _ ...db.UpdateOption) error {
@@ -35,6 +36,22 @@ func (d *failingIndexDB) Update(_ string, _ protocol.DeviceID, _ []protocol.File
 func (d *failingIndexDB) GetDeviceSequence(_ string, _ protocol.DeviceID) (int64, error) {
 	d.sequences++
 	return 42, d.sequenceErr
+}
+
+func (d *failingIndexDB) GetDeviceFile(_ string, _ protocol.DeviceID, name string) (protocol.FileInfo, bool, error) {
+	d.reads++
+	return protocol.FileInfo{Name: name}, true, nil
+}
+
+type recordingIndexLogger struct {
+	events.Logger
+	notifications []map[string]any
+}
+
+func (l *recordingIndexLogger) Log(event events.EventType, data any) {
+	if event == events.LocalIndexUpdated {
+		l.notifications = append(l.notifications, data.(map[string]any))
+	}
 }
 
 func newIndexFailureFolder(database db.DB) *sendReceiveFolder {
@@ -104,5 +121,43 @@ func TestDBUpdaterFinalFlushFailure(t *testing.T) {
 	}
 	if len(scans) != 1 || <-scans != "installed" {
 		t.Fatal("installed file not scheduled for reconciliation")
+	}
+}
+
+func TestCommittedIndexNotificationRecovery(t *testing.T) {
+	injected := errors.New("sequence unavailable")
+	database := &failingIndexDB{sequenceErr: injected}
+	f := newIndexFailureFolder(database)
+	logger := &recordingIndexLogger{Logger: events.NoopLogger}
+	f.evLogger = logger
+
+	committed, err := f.updateLocalsResult([]protocol.FileInfo{{Name: "installed"}})
+	if !committed || !errors.Is(err, injected) || len(logger.notifications) != 0 {
+		t.Fatalf("commit=%t err=%v notifications=%d", committed, err, len(logger.notifications))
+	}
+
+	// Do not issue another update while the committed notification is unresolved.
+	committed, err = f.updateLocalsResult([]protocol.FileInfo{{Name: "later"}})
+	if committed || !errors.Is(err, injected) || database.updates != 1 {
+		t.Fatalf("unexpected second update: commit=%t err=%v updates=%d", committed, err, database.updates)
+	}
+	if len(logger.notifications) != 0 {
+		t.Fatal("published a notification with no confirmed sequence")
+	}
+
+	database.sequenceErr = nil
+	if err := f.retryIndexNotification(); err != nil {
+		t.Fatal(err)
+	}
+	if database.updates != 1 || database.reads != 2 || len(logger.notifications) != 1 {
+		t.Fatalf("updates=%d reads=%d notifications=%d", database.updates, database.reads, len(logger.notifications))
+	}
+	event := logger.notifications[0]
+	names := event["filenames"].([]string)
+	if event["sequence"] != int64(42) || len(names) != 1 || names[0] != "installed" {
+		t.Fatalf("wrong recovered notification: %v", event)
+	}
+	if err := f.retryIndexNotification(); err != nil || len(logger.notifications) != 1 {
+		t.Fatalf("duplicate notification or error: %v", err)
 	}
 }

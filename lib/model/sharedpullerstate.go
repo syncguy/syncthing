@@ -485,6 +485,37 @@ func (s *sharedPullerState) releasePull() bool {
 	return s.armFinishLocked()
 }
 
+// validateAcceptedBlocks is a final, linear verification of the accepted
+// positions, independent of progress counters. A duplicate position must
+// never hide a missing position, including when the temporary file is sparse.
+func validateAcceptedBlocks(file protocol.FileInfo, available []int) error {
+	if file.Size < 0 || len(available) != len(file.Blocks) {
+		return errors.New("incomplete accepted block list")
+	}
+	seen := make([]bool, len(file.Blocks))
+	for _, idx := range available {
+		if idx < 0 || idx >= len(seen) || seen[idx] {
+			return fmt.Errorf("invalid or duplicate accepted block index: %d", idx)
+		}
+		seen[idx] = true
+	}
+	var offset int64
+	width := int64(file.BlockSize())
+	for i, block := range file.Blocks {
+		size := int64(block.Size)
+		remaining := file.Size - offset
+		if block.Offset != offset || size < 0 || size > remaining ||
+			size != min(width, remaining) || (size == 0 && (i != 0 || len(file.Blocks) != 1)) {
+			return fmt.Errorf("invalid accepted block geometry at index %d", i)
+		}
+		offset += size
+	}
+	if offset != file.Size {
+		return fmt.Errorf("accepted bytes mismatch: %d != %d", offset, file.Size)
+	}
+	return nil
+}
+
 // finalClose atomically closes and returns closed status of a file. A true
 // first return value means the file was closed and should be finished, with
 // the error indicating the success or failure of the close. A false first
@@ -502,9 +533,14 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 		return false, nil
 	}
 	s.closing = true
+	managed := s.finishQueued
 	s.mut.Unlock()
 	defer s.stopFileContext()
 	s.fail(s.workContext(context.Background()).Err())
+	if managed && s.failed() == nil {
+		// The last owner has returned; the accepted positions are immutable.
+		s.fail(validateAcceptedBlocks(s.file, s.available))
+	}
 
 	// The sole finisher may need to create an empty or fully reused temp.
 	// Do waits for an in-progress open without holding the state lock.

@@ -80,6 +80,9 @@ type folder struct {
 	forcedRescanPaths     map[string]struct{}
 	forcedRescanPathsMut  sync.Mutex
 
+	indexNotificationMut     sync.Mutex
+	pendingIndexNotification []string // one committed batch awaiting a sequence notification
+
 	watchCancel      context.CancelFunc
 	watchChan        chan []string
 	restartWatchChan chan struct{}
@@ -236,7 +239,9 @@ func (f *folder) Serve(ctx context.Context) error {
 
 		case req := <-f.doInSyncChan:
 			f.sl.DebugContext(ctx, "Running something due to request")
-			err = req.fn(ctx)
+			if err = f.retryIndexNotification(); err == nil {
+				err = req.fn(ctx)
+			}
 			req.err <- err
 
 		case next := <-f.scanDelay:
@@ -422,6 +427,12 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 		return false, err
 	}
 
+	// A committed update may still need publication even when need is empty.
+	if err := f.retryIndexNotification(); err != nil {
+		f.pullFailTimer.Reset(f.pullPause)
+		return false, err
+	}
+
 	// If there is nothing to do, don't even enter sync-waiting state.
 	needCount, err := f.db.CountNeed(f.folderID, protocol.LocalDeviceID)
 	if err != nil {
@@ -486,6 +497,10 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 		return err
 	}
 	f.setError(ctx, nil)
+
+	if err := f.retryIndexNotification(); err != nil {
+		return err
+	}
 
 	// Check on the way out if the ignore patterns changed as part of scanning
 	// this folder. If they did we should schedule a pull of the folder so that
@@ -1355,6 +1370,12 @@ func (f *folder) updateLocals(fs []protocol.FileInfo) error {
 // updateLocalsResult distinguishes a confirmed database update from a later
 // failure to obtain the sequence needed for the index notification.
 func (f *folder) updateLocalsResult(fs []protocol.FileInfo) (bool, error) {
+	f.indexNotificationMut.Lock()
+	defer f.indexNotificationMut.Unlock()
+	if err := f.retryIndexNotificationLocked(); err != nil {
+		return false, err
+	}
+
 	var opts []db.UpdateOption
 	if !f.BlockIndexing {
 		opts = append(opts, db.WithSkipBlockIndex())
@@ -1374,16 +1395,55 @@ func (f *folder) updateLocalsResult(fs []protocol.FileInfo) (bool, error) {
 
 	seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 	if err != nil {
+		f.pendingIndexNotification = filenames
+		f.SchedulePull()
 		return true, err
 	}
+	f.publishIndexNotification(filenames, seq)
+	return true, nil
+}
+
+// Retry a notification without updating the already committed file versions.
+// Keep at most one outstanding batch; do not admit a new update before it
+// is resolved. This state is in-memory, not a durable notification journal.
+func (f *folder) retryIndexNotification() error {
+	f.indexNotificationMut.Lock()
+	defer f.indexNotificationMut.Unlock()
+	return f.retryIndexNotificationLocked()
+}
+
+func (f *folder) retryIndexNotificationLocked() error {
+	if len(f.pendingIndexNotification) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(f.pendingIndexNotification))
+	for _, name := range f.pendingIndexNotification {
+		_, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+		if err != nil {
+			return err
+		}
+		if ok {
+			names = append(names, name)
+		}
+	}
+	seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+	if err != nil {
+		return err
+	}
+	f.publishIndexNotification(names, seq)
+	f.sl.Info("Local index notification recovered", "items", len(names), "missing", len(f.pendingIndexNotification)-len(names), "sequence", seq)
+	f.pendingIndexNotification = nil
+	return nil
+}
+
+func (f *folder) publishIndexNotification(filenames []string, seq int64) {
 	f.evLogger.Log(events.LocalIndexUpdated, map[string]any{
 		"folder":    f.ID,
-		"items":     len(fs),
+		"items":     len(filenames),
 		"filenames": filenames,
 		"sequence":  seq,
 		"version":   seq, // legacy for sequence
 	})
-	return true, nil
 }
 
 func (f *folder) emitDiskChangeEvents(fs []protocol.FileInfo, typeOfEvent events.EventType) {

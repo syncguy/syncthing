@@ -18,9 +18,9 @@ import (
 func TestPullOwnershipFailureWaitsForLastOwner(t *testing.T) {
 	for _, producerLast := range []bool{false, true} {
 		s := &sharedPullerState{
-			fs: fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
+			fs:       fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
 			tempName: "temp", ignorePerms: true,
-			file: protocol.FileInfo{Name: "target", Size: 4},
+			file:       protocol.FileInfo{Name: "target", Size: 4},
 			copyNeeded: 2, copyTotal: 2,
 		}
 		s.startProducer()

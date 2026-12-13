@@ -40,13 +40,27 @@ func (f *receiveEncryptedFolder) Revert() {
 	f.doInSync(f.revert)
 }
 
-func (f *receiveEncryptedFolder) revert(ctx context.Context) error {
+func (f *receiveEncryptedFolder) revert(ctx context.Context) (retErr error) {
 	f.sl.InfoContext(ctx, "Reverting unexpected items")
 
 	f.setState(FolderScanning)
 
+	scanChan := make(chan string)
+	go f.pullScannerRoutine(ctx, scanChan)
+	defer close(scanChan)
+	var pendingDeletes []string
+	defer func() {
+		if retErr != nil {
+			for _, name := range pendingDeletes {
+				scanChan <- name
+			}
+		}
+	}()
 	batch := NewFileInfoBatch(func(fs []protocol.FileInfo) error {
-		f.updateLocalsFromScanning(fs)
+		if err := f.updateLocalsFromScanning(fs); err != nil {
+			return err
+		}
+		pendingDeletes = pendingDeletes[:0]
 		return nil
 	})
 
@@ -72,6 +86,7 @@ func (f *receiveEncryptedFolder) revert(ctx context.Context) error {
 			f.newScanError(fi.Name, fmt.Errorf("deleting unexpected item: %w", err))
 		}
 
+		pendingDeletes = append(pendingDeletes, fi.Name)
 		fi.SetDeleted(f.shortID)
 		// Set version to zero, such that we pull the global version in case
 		// this is a valid filename that was erroneously changed locally.
@@ -84,11 +99,11 @@ func (f *receiveEncryptedFolder) revert(ctx context.Context) error {
 		batch.Append(fi)
 	}
 
-	f.revertHandleDirs(ctx, dirs)
-
 	if err := batch.Flush(); err != nil {
 		return err
 	}
+
+	f.revertHandleDirs(ctx, dirs)
 
 	// We might need to pull items if the local changes were on valid, global files.
 	f.SchedulePull()

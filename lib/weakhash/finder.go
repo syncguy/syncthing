@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	maxHits = 10
-	mod     = 65521
-	chunk   = 64 << 10
+	maxHits               = 10
+	mod                   = 65521
+	defaultScanChunk      = 64 << 10
+	defaultCandidateChunk = 64 << 10
 )
 
 // Limits bound a single search. ReadBytes includes the scan and candidate
@@ -42,6 +43,8 @@ type Stats struct {
 
 	// Diagnostic counters do not change the existing budget accounting.
 	ReadCalls       int64
+	ScanReadCalls   int64
+	CandidateReads  int64
 	ActualReadBytes int64
 	DiscardedHits   int64
 	BudgetReason    string
@@ -49,12 +52,14 @@ type Stats struct {
 
 // Finder belongs to a single goroutine and a single source file.
 type Finder struct {
-	reader  io.ReaderAt
-	size    int64
-	window  int
-	offsets map[uint32][]int64
-	limits  Limits
-	stats   Stats
+	reader         io.ReaderAt
+	size           int64
+	window         int
+	offsets        map[uint32][]int64
+	limits         Limits
+	stats          Stats
+	scanChunk      int
+	candidateChunk int
 }
 
 // NewFinder records the first ten offsets per nonzero weak hash, in ascending
@@ -66,13 +71,23 @@ func NewFinder(ctx context.Context, r io.ReaderAt, size int64, window int, hashe
 // NewFinderWithStats also reports partial scan statistics on failure.
 // As with NewFinder, a failed scan never returns a usable Finder.
 func NewFinderWithStats(ctx context.Context, r io.ReaderAt, size int64, window int, hashes []uint32, limits Limits, scanStats *Stats) (*Finder, error) {
+	return newFinderWithChunks(ctx, r, size, window, hashes, limits, scanStats, defaultScanChunk, defaultCandidateChunk)
+}
+
+// Keep chunk selection independent of the resource limits. Production uses
+// the historical sizes until controlled comparisons justify a change.
+func newFinderWithChunks(ctx context.Context, r io.ReaderAt, size int64, window int, hashes []uint32, limits Limits, scanStats *Stats, scanChunk, candidateChunk int) (*Finder, error) {
 	if scanStats != nil {
 		*scanStats = Stats{}
 	}
-	if window <= 0 || window > 16<<20 || size < 0 || limits.Hashes <= 0 || len(hashes) > limits.Hashes {
+	if window <= 0 || window > 16<<20 || size < 0 || limits.Hashes <= 0 || len(hashes) > limits.Hashes ||
+		scanChunk <= 0 || scanChunk > 1<<20 || candidateChunk <= 0 || candidateChunk > 1<<20 {
 		return nil, ErrBudget
 	}
-	f := &Finder{reader: r, size: size, window: window, limits: limits, offsets: make(map[uint32][]int64)}
+	f := &Finder{
+		reader: r, size: size, window: window, limits: limits, offsets: make(map[uint32][]int64),
+		scanChunk: scanChunk, candidateChunk: candidateChunk,
+	}
 	if scanStats != nil {
 		defer func() { *scanStats = f.stats }()
 	}
@@ -100,7 +115,7 @@ func NewFinderWithStats(ctx context.Context, r io.ReaderAt, size int64, window i
 	n := uint32(window) % mod
 	pos := 0
 	f.record(sum, 0)
-	buf := make([]byte, chunk)
+	buf := make([]byte, f.scanChunk)
 	for off := int64(window); off < end; {
 		part := buf[:int(min(int64(len(buf)), end-off))]
 		if err := f.read(ctx, part, off, true); err != nil {
@@ -167,6 +182,10 @@ func (f *Finder) ReadCandidate(ctx context.Context, offset int64, buf []byte) er
 }
 
 func (f *Finder) read(ctx context.Context, buf []byte, offset int64, scan bool) error {
+	chunk := f.candidateChunk
+	if scan {
+		chunk = f.scanChunk
+	}
 	for len(buf) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -174,6 +193,11 @@ func (f *Finder) read(ctx context.Context, buf []byte, offset int64, scan bool) 
 		part := buf[:min(len(buf), chunk)]
 		n, err := f.reader.ReadAt(part, offset)
 		f.stats.ReadCalls++
+		if scan {
+			f.stats.ScanReadCalls++
+		} else {
+			f.stats.CandidateReads++
+		}
 		f.stats.ActualReadBytes += int64(n)
 		// Charge requested bytes conservatively, including a failed read.
 		f.stats.ReadBytes += int64(len(part))

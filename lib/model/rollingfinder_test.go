@@ -109,12 +109,13 @@ func TestRollingFinderCopier(t *testing.T) {
 								}
 							}
 						}
+						var result pullResult
 						if err != nil {
 							state.fail(err)
 						} else {
-							state.pullDone(block)
+							result = state.verifiedPullResult(block, buf)
 						}
-						finishPullTicket(state, out)
+						finishPullTicket(t.Context(), ticket, out, result)
 						if err != nil {
 							earlyDone <- err
 							return
@@ -144,7 +145,7 @@ func TestRollingFinderCopier(t *testing.T) {
 				if len(pulls) > 0 {
 					state.fail(errors.New("test retires outstanding network work"))
 					for len(pulls) > 0 {
-						finishPullTicket((<-pulls).sharedPullerState, out)
+						finishPullTicket(t.Context(), <-pulls, out, pullResult{})
 					}
 				}
 				select {
@@ -260,8 +261,9 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	}
 	// Isolated scanner fault injection: unlike the production coordinator,
 	// this test deliberately retains a network owner during the scan.
-	if !state.reservePull(t.Context()) {
-		t.Fatal("Failed to reserve tail ticket")
+	tailTicket, err := state.reserveTicket(t.Context(), state.blocks[8])
+	if err != nil {
+		t.Fatal(err)
 	}
 	pending := state.blocks[:8]
 	wantErr := errors.New("simulated network block failure")
@@ -323,7 +325,9 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	if state.releaseProducer() {
 		t.Fatal("Finisher elected while tail ticket is owned")
 	}
-	finishPullTicket(state.sharedPullerState, finish)
+	if state.completeTicket(t.Context(), tailTicket, pullResult{}) {
+		finish <- state.sharedPullerState
+	}
 	if len(finish) != 1 {
 		t.Fatal("Last ticket did not elect finisher")
 	}

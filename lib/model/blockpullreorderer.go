@@ -51,10 +51,13 @@ type standardBlockPullReorderer struct {
 }
 
 func newStandardBlockPullReorderer(id protocol.DeviceID, otherDevices []protocol.DeviceID) *standardBlockPullReorderer {
-	allDevices := append(otherDevices, id) //nolint:gocritic
+	// Prepared folder configuration can already contain our own ID.
+	// Never mutate its backing array and divide only among unique devices.
+	allDevices := append(slices.Clone(otherDevices), id)
 	slices.SortFunc(allDevices, func(a, b protocol.DeviceID) int {
 		return a.Compare(b)
 	})
+	allDevices = slices.Compact(allDevices)
 	// Find our index
 	myIndex := -1
 	for i, dev := range allDevices {

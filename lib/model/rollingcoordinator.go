@@ -1,0 +1,335 @@
+// Copyright (C) 2026 The Syncthing Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package model
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const rollingDrainTimeout = 20 * time.Second
+const rollingDetachedLimit = 2
+
+type rollingProducerMode uint8
+
+const (
+	rollingLive rollingProducerMode = iota
+	rollingFrozen
+	rollingTaken
+	rollingDirect
+	rollingGone
+)
+
+// rollingIteration owns the extra workers and watchers. Seal only after all
+// original producers have exited, and wait before closing the pull channel.
+type rollingIteration struct {
+	coord    *rollingCoordinator
+	wg       sync.WaitGroup
+	sealed   bool // under coord.mu
+	detached int  // under coord.mu
+}
+
+// All hooks except run are short state-only operations invoked under the
+// coordinator lock. They may take the file lock, never the reverse. claim
+// atomically verifies zero network owners and unregisters this producer.
+// run owns the unreserved suffix and must release the slot after closing the
+// source, before returning unmatched positions to the network.
+type rollingProducer struct {
+	iter        *rollingIteration
+	ctx         context.Context
+	policy      rollingPolicyOffer
+	width       int64
+	count, next int
+	mode        rollingProducerMode
+	wake        chan struct{}
+	register    func() bool
+	unregister  func()
+	snapshot    func() (net int, valid bool)
+	reserve     func(index int) bool
+	claim       func() bool
+	run         func(first int, grantedAt time.Time, release func())
+}
+
+type rollingIntent struct {
+	p        *rollingProducer
+	deadline time.Time
+	stop     chan struct{}
+}
+
+type rollingGrant struct {
+	p         *rollingProducer
+	first     int
+	grantedAt time.Time
+}
+
+type rollingCoordinator struct {
+	mu         sync.Mutex
+	offers     map[*rollingProducer]struct{}
+	active     *rollingGrant
+	draining   *rollingIntent
+	serial     uint64
+	lastFolder string
+	now        func() time.Time
+}
+
+func newRollingCoordinator(now func() time.Time) *rollingCoordinator {
+	return &rollingCoordinator{offers: make(map[*rollingProducer]struct{}), now: now}
+}
+
+func (i *rollingIteration) sealAndWait() {
+	c := i.coord
+	c.mu.Lock()
+	i.sealed = true
+	actions := c.reconcileLocked(c.now(), nil)
+	c.mu.Unlock()
+	runRollingActions(actions)
+	i.wg.Wait()
+}
+
+func runRollingActions(actions []func()) {
+	for _, action := range actions {
+		action()
+	}
+}
+
+func wakeRollingProducer(p *rollingProducer) {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *rollingCoordinator) publish(p *rollingProducer) {
+	c.mu.Lock()
+	p.wake = make(chan struct{}, 1)
+	p.mode = rollingDirect
+	if !p.iter.sealed && p.ctx.Err() == nil && p.count > 0 && p.count <= 4096 &&
+		p.width > 0 && p.width <= 16<<20 && p.policy.scanBytes >= p.width {
+		p.policy.eligibleBytes = int64(p.count) * p.width
+		if _, ok := rollingPolicyValue(p.policy); ok && p.register() {
+			c.serial++
+			p.policy.serial = c.serial
+			p.policy.offeredAt = c.now()
+			p.mode = rollingLive
+			c.offers[p] = struct{}{}
+		}
+	}
+	actions := c.reconcileLocked(c.now(), nil)
+	c.mu.Unlock()
+	runRollingActions(actions)
+}
+
+// next reserves the position while the coordinator still owns the cursor.
+// A blocked sender already owns that ticket and it cannot be taken by Finder.
+// Taken is irreversible: the former producer must not release file ownership.
+func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode) {
+	c.mu.Lock()
+	var actions []func()
+	index := -1
+	switch {
+	case p.mode == rollingTaken || p.mode == rollingGone:
+	case p.ctx.Err() != nil:
+		actions = c.withdrawLocked(p, rollingGone, actions)
+	case p.mode == rollingFrozen:
+	case p.next == p.count:
+		actions = c.withdrawLocked(p, rollingGone, actions)
+	case !p.reserve(p.next):
+		actions = c.withdrawLocked(p, rollingGone, actions)
+	default:
+		index = p.next
+		p.next++
+		p.policy.eligibleBytes = int64(p.count-p.next) * p.width
+		if p.next == p.count {
+			actions = c.withdrawLocked(p, rollingDirect, actions)
+		}
+	}
+	actions = c.reconcileLocked(c.now(), actions)
+	mode := p.mode
+	c.mu.Unlock()
+	runRollingActions(actions)
+	return index, mode
+}
+
+func (c *rollingCoordinator) changed() {
+	c.mu.Lock()
+	actions := c.reconcileLocked(c.now(), nil)
+	c.mu.Unlock()
+	runRollingActions(actions)
+}
+
+func (c *rollingCoordinator) clearIntentLocked(actions []func()) []func() {
+	if d := c.draining; d != nil {
+		c.draining = nil
+		actions = append(actions, func() { close(d.stop) })
+	}
+	return actions
+}
+
+func (c *rollingCoordinator) withdrawLocked(p *rollingProducer, mode rollingProducerMode, actions []func()) []func() {
+	if _, ok := c.offers[p]; ok {
+		delete(c.offers, p)
+		p.unregister()
+	}
+	if c.draining != nil && c.draining.p == p {
+		actions = c.clearIntentLocked(actions)
+	}
+	p.mode = mode
+	return append(actions, func() { wakeRollingProducer(p) })
+}
+
+func (c *rollingCoordinator) eligibleLocked(p *rollingProducer) (net int, valid, eligible bool) {
+	if p.iter.sealed || p.ctx.Err() != nil || p.next == p.count {
+		return 0, false, false
+	}
+	net, valid = p.snapshot()
+	if !valid {
+		return net, false, false
+	}
+	_, good := rollingPolicyValue(p.policy)
+	if !good {
+		return net, false, false
+	}
+	return net, true, p.iter.detached < rollingDetachedLimit
+}
+
+func (c *rollingCoordinator) bestLocked(readyOnly bool) *rollingProducer {
+	var producers []*rollingProducer
+	var policies []rollingPolicyOffer
+	for p := range c.offers {
+		if p.mode != rollingLive {
+			continue
+		}
+		net, _, eligible := c.eligibleLocked(p)
+		if !eligible || (readyOnly && net != 0) {
+			continue
+		}
+		producers = append(producers, p)
+		policies = append(policies, p.policy)
+	}
+	if idx := selectRollingOffer(policies, c.lastFolder); idx >= 0 {
+		return producers[idx]
+	}
+	return nil
+}
+
+func (c *rollingCoordinator) reconcileLocked(now time.Time, actions []func()) []func() {
+	if c.active != nil {
+		return actions
+	}
+	for {
+		for p := range c.offers {
+			_, valid, eligible := c.eligibleLocked(p)
+			if !valid {
+				actions = c.withdrawLocked(p, rollingDirect, actions)
+			} else if !eligible {
+				p.policy.missedTurns = 0
+			}
+		}
+		var p *rollingProducer
+		if d := c.draining; d != nil {
+			net, valid, eligible := c.eligibleLocked(d.p)
+			switch {
+			case !valid || !eligible || !now.Before(d.deadline):
+				actions = c.withdrawLocked(d.p, rollingDirect, actions)
+				continue
+			case net == 0:
+				p = d.p
+			default:
+				p = c.bestLocked(true)
+				if p == nil {
+					return actions
+				}
+				actions = c.withdrawLocked(d.p, rollingDirect, actions)
+			}
+		} else {
+			p = c.bestLocked(false)
+		}
+		if p == nil {
+			return actions
+		}
+		net, valid, eligible := c.eligibleLocked(p)
+		if !valid || !eligible {
+			actions = c.withdrawLocked(p, rollingDirect, actions)
+			continue
+		}
+		if net != 0 {
+			p.mode = rollingFrozen
+			d := &rollingIntent{p: p, deadline: now.Add(rollingDrainTimeout), stop: make(chan struct{})}
+			c.draining = d
+			p.iter.wg.Add(1)
+			return append(actions, func() { go c.watch(d) })
+		}
+		if !p.claim() {
+			actions = c.withdrawLocked(p, rollingDirect, actions)
+			continue
+		}
+		delete(c.offers, p)
+		if c.draining != nil {
+			actions = c.clearIntentLocked(actions)
+		}
+		p.mode = rollingTaken
+		g := &rollingGrant{p: p, first: p.next, grantedAt: now}
+		c.active = g
+		c.lastFolder = p.policy.folder
+		p.iter.detached++
+		p.iter.wg.Add(1)
+		for other := range c.offers {
+			_, _, eligible := c.eligibleLocked(other)
+			if eligible {
+				other.policy.missedTurns = min(3, other.policy.missedTurns+1)
+			} else {
+				other.policy.missedTurns = 0
+			}
+		}
+		return append(actions, func() { wakeRollingProducer(p) }, func() { go c.runGrant(g) })
+	}
+}
+
+func (c *rollingCoordinator) watch(d *rollingIntent) {
+	defer d.p.iter.wg.Done()
+	timer := time.NewTimer(d.deadline.Sub(c.now()))
+	defer timer.Stop()
+	select {
+	case <-d.stop:
+		return
+	case <-d.p.ctx.Done():
+	case <-timer.C:
+	}
+	c.mu.Lock()
+	var actions []func()
+	if c.draining == d {
+		actions = c.reconcileLocked(c.now(), nil)
+	}
+	c.mu.Unlock()
+	runRollingActions(actions)
+}
+
+func (c *rollingCoordinator) release(g *rollingGrant) {
+	c.mu.Lock()
+	var actions []func()
+	if c.active == g {
+		c.active = nil
+		actions = c.reconcileLocked(c.now(), nil)
+	}
+	c.mu.Unlock()
+	runRollingActions(actions)
+}
+
+func (c *rollingCoordinator) runGrant(g *rollingGrant) {
+	p := g.p
+	defer p.iter.wg.Done()
+	defer func() {
+		c.mu.Lock()
+		p.iter.detached--
+		actions := c.reconcileLocked(c.now(), nil)
+		c.mu.Unlock()
+		runRollingActions(actions)
+	}()
+	defer c.release(g)
+	p.run(g.first, g.grantedAt, func() { c.release(g) })
+}

@@ -1575,8 +1575,7 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	}
 	defer fd.Close()
 
-	_, err = fd.ReadAt(buf, srcOffset)
-	if err != nil {
+	if err := readExactAt(fd, buf, srcOffset); err != nil {
 		f.sl.DebugContext(ctx, "Failed to read block from file", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
 		return false
 	}
@@ -2320,8 +2319,7 @@ func (f *sendReceiveFolder) inWritableDir(fn func(string) error, path string) er
 
 func (f *sendReceiveFolder) limitedWriteAt(ctx context.Context, fd io.WriterAt, data []byte, offset int64) error {
 	return f.withLimiter(ctx, func() error {
-		_, err := fd.WriteAt(data, offset)
-		return err
+		return writeExactAt(fd, data, offset)
 	})
 }
 

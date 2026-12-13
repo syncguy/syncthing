@@ -21,7 +21,10 @@ func TestPullOwnershipFailureWaitsForLastOwner(t *testing.T) {
 		s := &sharedPullerState{
 			fs:       fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
 			tempName: "temp", ignorePerms: true,
-			file:       protocol.FileInfo{Name: "target", Size: 4},
+			file: protocol.FileInfo{
+				Name: "target", Size: protocol.MinBlockSize + 4,
+				Blocks: []protocol.BlockInfo{{Size: protocol.MinBlockSize}, {Offset: protocol.MinBlockSize, Size: 4}},
+			},
 			copyNeeded: 2, copyTotal: 2,
 		}
 		s.startProducer()
@@ -31,24 +34,29 @@ func TestPullOwnershipFailureWaitsForLastOwner(t *testing.T) {
 		}
 		defer cleanupSharedPullerState(s)
 
-		if !s.reservePull(t.Context()) || !s.reservePull(t.Context()) {
-			t.Fatal("initial reservation refused")
+		first, err := s.reserveTicket(t.Context(), s.file.Blocks[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := s.reserveTicket(t.Context(), s.file.Blocks[1])
+		if err != nil {
+			t.Fatal(err)
 		}
 		injected := errors.New("injected failure")
 		s.fail(injected)
-		if s.reservePull(t.Context()) {
+		if ticket, err := s.reserveTicket(t.Context(), s.file.Blocks[0]); ticket != nil || err == nil {
 			t.Fatal("reserved after failure")
 		}
 		if closed, _ := s.finalClose(); closed {
 			t.Fatal("closed with live producer and tickets")
 		}
-		if s.releasePull() {
+		if s.completeTicket(t.Context(), first, pullResult{}) {
 			t.Fatal("finisher elected with owners remaining")
 		}
 
 		var ready bool
 		if producerLast {
-			if s.releasePull() {
+			if s.completeTicket(t.Context(), second, pullResult{}) {
 				t.Fatal("finisher elected while producer still owns file")
 			}
 		} else if s.releaseProducer() {
@@ -65,7 +73,7 @@ func TestPullOwnershipFailureWaitsForLastOwner(t *testing.T) {
 		if producerLast {
 			ready = s.releaseProducer()
 		} else {
-			ready = s.releasePull()
+			ready = s.completeTicket(t.Context(), second, pullResult{})
 		}
 		if !ready {
 			t.Fatal("last owner did not elect finisher")
@@ -80,7 +88,7 @@ func TestPullOwnershipFailureWaitsForLastOwner(t *testing.T) {
 }
 
 func TestPullOwnershipUnsentCancellation(t *testing.T) {
-	s := &sharedPullerState{copyNeeded: 1, copyTotal: 1}
+	s := &sharedPullerState{file: protocol.FileInfo{Size: 1, Blocks: []protocol.BlockInfo{{Size: 1}}}, copyNeeded: 1, copyTotal: 1}
 	s.startProducer()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -96,7 +104,7 @@ func TestPullOwnershipUnsentCancellation(t *testing.T) {
 }
 
 func TestPullOwnershipIncompleteIsFailure(t *testing.T) {
-	s := &sharedPullerState{copyNeeded: 1, copyTotal: 1}
+	s := &sharedPullerState{file: protocol.FileInfo{Size: 1, Blocks: []protocol.BlockInfo{{Size: 1}}}, copyNeeded: 1, copyTotal: 1}
 	s.startProducer()
 	if !s.releaseProducer() || s.failed() == nil {
 		t.Fatal("incomplete file lost its last owner without failure")
@@ -106,7 +114,7 @@ func TestPullOwnershipIncompleteIsFailure(t *testing.T) {
 func TestFileContextCancellationRetiresReservedTicket(t *testing.T) {
 	parent, cancelParent := context.WithCancel(t.Context())
 	defer cancelParent()
-	s := &sharedPullerState{copyNeeded: 1, copyTotal: 1}
+	s := &sharedPullerState{file: protocol.FileInfo{Size: 1, Blocks: []protocol.BlockInfo{{Size: 1}}}, copyNeeded: 1, copyTotal: 1}
 	s.bindFileContext(parent, 1)
 	defer s.stopFileContext()
 	s.startProducer()

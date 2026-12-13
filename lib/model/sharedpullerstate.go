@@ -47,6 +47,8 @@ type sharedPullerState struct {
 	fileCancel    context.CancelFunc
 	attemptID     uint64
 
+	verifyGeneration bool // check target and basis before installing a rolling-enabled queued file
+
 	// Opening may perform slow filesystem operations, never under mut.
 	openOnce sync.Once
 

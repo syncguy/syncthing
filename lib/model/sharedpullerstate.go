@@ -56,6 +56,9 @@ type sharedPullerState struct {
 	// Mutable, must be locked for access
 	producerHeld      bool               // copier or its successor still owns work
 	netOwners         int                // reserved, queued, waiting or active network tickets
+	netBytes          int64              // exact bytes held by network tickets
+	activeRequests    int                // requests actually executing on the network
+	rollingActive     bool               // detached producer currently holds the search grant
 	rollingOffer      *rollingProducer   // non-nil only while an original producer is registered
 	finishQueued      bool               // the last owner has elected the sole finisher
 	err               error              // The first error we hit
@@ -163,6 +166,9 @@ type PullerProgress struct {
 	BytesDone               int64           `json:"bytesDone"`
 	BytesTotal              int64           `json:"bytesTotal"`
 	SourcesV1               PullerSourcesV1 `json:"sourcesV1"`
+	PendingBytes            int64           `json:"pendingBytes"`
+	ActiveRequests          int             `json:"activeRequests"`
+	Phase                   string          `json:"phase"`
 }
 
 // lockedWriterAt adds a lock to protect from closing the fd at the same time as writing.
@@ -545,18 +551,21 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 // reservePull transfers one pending position to a network ticket before it
 // can be sent. The ticket owns the temporary file until its work and permit
 // release are both complete.
-func (s *sharedPullerState) reservePull(ctx context.Context) bool {
+func (s *sharedPullerState) reservePull(ctx context.Context, size ...int) bool {
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	return s.reservePullLocked(ctx)
+	return s.reservePullLocked(ctx, size...)
 }
 
 // reservePullLocked is also called under coordinator.mu -> s.mut.
-func (s *sharedPullerState) reservePullLocked(ctx context.Context) bool {
+func (s *sharedPullerState) reservePullLocked(ctx context.Context, size ...int) bool {
 	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closing || s.closed {
 		return false
 	}
 	s.netOwners++
+	if len(size) > 0 {
+		s.netBytes += int64(size[0])
+	}
 	s.copyTotal--
 	s.copyNeeded--
 	s.pullTotal++
@@ -607,13 +616,17 @@ func (s *sharedPullerState) releaseProducer() bool {
 	return s.armFinishLocked()
 }
 
-func (s *sharedPullerState) releasePull() bool {
+func (s *sharedPullerState) releasePull(size ...int) bool {
 	s.mut.Lock()
 	if s.netOwners <= 0 {
 		s.mut.Unlock()
 		panic("bug: releasing an unowned network ticket")
 	}
 	s.netOwners--
+	if len(size) > 0 {
+		s.netBytes -= int64(size[0])
+	}
+	s.updated = time.Now()
 	var notify *rollingProducer
 	if s.netOwners == 0 {
 		notify = s.rollingOffer
@@ -757,6 +770,19 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 	s.mut.RLock()
 	defer s.mut.RUnlock()
 	total := s.reused + s.copyTotal + s.pullTotal
+	phase := "copy"
+	switch {
+	case s.err != nil:
+		phase = "failed"
+	case s.closing || s.closed || s.finishQueued:
+		phase = "finishing"
+	case s.rollingActive:
+		phase = "finder"
+	case s.rollingOffer != nil:
+		phase = "offered"
+	case s.netOwners > 0:
+		phase = "network"
+	}
 	return &PullerProgress{
 		Total:                   total,
 		Reused:                  s.reused,
@@ -768,6 +794,9 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 		BytesTotal:              s.file.Size,
 		BytesDone:               s.acceptedBytes,
 		SourcesV1:               s.sources,
+		PendingBytes:            s.netBytes,
+		ActiveRequests:          s.activeRequests,
+		Phase:                   phase,
 	}
 }
 

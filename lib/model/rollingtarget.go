@@ -60,10 +60,10 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		defer s.mut.RUnlock()
 		return s.netOwners, healthyLocked() && s.rollingOffer == p
 	}
-	p.reserve = func(_ int) bool {
+	p.reserve = func(index int) bool {
 		s.mut.Lock()
 		defer s.mut.Unlock()
-		return s.reservePullLocked(ctx)
+		return s.reservePullLocked(ctx, pending[index].Size)
 	}
 	p.claim = func() bool {
 		s.mut.Lock()
@@ -72,6 +72,8 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			return false
 		}
 		s.rollingOffer = nil
+		s.rollingActive = true
+		s.updated = time.Now()
 		return true
 	}
 	p.run = func(first int, grantedAt time.Time, release func()) {
@@ -80,7 +82,14 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 				out <- s
 			}
 		}()
-		defer release()
+		retireGrant := func() {
+			s.mut.Lock()
+			s.rollingActive = false
+			s.updated = time.Now()
+			s.mut.Unlock()
+			release()
+		}
+		defer retireGrant()
 		if err := f.revalidateRolling(ctx, s); err != nil {
 			s.fail(err)
 			return
@@ -92,7 +101,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		}
 		// The scan, candidate buffers and old handle are gone. Return the
 		// sole slot before sending any unmatched block to a full channel.
-		release()
+		retireGrant()
 		for _, block := range remaining {
 			if !dispatchPull(ctx, s, block, pulls) {
 				break
@@ -110,7 +119,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			case pulls <- pullBlockState{sharedPullerState: s, block: pending[index]}:
 			case <-ctx.Done():
 				s.fail(ctx.Err())
-				s.releasePull()
+				s.releasePull(pending[index].Size)
 			}
 		}
 		switch mode {

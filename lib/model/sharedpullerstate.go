@@ -57,6 +57,8 @@ type sharedPullerState struct {
 	producerHeld      bool               // copier or its successor still owns work
 	netOwners         int                // reserved, queued, waiting or active network tickets
 	netBytes          int64              // exact bytes held by network tickets
+	positions         []uint8            // 0: free, 1: network-owned, 2: accepted
+	tickets           map[int]*networkTicket
 	activeRequests    int                // requests actually executing on the network
 	rollingActive     bool               // detached producer currently holds the search grant
 	rollingOffer      *rollingProducer   // non-nil only while an original producer is registered
@@ -459,18 +461,124 @@ func (s *sharedPullerState) finishedFile() protocol.FileInfo {
 	return file
 }
 
-// acceptCopy records a verified write or prepared zero range in one state
-// transition. The producer owns the position until acceptance.
-func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSource) {
-	s.acceptBlock(block, source, false)
+// Each reservation is bound to one immutable target position and attempt.
+type networkTicket struct {
+	owner     *sharedPullerState
+	attemptID uint64
+	index     int
+	block     protocol.BlockInfo
+}
+
+type pullResult struct {
+	ok           bool
+	source       pullerSource
+	weak         uint32
+	weakComputed bool
+}
+
+func (s *sharedPullerState) verifiedPullResult(block protocol.BlockInfo, buf []byte) pullResult {
+	result := pullResult{ok: true, source: pullerNetwork}
+	if s.collectWeak && block.WeakHash == 0 && block.Size > 0 {
+		result.weak = adler32.Checksum(buf)
+		result.weakComputed = true
+	}
+	return result
+}
+
+func (s *sharedPullerState) zeroPullResult(block protocol.BlockInfo) pullResult {
+	result := pullResult{ok: true, source: pullerZero}
+	if s.collectWeak && block.WeakHash == 0 && block.IsEmpty() && block.Size > 0 {
+		result.weak = uint32(block.Size%65521)<<16 | 1
+		result.weakComputed = true
+	}
+	return result
+}
+
+// Called under mut. Build the position map once from the already verified
+// reused prefix. Never infer acceptance from counters or from a weak hash.
+func (s *sharedPullerState) targetIndexLocked(block protocol.BlockInfo) (int, error) {
+	if s.positions == nil {
+		positions := make([]uint8, len(s.file.Blocks))
+		for _, idx := range s.available {
+			if idx < 0 || idx >= len(positions) || positions[idx] != 0 {
+				return 0, errors.New("invalid reused target position")
+			}
+			positions[idx] = 2
+		}
+		s.positions = positions
+	}
+	width := int64(s.file.BlockSize())
+	if width <= 0 || block.Offset < 0 || block.Size < 0 {
+		return 0, errors.New("invalid target block geometry")
+	}
+	idx := block.Offset / width
+	if idx >= int64(len(s.file.Blocks)) {
+		return 0, errors.New("target position out of range")
+	}
+	target := s.file.Blocks[idx]
+	if target.Offset != block.Offset || target.Size != block.Size || !slices.Equal(target.Hash, block.Hash) ||
+		block.Offset > s.file.Size || int64(block.Size) > s.file.Size-block.Offset {
+		return 0, errors.New("target block descriptor mismatch")
+	}
+	return int(idx), nil
+}
+
+func (s *sharedPullerState) markFailureLocked(err error) bool {
+	if err == nil || s.err != nil {
+		return false
+	}
+	s.err = err
+	return true
+}
+
+func (s *sharedPullerState) cancelFailedWork() {
+	s.mut.RLock()
+	cancel := s.rollingCancel
+	s.mut.RUnlock()
+	s.stopFileContext()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// acceptCopy publishes a verified local write only while the producer still
+// owns a healthy file. A failed or duplicate position is never advertised.
+func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSource) bool {
+	s.mut.Lock()
+	if s.err != nil {
+		s.mut.Unlock()
+		return false
+	}
+	err := s.workContext(context.Background()).Err()
+	idx := 0
+	if err == nil {
+		idx, err = s.targetIndexLocked(block)
+	}
+	if err == nil && (!s.producerHeld || s.finishQueued || s.closing || s.closed ||
+		s.copyNeeded <= 0 || s.positions[idx] != 0 || source >= pullerNetwork ||
+		int64(block.Size) > s.file.Size-s.acceptedBytes) {
+		err = errors.New("invalid local block acceptance")
+	}
+	if err != nil {
+		changed := s.markFailureLocked(err)
+		s.mut.Unlock()
+		if changed {
+			s.cancelFailedWork()
+		}
+		return false
+	}
+	metric := s.acceptBlockLocked(idx, block, source, false)
+	s.mut.Unlock()
+	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metric).Add(float64(block.Size))
+	return true
 }
 
 func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {
 	s.acceptCopy(block, pullerNativeOther)
 }
 
-func (s *sharedPullerState) acceptBlock(block protocol.BlockInfo, source pullerSource, networkTicket bool) {
-	s.mut.Lock()
+// Called only after descriptor, ownership, health and source validation.
+func (s *sharedPullerState) acceptBlockLocked(idx int, block protocol.BlockInfo, source pullerSource, network bool) string {
 	var tally *PullerSource
 	var metric string
 	switch source {
@@ -483,10 +591,13 @@ func (s *sharedPullerState) acceptBlock(block protocol.BlockInfo, source pullerS
 		metric = metricSourceLocalOther
 	case pullerZero:
 		tally = &s.sources.Zero
-		if !networkTicket {
-			s.copyOrigin++
-		}
+		s.copyOrigin++
 		metric = metricSourceSkipped
+		if network {
+			// A ticket used to write zeros did not transfer network data.
+			s.pullTotal--
+			s.copyTotal++
+		}
 	case pullerFinderSame:
 		tally = &s.sources.FinderSame
 		s.copyOrigin++
@@ -500,22 +611,21 @@ func (s *sharedPullerState) acceptBlock(block protocol.BlockInfo, source pullerS
 		tally = &s.sources.Network
 		metric = metricSourceNetwork
 	default:
-		s.mut.Unlock()
 		panic("bug: unknown accepted block source")
 	}
 	tally.Blocks++
 	tally.Bytes += int64(block.Size)
-	if networkTicket {
+	if network {
 		s.pullNeeded--
 	} else {
 		s.copyNeeded--
 	}
+	s.positions[idx] = 2
 	s.acceptedBytes += int64(block.Size)
 	s.updated = time.Now()
-	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
+	s.available = append(s.available, idx)
 	s.availableUpdated = s.updated
-	s.mut.Unlock()
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metric).Add(float64(block.Size))
+	return metric
 }
 
 func (s *sharedPullerState) copiedFromOrigin(bytes int) {
@@ -548,38 +658,41 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceSkipped).Add(float64(bytes))
 }
 
-// reservePull transfers one pending position to a network ticket before it
-// can be sent. The ticket owns the temporary file until its work and permit
-// release are both complete.
-func (s *sharedPullerState) reservePull(ctx context.Context, size ...int) bool {
+// reserveTicket transfers one pending position before it can enter the
+// channel. It may also be called with the coordinator lock held (G -> S).
+func (s *sharedPullerState) reserveTicket(ctx context.Context, block protocol.BlockInfo) (*networkTicket, error) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	return s.reservePullLocked(ctx, size...)
-}
-
-// reservePullLocked is also called under coordinator.mu -> s.mut.
-func (s *sharedPullerState) reservePullLocked(ctx context.Context, size ...int) bool {
-	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closing || s.closed {
-		return false
+	if s.err != nil {
+		return nil, s.err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !s.producerHeld || s.finishQueued || s.closing || s.closed || s.copyNeeded <= 0 {
+		return nil, errors.New("cannot reserve network ticket without producer")
+	}
+	idx, err := s.targetIndexLocked(block)
+	if err != nil {
+		return nil, err
+	}
+	if s.positions[idx] != 0 {
+		return nil, errors.New("target position already owned or accepted")
+	}
+	ticket := &networkTicket{owner: s, attemptID: s.attemptID, index: idx, block: block}
+	if s.tickets == nil {
+		s.tickets = make(map[int]*networkTicket)
+	}
+	s.tickets[idx] = ticket
+	s.positions[idx] = 1
 	s.netOwners++
-	if len(size) > 0 {
-		s.netBytes += int64(size[0])
-	}
+	s.netBytes += int64(block.Size)
 	s.copyTotal--
 	s.copyNeeded--
 	s.pullTotal++
 	s.pullNeeded++
 	s.updated = time.Now()
-	return true
-}
-
-func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
-	s.acceptBlock(block, pullerNetwork, true)
-}
-
-func (s *sharedPullerState) pullZeroDone(block protocol.BlockInfo) {
-	s.acceptBlock(block, pullerZero, true)
+	return ticket, nil
 }
 
 // startProducer is called before publishing a new state to the copier.
@@ -616,16 +729,55 @@ func (s *sharedPullerState) releaseProducer() bool {
 	return s.armFinishLocked()
 }
 
-func (s *sharedPullerState) releasePull(size ...int) bool {
+// completeTicket is the single epilogue after all I/O and limiter Give.
+// Acceptance and retirement are one transition under S; the coordinator
+// and finisher are notified only after S is released.
+func (s *sharedPullerState) completeTicket(ctx context.Context, ticket *networkTicket, result pullResult) bool {
 	s.mut.Lock()
-	if s.netOwners <= 0 {
+	if ticket == nil || ticket.owner != s || ticket.attemptID != s.attemptID || s.tickets[ticket.index] != ticket {
+		changed := s.markFailureLocked(errors.New("invalid or retired network ticket"))
 		s.mut.Unlock()
-		panic("bug: releasing an unowned network ticket")
+		if changed {
+			s.cancelFailedWork()
+		}
+		return false
 	}
+	var err error
+	var metric string
+	if s.err == nil {
+		err = s.workContext(ctx).Err()
+		if err == nil {
+			idx, indexErr := s.targetIndexLocked(ticket.block)
+			if indexErr != nil {
+				err = indexErr
+			} else if idx != ticket.index || s.positions[idx] != 1 || !result.ok ||
+				(result.source != pullerNetwork && result.source != pullerZero) ||
+				(result.source == pullerZero && ticket.block.Size != 0 && !ticket.block.IsEmpty()) ||
+				int64(ticket.block.Size) > s.file.Size-s.acceptedBytes {
+				err = errors.New("invalid network ticket result")
+			}
+		}
+	}
+	changed := s.markFailureLocked(err)
+	if s.err == nil {
+		if result.weakComputed && s.collectWeak && ticket.block.WeakHash == 0 &&
+			ticket.index < len(s.weakHashes) && ticket.index < len(s.weakComputed) {
+			s.weakHashes[ticket.index] = result.weak
+			s.weakComputed[ticket.index] = true
+		}
+		metric = s.acceptBlockLocked(ticket.index, ticket.block, result.source, true)
+	} else {
+		// Failed bytes remain unaccepted. Return them to the incomplete
+		// copy balance without publishing any additional position.
+		s.positions[ticket.index] = 0
+		s.pullNeeded--
+		s.pullTotal--
+		s.copyNeeded++
+		s.copyTotal++
+	}
+	delete(s.tickets, ticket.index)
 	s.netOwners--
-	if len(size) > 0 {
-		s.netBytes -= int64(size[0])
-	}
+	s.netBytes -= int64(ticket.block.Size)
 	s.updated = time.Now()
 	var notify *rollingProducer
 	if s.netOwners == 0 {
@@ -633,6 +785,12 @@ func (s *sharedPullerState) releasePull(size ...int) bool {
 	}
 	ready := s.armFinishLocked()
 	s.mut.Unlock()
+	if changed {
+		s.cancelFailedWork()
+	}
+	if metric != "" {
+		metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metric).Add(float64(ticket.block.Size))
+	}
 	if notify != nil {
 		notify.iter.coord.changed()
 	}
@@ -652,6 +810,13 @@ func validateAcceptedBlocks(file protocol.FileInfo, available []int) error {
 			return fmt.Errorf("invalid or duplicate accepted block index: %d", idx)
 		}
 		seen[idx] = true
+	}
+	return validateTargetGeometry(file)
+}
+
+func validateTargetGeometry(file protocol.FileInfo) error {
+	if file.Size < 0 {
+		return errors.New("negative target size")
 	}
 	var offset int64
 	width := int64(file.BlockSize())
@@ -694,6 +859,17 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 	if managed && s.failed() == nil {
 		// The last owner has returned; the accepted positions are immutable.
 		s.fail(validateAcceptedBlocks(s.file, s.available))
+		if s.failed() == nil {
+			var count int
+			var bytes int64
+			for _, source := range []PullerSource{s.sources.Temp, s.sources.NativeOrigin, s.sources.NativeOther, s.sources.Zero, s.sources.FinderSame, s.sources.FinderShifted, s.sources.Network} {
+				count += source.Blocks
+				bytes += source.Bytes
+			}
+			if count != len(s.file.Blocks) || bytes != s.file.Size || s.acceptedBytes != bytes || s.netBytes != 0 || len(s.tickets) != 0 {
+				s.fail(errors.New("accepted source or ticket balance mismatch"))
+			}
+		}
 	}
 
 	// The sole finisher may need to create an empty or fully reused temp.

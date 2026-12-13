@@ -108,7 +108,8 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			"processed", processed, "returned", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
 			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets,
 			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
-			"readCalls", stats.ReadCalls, "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "hits", stats.Hits, "capDropped", stats.DiscardedHits,
+			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
+			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "hits", stats.Hits, "capDropped", stats.DiscardedHits,
 			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
 			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
 		// Emit bounded chunks only after search ends. Each entry is

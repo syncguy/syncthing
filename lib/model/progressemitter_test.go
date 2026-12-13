@@ -77,8 +77,11 @@ func TestProgressEmitter(t *testing.T) {
 	expectTimeout(w, t)
 
 	s := sharedPullerState{
-		updated: time.Now(),
+		updated:    time.Now(),
+		copyTotal:  2,
+		copyNeeded: 2,
 	}
+	s.startProducer()
 	p.Register(&s)
 
 	expectEvent(w, t, 1)
@@ -94,12 +97,17 @@ func TestProgressEmitter(t *testing.T) {
 	expectEvent(w, t, 1)
 	expectTimeout(w, t)
 
-	s.pullStarted()
+	if !s.reservePull(t.Context()) {
+		t.Fatal("Failed to reserve network ticket")
+	}
 
 	expectEvent(w, t, 1)
 	expectTimeout(w, t)
 
 	s.pullDone(protocol.BlockInfo{})
+	if s.releasePull() || !s.releaseProducer() {
+		t.Fatal("Unexpected finisher election")
+	}
 
 	expectEvent(w, t, 1)
 	expectTimeout(w, t)

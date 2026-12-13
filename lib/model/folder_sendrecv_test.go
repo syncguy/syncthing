@@ -382,11 +382,13 @@ func TestDeregisterOnFailInCopy(t *testing.T) {
 
 	copyChan, copyWg := startCopier(t.Context(), f, pullChan, finisherBufferChan)
 	go f.finisherRoutine(t.Context(), finisherChan, dbUpdateChan, make(chan string))
+	var drainWg sync.WaitGroup
 
 	defer func() {
 		close(copyChan)
 		copyWg.Wait()
 		close(pullChan)
+		drainWg.Wait()
 		close(finisherBufferChan)
 		close(finisherChan)
 	}()
@@ -402,14 +404,15 @@ func TestDeregisterOnFailInCopy(t *testing.T) {
 		t.Fatal("timed out")
 	}
 
-	// Unblock copier
-	go func() {
-		for range pullChan {
-		}
-	}()
-
-	// Close the file, causing errors on further access
+	// Fail the state, then retire every synthetic network ticket. The
+	// finisher cannot be notified until the producer and all tickets exit.
 	toPull.sharedPullerState.fail(os.ErrNotExist)
+	finishPullTicket(toPull.sharedPullerState, finisherBufferChan)
+	drainWg.Go(func() {
+		for p := range pullChan {
+			finishPullTicket(p.sharedPullerState, finisherBufferChan)
+		}
+	})
 
 	select {
 	case state := <-finisherBufferChan:

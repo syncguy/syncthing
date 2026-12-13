@@ -39,6 +39,12 @@ type Stats struct {
 	SHABytes  int64
 	Windows   int64
 	Hits      int64
+
+	// Diagnostic counters do not change the existing budget accounting.
+	ReadCalls       int64
+	ActualReadBytes int64
+	DiscardedHits   int64
+	BudgetReason    string
 }
 
 // Finder belongs to a single goroutine and a single source file.
@@ -54,10 +60,22 @@ type Finder struct {
 // NewFinder records the first ten offsets per nonzero weak hash, in ascending
 // order. A scan byte limit may truncate the search to a prefix of the source.
 func NewFinder(ctx context.Context, r io.ReaderAt, size int64, window int, hashes []uint32, limits Limits) (*Finder, error) {
+	return NewFinderWithStats(ctx, r, size, window, hashes, limits, nil)
+}
+
+// NewFinderWithStats also reports partial scan statistics on failure.
+// As with NewFinder, a failed scan never returns a usable Finder.
+func NewFinderWithStats(ctx context.Context, r io.ReaderAt, size int64, window int, hashes []uint32, limits Limits, scanStats *Stats) (*Finder, error) {
+	if scanStats != nil {
+		*scanStats = Stats{}
+	}
 	if window <= 0 || window > 16<<20 || size < 0 || limits.Hashes <= 0 || len(hashes) > limits.Hashes {
 		return nil, ErrBudget
 	}
 	f := &Finder{reader: r, size: size, window: window, limits: limits, offsets: make(map[uint32][]int64)}
+	if scanStats != nil {
+		defer func() { *scanStats = f.stats }()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -111,9 +129,13 @@ func NewFinder(ctx context.Context, r io.ReaderAt, size int64, window int, hashe
 
 func (f *Finder) record(hash uint32, offset int64) {
 	f.stats.Windows++
-	if hits, ok := f.offsets[hash]; ok && len(hits) < maxHits {
-		f.offsets[hash] = append(hits, offset)
-		f.stats.Hits++
+	if hits, ok := f.offsets[hash]; ok {
+		if len(hits) < maxHits {
+			f.offsets[hash] = append(hits, offset)
+			f.stats.Hits++
+		} else {
+			f.stats.DiscardedHits++
+		}
 	}
 }
 
@@ -132,7 +154,12 @@ func (f *Finder) ReadCandidate(ctx context.Context, offset int64, buf []byte) er
 		return io.ErrUnexpectedEOF
 	}
 	n := int64(len(buf))
-	if n > f.limits.SHABytes-f.stats.SHABytes || n > f.limits.ReadBytes-f.stats.ReadBytes {
+	if n > f.limits.SHABytes-f.stats.SHABytes {
+		f.stats.BudgetReason = "sha_budget"
+		return ErrBudget
+	}
+	if n > f.limits.ReadBytes-f.stats.ReadBytes {
+		f.stats.BudgetReason = "read_budget"
 		return ErrBudget
 	}
 	f.stats.SHABytes += n
@@ -146,6 +173,8 @@ func (f *Finder) read(ctx context.Context, buf []byte, offset int64, scan bool) 
 		}
 		part := buf[:min(len(buf), chunk)]
 		n, err := f.reader.ReadAt(part, offset)
+		f.stats.ReadCalls++
+		f.stats.ActualReadBytes += int64(n)
 		// Charge requested bytes conservatively, including a failed read.
 		f.stats.ReadBytes += int64(len(part))
 		if scan {

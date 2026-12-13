@@ -360,6 +360,14 @@ func (c *rawConnection) Request(ctx context.Context, req *Request) ([]byte, erro
 	rc := make(chan asyncResult, 1)
 
 	c.awaitingMut.Lock()
+	// Closing may have raced with the first check. Do not register after
+	// the connection has emptied its awaiting map.
+	select {
+	case <-c.closed:
+		c.awaitingMut.Unlock()
+		return nil, ErrClosed
+	default:
+	}
 	id := c.nextID
 	c.nextID++
 	if _, ok := c.awaiting[id]; ok {
@@ -368,11 +376,23 @@ func (c *rawConnection) Request(ctx context.Context, req *Request) ([]byte, erro
 	}
 	c.awaiting[id] = rc
 	c.awaitingMut.Unlock()
+	defer func() {
+		c.awaitingMut.Lock()
+		if c.awaiting[id] == rc {
+			delete(c.awaiting, id)
+		}
+		c.awaitingMut.Unlock()
+	}()
 
 	req.ID = id
 	ok := c.send(ctx, req.toWire(), nil)
 	if !ok {
-		return nil, ErrClosed
+		select {
+		case <-c.closed:
+			return nil, ErrClosed
+		default:
+			return nil, ctx.Err()
+		}
 	}
 
 	select {

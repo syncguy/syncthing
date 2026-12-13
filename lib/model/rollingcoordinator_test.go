@@ -1,0 +1,174 @@
+// Copyright (C) 2026 The Syncthing Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
+package model
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type rollingTestOwner struct {
+	mu         sync.Mutex
+	registered bool
+	net        int
+	reserved   []int
+	start      chan int
+	release    chan struct{}
+	finish     chan struct{}
+}
+
+func newRollingTestProducer(t *testing.T, i *rollingIteration, folder string, net int) (*rollingProducer, *rollingTestOwner) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	o := &rollingTestOwner{net: net, start: make(chan int, 1), release: make(chan struct{}), finish: make(chan struct{})}
+	t.Cleanup(func() { close(o.release); close(o.finish) })
+	p := &rollingProducer{
+		iter: i, ctx: ctx, width: 16 << 20, count: 8,
+		policy: rollingPolicyOffer{folder: folder, targetBytes: 128 << 20, scanBytes: 128 << 20},
+		register: func() bool {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			o.registered = true
+			return true
+		},
+		unregister: func() { o.mu.Lock(); o.registered = false; o.mu.Unlock() },
+		snapshot:   func() (int, bool) { o.mu.Lock(); defer o.mu.Unlock(); return o.net, o.registered },
+		reserve: func(index int) bool {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			o.net++
+			o.reserved = append(o.reserved, index)
+			return true
+		},
+		claim: func() bool {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			if o.net != 0 || !o.registered {
+				return false
+			}
+			o.registered = false
+			return true
+		},
+		run: func(first int, _ time.Time, release func()) {
+			o.start <- first
+			<-o.release
+			release()
+			<-o.finish
+		},
+	}
+	return p, o
+}
+
+func (o *rollingTestOwner) drained(c *rollingCoordinator) {
+	o.mu.Lock()
+	o.net = 0
+	o.mu.Unlock()
+	c.changed()
+}
+
+func waitRollingTestGrant(t *testing.T, o *rollingTestOwner, expected int) {
+	t.Helper()
+	select {
+	case got := <-o.start:
+		if got != expected {
+			t.Fatalf("grant starts at %d, want %d", got, expected)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("grant not started")
+	}
+}
+
+func assertRollingMode(t *testing.T, c *rollingCoordinator, p *rollingProducer, want rollingProducerMode) {
+	t.Helper()
+	c.mu.Lock()
+	got := p.mode
+	c.mu.Unlock()
+	if got != want {
+		t.Fatalf("mode %d, want %d", got, want)
+	}
+}
+
+func TestRollingCoordinatorReservedPrefix(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	first, a := newRollingTestProducer(t, i, "A", 0)
+	second, b := newRollingTestProducer(t, i, "B", 0)
+	c.publish(first)
+	waitRollingTestGrant(t, a, 0)
+	c.publish(second)
+	if index, mode := c.next(second); index != 0 || mode != rollingLive {
+		t.Fatalf("reservation: %d %d", index, mode)
+	}
+	// Return the first slot without waiting for the worker's network return.
+	c.mu.Lock()
+	g := c.active
+	c.mu.Unlock()
+	c.release(g)
+	assertRollingMode(t, c, second, rollingFrozen)
+	if index, mode := c.next(second); index != -1 || mode != rollingFrozen {
+		t.Fatalf("frozen producer advanced: %d %d", index, mode)
+	}
+	b.drained(c)
+	waitRollingTestGrant(t, b, 1)
+	if index, mode := c.next(second); index != -1 || mode != rollingTaken {
+		t.Fatalf("taken producer advanced: %d %d", index, mode)
+	}
+	// The two workers still own their respective detached continuations.
+	third, _ := newRollingTestProducer(t, i, "C", 0)
+	c.publish(third)
+	assertRollingMode(t, c, third, rollingLive)
+	if index, mode := c.next(third); index != 0 || mode != rollingLive {
+		t.Fatalf("third producer should use network: %d %d", index, mode)
+	}
+	c.mu.Lock()
+	g = c.active
+	c.mu.Unlock()
+	c.release(g)
+	assertRollingMode(t, c, third, rollingLive)
+}
+
+func TestRollingCoordinatorTimeout(t *testing.T) {
+	var elapsed atomic.Int64
+	start := time.Now()
+	c := newRollingCoordinator(func() time.Time { return start.Add(time.Duration(elapsed.Load())) })
+	i := &rollingIteration{coord: c}
+	p, o := newRollingTestProducer(t, i, "A", 1)
+	c.publish(p)
+	assertRollingMode(t, c, p, rollingFrozen)
+	elapsed.Store(int64(rollingDrainTimeout))
+	c.changed()
+	assertRollingMode(t, c, p, rollingDirect)
+	o.drained(c)
+	assertRollingMode(t, c, p, rollingDirect)
+	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
+		t.Fatalf("timeout must preserve cursor: %d %d", index, mode)
+	}
+	i.sealAndWait()
+}
+
+func TestRollingCoordinatorReadyCompetitor(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	p, o := newRollingTestProducer(t, i, "A", 1)
+	q, b := newRollingTestProducer(t, i, "B", 0)
+	c.publish(p)
+	assertRollingMode(t, c, p, rollingFrozen)
+	c.publish(q)
+	waitRollingTestGrant(t, b, 0)
+	assertRollingMode(t, c, p, rollingDirect)
+	o.drained(c)
+	assertRollingMode(t, c, p, rollingDirect)
+	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
+		t.Fatalf("thaw must preserve cursor: %d %d", index, mode)
+	}
+}

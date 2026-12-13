@@ -40,10 +40,7 @@ func (*sendOnlyFolder) PullErrors() []FileError {
 
 // pull checks need for files that only differ by metadata (no changes on disk)
 func (f *sendOnlyFolder) pull(ctx context.Context) (bool, error) {
-	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
-		f.updateLocalsFromPulling(files)
-		return nil
-	})
+	batch := NewFileInfoBatch(f.updateLocalsFromPulling)
 
 	for file, err := range itererr.Zip(f.db.AllNeededGlobalFiles(f.folderID, protocol.LocalDeviceID, config.PullOrderAlphabetic, 0, 0)) {
 		if err != nil {
@@ -85,7 +82,9 @@ func (f *sendOnlyFolder) pull(ctx context.Context) (bool, error) {
 		l.Debugln(f, "Merging versions of identical file", file)
 	}
 
-	batch.Flush()
+	if err := batch.Flush(); err != nil {
+		return false, err
+	}
 
 	return true, nil
 }
@@ -99,10 +98,7 @@ func (f *sendOnlyFolder) override(ctx context.Context) error {
 
 	f.setState(FolderScanning)
 
-	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
-		f.updateLocalsFromScanning(files)
-		return nil
-	})
+	batch := NewFileInfoBatch(f.updateLocalsFromScanning)
 
 	for need, err := range itererr.Zip(f.db.AllNeededGlobalFiles(f.folderID, protocol.LocalDeviceID, config.PullOrderAlphabetic, 0, 0)) {
 		if err != nil {

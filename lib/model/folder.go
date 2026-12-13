@@ -599,7 +599,9 @@ func (f *folder) newScanBatch() *scanBatch {
 			b.f.sl.Debug("Stopping scan due to folder error", slogutil.Error(err))
 			return err
 		}
-		b.f.updateLocalsFromScanning(fs)
+		if err := b.f.updateLocalsFromScanning(fs); err != nil {
+			return err
+		}
 		clear(b.skipInFindRename)
 		return nil
 	})
@@ -1333,20 +1335,32 @@ func (f *folder) updateLocalsFromScanning(fs []protocol.FileInfo) error {
 }
 
 func (f *folder) updateLocalsFromPulling(fs []protocol.FileInfo) error {
-	if err := f.updateLocals(fs); err != nil {
-		return err
+	_, err := f.updateLocalsFromPullingResult(fs)
+	return err
+}
+
+func (f *folder) updateLocalsFromPullingResult(fs []protocol.FileInfo) (bool, error) {
+	committed, err := f.updateLocalsResult(fs)
+	if err == nil {
+		f.emitDiskChangeEvents(fs, events.RemoteChangeDetected)
 	}
-	f.emitDiskChangeEvents(fs, events.RemoteChangeDetected)
-	return nil
+	return committed, err
 }
 
 func (f *folder) updateLocals(fs []protocol.FileInfo) error {
+	_, err := f.updateLocalsResult(fs)
+	return err
+}
+
+// updateLocalsResult distinguishes a confirmed database update from a later
+// failure to obtain the sequence needed for the index notification.
+func (f *folder) updateLocalsResult(fs []protocol.FileInfo) (bool, error) {
 	var opts []db.UpdateOption
 	if !f.BlockIndexing {
 		opts = append(opts, db.WithSkipBlockIndex())
 	}
 	if err := f.db.Update(f.folderID, protocol.LocalDeviceID, fs, opts...); err != nil {
-		return err
+		return false, err
 	}
 
 	filenames := make([]string, len(fs))
@@ -1360,7 +1374,7 @@ func (f *folder) updateLocals(fs []protocol.FileInfo) error {
 
 	seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 	if err != nil {
-		return err
+		return true, err
 	}
 	f.evLogger.Log(events.LocalIndexUpdated, map[string]any{
 		"folder":    f.ID,
@@ -1369,7 +1383,7 @@ func (f *folder) updateLocals(fs []protocol.FileInfo) error {
 		"sequence":  seq,
 		"version":   seq, // legacy for sequence
 	})
-	return nil
+	return true, nil
 }
 
 func (f *folder) emitDiskChangeEvents(fs []protocol.FileInfo, typeOfEvent events.EventType) {

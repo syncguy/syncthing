@@ -769,6 +769,10 @@ func encryptionTrailerSize(file protocol.FileInfo) int64 {
 func (s *sharedPullerState) Progress() *PullerProgress {
 	s.mut.RLock()
 	defer s.mut.RUnlock()
+	return s.progressLocked()
+}
+
+func (s *sharedPullerState) progressLocked() *PullerProgress {
 	total := s.reused + s.copyTotal + s.pullTotal
 	phase := "copy"
 	switch {
@@ -797,6 +801,32 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 		PendingBytes:            s.netBytes,
 		ActiveRequests:          s.activeRequests,
 		Phase:                   phase,
+	}
+}
+
+// One immutable view for both UI and BEP, sampled under the same read lock.
+// Only the already published append-only prefix is shared.
+type pullerTickSnapshot struct {
+	folder           string
+	file             protocol.FileInfo
+	created          time.Time
+	attemptID        uint64
+	progress         PullerProgress
+	available        []int
+	availableUpdated time.Time
+}
+
+func (s *sharedPullerState) tickSnapshot() pullerTickSnapshot {
+	s.mut.RLock()
+	defer s.mut.RUnlock()
+	return pullerTickSnapshot{
+		folder:           s.folder,
+		file:             s.file,
+		created:          s.created,
+		attemptID:        s.attemptID,
+		progress:         *s.progressLocked(),
+		available:        s.available[:len(s.available):len(s.available)],
+		availableUpdated: s.availableUpdated,
 	}
 }
 

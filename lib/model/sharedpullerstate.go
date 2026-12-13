@@ -71,6 +71,7 @@ type sharedPullerState struct {
 	closing           bool               // Sole finisher is performing filesystem operations
 	closed            bool               // True if the file has been finalClosed.
 	trailerSize       int64              // Final encrypted trailer; file itself remains immutable
+	acceptedBytes     int64              // exact bytes of all accepted positions, including temp reuse
 	available         []int              // Indexes of the blocks that are available in the temporary file
 	availableUpdated  time.Time          // Time when list of available blocks was last updated
 	weakHashes        []uint32           // locally computed Adler-32 values
@@ -85,7 +86,15 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 		blocksMap[string(block.Hash)] = idx
 	}
 
+	available := make([]int, len(reused), len(file.Blocks))
+	copy(available, reused)
+	var acceptedBytes int64
+	for _, idx := range available {
+		acceptedBytes += int64(file.Blocks[idx].Size)
+	}
+
 	return &sharedPullerState{
+		acceptedBytes:    acceptedBytes,
 		file:             file,
 		fs:               fs,
 		folder:           folderID,
@@ -95,7 +104,7 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 		copyNeeded:       len(blocks),
 		reused:           len(reused),
 		updated:          time.Now(),
-		available:        reused,
+		available:        available,
 		availableUpdated: time.Now(),
 		ignorePerms:      ignorePerms,
 		hasCurFile:       hasCurFile,
@@ -411,6 +420,7 @@ func (s *sharedPullerState) finishedFile() protocol.FileInfo {
 func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {
 	s.mut.Lock()
 	s.copyNeeded--
+	s.acceptedBytes += int64(block.Size)
 	s.updated = time.Now()
 	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
 	s.availableUpdated = time.Now()
@@ -474,6 +484,7 @@ func (s *sharedPullerState) reservePullLocked(ctx context.Context) bool {
 func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
 	s.mut.Lock()
 	s.pullNeeded--
+	s.acceptedBytes += int64(block.Size)
 	s.updated = time.Now()
 	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
 	s.availableUpdated = time.Now()
@@ -666,8 +677,6 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 	s.mut.RLock()
 	defer s.mut.RUnlock()
 	total := s.reused + s.copyTotal + s.pullTotal
-	done := total - s.copyNeeded - s.pullNeeded
-	file := len(s.file.Blocks)
 	return &PullerProgress{
 		Total:                   total,
 		Reused:                  s.reused,
@@ -676,8 +685,8 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 		CopiedFromElsewhere:     s.copyTotal - s.copyNeeded - s.copyOrigin,
 		Pulled:                  s.pullTotal - s.pullNeeded,
 		Pulling:                 s.pullNeeded,
-		BytesTotal:              blocksToSize(total, file, s.file.BlockSize(), s.file.Size),
-		BytesDone:               blocksToSize(done, file, s.file.BlockSize(), s.file.Size),
+		BytesTotal:              s.file.Size,
+		BytesDone:               s.acceptedBytes,
 	}
 }
 
@@ -699,10 +708,16 @@ func (s *sharedPullerState) AvailableUpdated() time.Time {
 
 // Available returns blocks available in the current temporary file
 func (s *sharedPullerState) Available() []int {
-	s.mut.RLock()
-	blocks := s.available
-	s.mut.RUnlock()
+	blocks, _, _ := s.availableSnapshot()
 	return blocks
+}
+
+// availableSnapshot publishes one immutable, append-only prefix. Restrict
+// capacity so a consumer cannot append into the live backing array.
+func (s *sharedPullerState) availableSnapshot() ([]int, time.Time, uint64) {
+	s.mut.RLock()
+	defer s.mut.RUnlock()
+	return s.available[:len(s.available):len(s.available)], s.availableUpdated, s.attemptID
 }
 
 func blocksToSize(blocks, blocksInFile, blockSize int, fileSize int64) int64 {
@@ -711,6 +726,9 @@ func blocksToSize(blocks, blocksInFile, blockSize int, fileSize int64) int64 {
 	// estimate assuming a random chance that the small block is contained.
 	if blocksInFile == 0 {
 		return 0
+	}
+	if fileSize%int64(blockSize) == 0 {
+		return int64(blocks) * int64(blockSize)
 	}
 	return int64(blocks)*int64(blockSize) - (int64(blockSize)-fileSize%int64(blockSize))*int64(blocks)/int64(blocksInFile)
 }

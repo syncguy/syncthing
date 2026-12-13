@@ -741,3 +741,108 @@ func getRawConnection(c Connection) *rawConnection {
 	}
 	return raw
 }
+
+func TestRequestCancellationRetiresAwaiting(t *testing.T) {
+	c := &rawConnection{
+		awaiting: make(map[int]chan asyncResult),
+		outbox:   make(chan asyncMessage),
+		closed:   make(chan struct{}),
+	}
+	checkEmpty := func() {
+		t.Helper()
+		c.awaitingMut.Lock()
+		defer c.awaitingMut.Unlock()
+		if n := len(c.awaiting); n != 0 {
+			t.Fatalf("awaiting requests: %d, want 0", n)
+		}
+	}
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.Request(ctx, &Request{Folder: "default", Name: "foo"})
+			result <- err
+		}()
+		deadline := time.Now().Add(time.Second)
+		for {
+			c.awaitingMut.Lock()
+			n := len(c.awaiting)
+			c.awaitingMut.Unlock()
+			if n == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("request was not registered")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// No outbox receiver: the request cannot be sent.
+		cancel()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("request error: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("request did not return")
+		}
+		checkEmpty()
+	}
+
+	// Cancellation after send must also release the entry. A late response
+	// is ignored, and the next request can still complete normally.
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req := &Request{Folder: "default", Name: "foo"}
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.Request(ctx, req)
+		result <- err
+	}()
+	select {
+	case <-c.outbox:
+	case <-time.After(time.Second):
+		t.Fatal("request was not sent")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("request error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request did not return")
+	}
+	checkEmpty()
+	c.handleResponse(&Response{ID: req.ID})
+	checkEmpty()
+
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	next := &Request{Folder: "default", Name: "foo"}
+	data := make(chan []byte, 1)
+	go func() {
+		b, err := c.Request(ctx, next)
+		result <- err
+		data <- b
+	}()
+	select {
+	case <-c.outbox:
+	case <-ctx.Done():
+		t.Fatal("next request was not sent")
+	}
+	c.handleResponse(&Response{ID: next.ID, Data: []byte("ok")})
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("next request did not return")
+	}
+	if got := <-data; string(got) != "ok" {
+		t.Fatalf("response: %q", got)
+	}
+	checkEmpty()
+}

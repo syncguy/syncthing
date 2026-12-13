@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/syncthing/syncthing/internal/itererr"
@@ -122,7 +123,18 @@ const (
 type dbUpdateJob struct {
 	file    protocol.FileInfo
 	jobType dbUpdateType
+	receipt *fileIndexReceipt
 }
+
+// fileIndexReceipt contains only scalar accounting data, never the pull state
+// or its buffers. An installed file is not a confirmed index update.
+type fileIndexReceipt struct {
+	attemptID uint64
+	installed time.Time
+	reused, copied, pulled, origin, shifted, minBlocks int
+}
+
+var nextFileIndexAttempt atomic.Uint64
 
 type sendReceiveFolder struct {
 	*folder
@@ -349,7 +361,7 @@ loop:
 		case f.ignores.Match(file.Name).IsIgnored():
 			file.SetIgnored()
 			f.sl.DebugContext(ctx, "Handling ignored file", file.LogAttr())
-			dbUpdateChan <- dbUpdateJob{file, dbUpdateInvalidate}
+			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateInvalidate}
 
 		case build.IsWindows && fs.WindowsInvalidFilename(file.Name) != nil:
 			if file.IsDeleted() {
@@ -357,7 +369,7 @@ loop:
 				// about a deleted file that we can't have anyway.
 				// Reason we need it in the first place is, that it was
 				// ignored at some point.
-				dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteFile}
+				dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
 			} else {
 				// We can't pull an invalid file. Grab the error again since
 				// we couldn't assign it directly in the case clause.
@@ -413,7 +425,7 @@ loop:
 			}
 			file.SetUnsupported()
 			f.sl.DebugContext(ctx, "Invalidating unsupported symlink", slogutil.FilePath(file.Name))
-			dbUpdateChan <- dbUpdateJob{file, dbUpdateInvalidate}
+			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateInvalidate}
 
 		case file.IsDirectory() && !file.IsSymlink():
 			f.sl.DebugContext(ctx, "Handling directory", slogutil.FilePath(file.Name))
@@ -657,7 +669,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 		}
 
 		if err = f.inWritableDir(mkdir, file.Name); err == nil {
-			dbUpdateChan <- dbUpdateJob{file, dbUpdateHandleDir}
+			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleDir}
 		} else {
 			f.newPullError(file.Name, fmt.Errorf("creating directory: %w", err))
 		}
@@ -682,7 +694,7 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 		f.newPullError(file.Name, fmt.Errorf("handling dir (setting metadata): %w", err))
 		return
 	}
-	dbUpdateChan <- dbUpdateJob{file, dbUpdateHandleDir}
+	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleDir}
 }
 
 // checkParent verifies that the thing we are handling lives inside a directory,
@@ -808,7 +820,7 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 	}
 
 	if err = f.inWritableDir(createLink, file.Name); err == nil {
-		dbUpdateChan <- dbUpdateJob{file, dbUpdateHandleSymlink}
+		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleSymlink}
 	} else {
 		f.newPullError(file.Name, fmt.Errorf("symlink create: %w", err))
 	}
@@ -884,7 +896,7 @@ func (f *sendReceiveFolder) deleteDir(file protocol.FileInfo, dbUpdateChan chan<
 	if err = f.checkToBeDeleted(file, cur, hasCur, scanChan); err != nil {
 		if fs.IsNotExist(err) || fs.IsErrCaseConflict(err) {
 			err = nil
-			dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteDir}
+			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteDir}
 		}
 		return
 	}
@@ -893,7 +905,7 @@ func (f *sendReceiveFolder) deleteDir(file protocol.FileInfo, dbUpdateChan chan<
 		return
 	}
 
-	dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteDir}
+	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteDir}
 }
 
 // deleteFile attempts to delete the given file
@@ -943,7 +955,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 	if err = f.checkToBeDeleted(file, cur, hasCur, scanChan); err != nil {
 		if fs.IsNotExist(err) || fs.IsErrCaseConflict(err) {
 			err = nil
-			dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteFile}
+			dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
 		}
 		return
 	}
@@ -974,7 +986,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 
 	if err == nil || fs.IsNotExist(err) {
 		// It was removed or it doesn't exist to start with
-		dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteFile}
+		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
 		return
 	}
 
@@ -984,7 +996,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		// does not exist" (possibly expressed as some parent being a file and
 		// not a directory etc) and that the delete is handled.
 		err = nil
-		dbUpdateChan <- dbUpdateJob{file, dbUpdateDeleteFile}
+		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
 	}
 
 	slog.Info("Deleted file", f.LogAttr(), file.LogAttr())
@@ -1120,7 +1132,7 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		return err
 	}
 
-	dbUpdateChan <- dbUpdateJob{source, dbUpdateDeleteFile}
+	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile}
 
 	return nil
 }
@@ -1392,7 +1404,7 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 
 	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
 
-	dbUpdateChan <- dbUpdateJob{file, dbUpdateShortcutFile}
+	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateShortcutFile}
 }
 
 // copierRoutine reads copierStates until the in channel closes and performs
@@ -1777,6 +1789,10 @@ loop:
 }
 
 func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {
+	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil)
+}
+
+func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt) error {
 	// Set the correct permission bits on the new file
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err := f.mtimefs.Chmod(tempName, fs.FileMode(file.Permissions&0o777)); err != nil {
@@ -1825,8 +1841,12 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 	// Set the correct timestamp on the new file
 	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
 
-	// Record the updated file in the index
-	dbUpdateChan <- dbUpdateJob{file, dbUpdateHandleFile}
+	// Record the updated file in the index.
+	if receipt != nil {
+		receipt.installed = time.Now()
+		f.sl.Info("File installed", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", "pending")
+	}
+	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleFile, receipt: receipt}
 	return nil
 }
 
@@ -1837,39 +1857,40 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 
 			f.queue.Done(state.file.Name)
 
+			var receipt *fileIndexReceipt
 			if err == nil {
-				err = f.performFinish(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan)
+				receipt = &fileIndexReceipt{attemptID: nextFileIndexAttempt.Add(1)}
+				state.mut.RLock()
+				receipt.reused = state.reused
+				receipt.copied = state.copyTotal
+				receipt.pulled = state.pullTotal
+				receipt.origin = state.copyOrigin
+				receipt.shifted = state.copyOriginShifted
+				receipt.minBlocks = state.file.BlockSize() / protocol.MinBlockSize
+				state.mut.RUnlock()
+				err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt)
 			}
 
 			if err != nil {
 				f.newPullError(state.file.Name, fmt.Errorf("finishing: %w", err))
-			} else {
-				slog.InfoContext(ctx, "Synced file", f.LogAttr(), state.file.LogAttr(), slog.Group("blocks", slog.Int("local", state.reused+state.copyTotal), slog.Int("download", state.pullTotal)))
-
-				minBlocksPerBlock := state.file.BlockSize() / protocol.MinBlockSize
-				blockStatsMut.Lock()
-				blockStats["total"] += (state.reused + state.copyTotal + state.pullTotal) * minBlocksPerBlock
-				blockStats["reused"] += state.reused * minBlocksPerBlock
-				blockStats["pulled"] += state.pullTotal * minBlocksPerBlock
-				// copyOriginShifted is counted towards copyOrigin due to progress bar reasons
-				// for reporting reasons we want to separate these.
-				blockStats["copyOrigin"] += (state.copyOrigin - state.copyOriginShifted) * minBlocksPerBlock
-				blockStats["copyOriginShifted"] += state.copyOriginShifted * minBlocksPerBlock
-				blockStats["copyElsewhere"] += (state.copyTotal - state.copyOrigin) * minBlocksPerBlock
-				blockStatsMut.Unlock()
 			}
 
 			if f.Type != config.FolderTypeReceiveEncrypted {
 				f.model.progressEmitter.Deregister(state)
 			}
 
-			f.evLogger.Log(events.ItemFinished, map[string]any{
+			event := map[string]any{
 				"folder": f.folderID,
 				"item":   state.file.Name,
 				"error":  events.Error(err),
 				"type":   "file",
 				"action": "update",
-			})
+			}
+			if err == nil && receipt != nil {
+				event["attemptID"] = receipt.attemptID
+				event["indexStatus"] = "pending"
+			}
+			f.evLogger.Log(events.ItemFinished, event)
 		}
 	}
 }
@@ -1893,6 +1914,7 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 	changedDirs := make(map[string]struct{})
 	found := false
 	var lastFile protocol.FileInfo
+	var receipts []*fileIndexReceipt
 	tick := time.NewTicker(maxBatchTime)
 	defer tick.Stop()
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
@@ -1907,11 +1929,19 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 		if committed {
 			changed += len(files)
 		}
+		status := "committed"
 		if err != nil {
-			status := "commit_unconfirmed"
+			status = "commit_unconfirmed"
 			if committed {
 				status = "committed_notify_failed"
 			}
+		}
+		for i, receipt := range receipts {
+			f.resolveIndexReceipt(files[i], receipt, status, err)
+		}
+		clear(receipts)
+		receipts = receipts[:0]
+		if err != nil {
 			f.sl.Warn("Local index batch failed", "status", status, "items", len(files), slogutil.Error(err))
 			for _, file := range files {
 				scanChan <- file.Name
@@ -1944,6 +1974,7 @@ loop:
 			}
 			if firstErr != nil {
 				// Drain producers after a failed flush. Never append to a failed batch.
+				f.resolveIndexReceipt(job.file, job.receipt, "index_skipped", firstErr)
 				if job.jobType != dbUpdateInvalidate {
 					scanChan <- job.file.Name
 				}
@@ -1970,6 +2001,7 @@ loop:
 			job.file.Sequence = 0
 
 			batch.Append(job.file)
+			receipts = append(receipts, job.receipt)
 			fail(batch.FlushIfFull())
 
 		case <-tick.C:
@@ -1983,6 +2015,29 @@ loop:
 		fail(batch.Flush())
 	}
 	return changed, firstErr
+}
+
+// resolveIndexReceipt runs once per submitted receipt in the database worker.
+func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt *fileIndexReceipt, status string, err error) {
+	if receipt == nil {
+		return
+	}
+	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), slogutil.Error(err))
+	if status == "committed" {
+		slog.Info("Synced file", f.LogAttr(), file.LogAttr(), slog.Group("blocks", slog.Int("local", receipt.reused+receipt.copied), slog.Int("download", receipt.pulled)))
+	}
+	if status != "committed" && status != "committed_notify_failed" {
+		return
+	}
+	n := receipt.minBlocks
+	blockStatsMut.Lock()
+	blockStats["total"] += (receipt.reused + receipt.copied + receipt.pulled) * n
+	blockStats["reused"] += receipt.reused * n
+	blockStats["pulled"] += receipt.pulled * n
+	blockStats["copyOrigin"] += (receipt.origin - receipt.shifted) * n
+	blockStats["copyOriginShifted"] += receipt.shifted * n
+	blockStats["copyElsewhere"] += (receipt.copied - receipt.origin) * n
+	blockStatsMut.Unlock()
 }
 
 func (f *sendReceiveFolder) fsyncDirs(changedDirs map[string]struct{}) {

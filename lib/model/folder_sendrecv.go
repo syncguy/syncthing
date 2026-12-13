@@ -1127,12 +1127,6 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		return err
 	}
 
-	blockStatsMut.Lock()
-	minBlocksPerBlock := target.BlockSize() / protocol.MinBlockSize
-	blockStats["total"] += len(target.Blocks) * minBlocksPerBlock
-	blockStats["renamed"] += len(target.Blocks) * minBlocksPerBlock
-	blockStatsMut.Unlock()
-
 	// The file was renamed, so we have handled both the necessary delete
 	// of the source and the creation of the target temp file. Fix-up the metadata,
 	// update the local index of the target file and rename from temp to real name.
@@ -1143,6 +1137,12 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	if err = f.performFinish(target, curTarget, true, tempName, dbUpdateChan, scanChan); err != nil {
 		return err
 	}
+
+	blockStatsMut.Lock()
+	minBlocksPerBlock := target.BlockSize() / protocol.MinBlockSize
+	blockStats["total"] += len(target.Blocks) * minBlocksPerBlock
+	blockStats["renamed"] += len(target.Blocks) * minBlocksPerBlock
+	blockStatsMut.Unlock()
 
 	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile}
 
@@ -1482,7 +1482,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 			if block.Size == 0 {
 				// Copying zero bytes is a no-op.
-				state.copyDone(block)
+				state.acceptCopy(block, pullerZero)
 				continue
 			}
 
@@ -1498,14 +1498,12 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				if _, err := state.tempFile(); err != nil {
 					break blocks
 				}
-				state.skippedSparseBlock(block.Size)
 				state.rememberWeakZero(block)
-				state.copyDone(block)
+				state.acceptCopy(block, pullerZero)
 				continue
 			}
 
 			if f.copyBlock(ctx, block, state, otherFolderFilesystems) {
-				state.copyDone(block)
 				continue
 			}
 
@@ -1572,7 +1570,7 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 	// Check for the block in the current version of the file
 	if idx, ok := state.curFileBlocks[string(block.Hash)]; ok {
 		if f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, buf) {
-			state.copiedFromOrigin(block.Size)
+			state.acceptCopy(block, pullerNativeOrigin)
 			return true
 		}
 		if state.failed() != nil {
@@ -1622,10 +1620,10 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 			continue
 		}
 
-		if e.FileName == state.file.Name {
-			state.copiedFromOrigin(block.Size)
+		if folderID == f.ID && e.FileName == state.file.Name {
+			state.acceptCopy(block, pullerNativeOrigin)
 		} else {
-			state.copiedFromElsewhere(block.Size)
+			state.acceptCopy(block, pullerNativeOther)
 		}
 		return true
 	}
@@ -1723,7 +1721,7 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 
 		if bytes == 0 {
 			// Pulling zero bytes is a no-op.
-			state.pullDone(state.block)
+			state.pullZeroDone(state.block)
 			finishPullTicket(state.sharedPullerState, out)
 			continue
 		}
@@ -1790,7 +1788,7 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState)
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
 			state.rememberWeakZero(state.block)
-			state.pullDone(state.block)
+			state.pullZeroDone(state.block)
 		}
 		return
 	}
@@ -2141,8 +2139,7 @@ func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt 
 	blockStats["total"] += (receipt.reused + receipt.copied + receipt.pulled) * n
 	blockStats["reused"] += receipt.reused * n
 	blockStats["pulled"] += receipt.pulled * n
-	blockStats["copyOrigin"] += (receipt.origin - receipt.shifted) * n
-	blockStats["copyOriginShifted"] += receipt.shifted * n
+	blockStats["copyOrigin"] += receipt.origin * n
 	blockStats["copyElsewhere"] += (receipt.copied - receipt.origin) * n
 	blockStatsMut.Unlock()
 }

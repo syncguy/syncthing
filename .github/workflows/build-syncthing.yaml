@@ -4,6 +4,12 @@ name: Build Syncthing
 # pull-request or push triggers on the development branch.
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Syncthing-RH version (including v prefix)"
+        required: true
+        type: string
+        default: "v2.2.0-rh"
 
 permissions:
   contents: read
@@ -13,6 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  VERSION: ${{ inputs.version }}
   GO_VERSION: "1.27.5"
   GO_LEGACY_RELEASE: "v1.27.5-1"
   GO_LEGACY_SHA256: "41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2"
@@ -32,6 +39,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - name: Validate requested version
+        shell: pwsh
+        run: |
+          if ($env:VERSION -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+)*(?:\.[0-9]+)*(?:\+[0-9]+-g[0-9a-f]+|\+[0-9a-z]+)?(?:-[a-z0-9]+)*\z') {
+            throw "Invalid Syncthing version: $env:VERSION"
+          }
+          Write-Host "Requested Syncthing version: $env:VERSION"
+
       - name: Preserve LF line endings
         shell: pwsh
         run: |
@@ -112,7 +127,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (go run build.go version).Trim()
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v[0-9][0-9A-Za-z.+-]*$') { throw "Invalid source version: $version" }
+          if ($LASTEXITCODE -ne 0 -or $version -cne $env:VERSION) { throw "Build script version differs from requested version: $version" }
           Set-Content -LiteralPath RELEASE -Value $version -Encoding ascii
           go mod vendor
           if ($LASTEXITCODE -ne 0) { throw "Vendoring dependencies failed" }
@@ -154,9 +169,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Syncthing build failed" }
           if (-not (Test-Path syncthing.exe)) { throw "Missing executable" }
           $packages = @(Get-ChildItem -File -Filter 'syncthing-windows-amd64-*.zip')
-          if ($packages.Count -ne 1) { throw "Expected exactly one Windows x64 ZIP" }
+          if ($packages.Count -ne 1 -or $packages[0].Name -cne "syncthing-windows-amd64-$env:VERSION.zip") { throw "Expected exactly one Windows x64 ZIP with requested version $env:VERSION" }
           $version = & .\syncthing.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
+          if ($LASTEXITCODE -ne 0 -or $version -cnotmatch "^syncthing $([regex]::Escape($env:VERSION)) ") { throw "Executable version differs from requested version: $version" }
           $version
           $version | Set-Content -Encoding utf8 version.txt
           $env:GITHUB_SHA | Set-Content -Encoding utf8 source-commit.txt

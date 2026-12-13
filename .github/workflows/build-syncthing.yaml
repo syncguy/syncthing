@@ -13,7 +13,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GO_VERSION: "~1.27.0"
+  GO_VERSION: "1.27.5"
+  GO_LEGACY_RELEASE: "v1.27.5-1"
+  GO_LEGACY_SHA256: "41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2"
+  GOTOOLCHAIN: local
   GOOS: windows
   GOARCH: amd64
   CGO_ENABLED: "1"
@@ -40,17 +43,50 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: true
-          check-latest: true
+      - name: Install pinned Go legacy Windows toolchain
+        shell: pwsh
+        run: |
+          $release = $env:GO_LEGACY_RELEASE
+          $asset = "go-legacy-win7-$($release.Substring(1)).windows_amd64.zip"
+          $url = "https://github.com/thongtech/go-legacy-win7/releases/download/$release/$asset"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $install = Join-Path $env:RUNNER_TEMP "go-legacy-win7-$release"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actual -cne $env:GO_LEGACY_SHA256) { throw "Go legacy archive SHA256 mismatch: $actual" }
+          Write-Host "Verified $asset SHA256: $actual"
+          Expand-Archive -LiteralPath $archive -DestinationPath $install
+          $root = Join-Path $install 'go-legacy-win7'
+          $bin = Join-Path $root 'bin'
+          $go = Join-Path $bin 'go.exe'
+          if (-not (Test-Path -LiteralPath $go -PathType Leaf)) { throw "Go legacy executable not found: $go" }
+          $env:GOROOT = $root
+          $env:PATH = "$bin;$env:PATH"
+          $actualVersion = & $go env GOVERSION
+          if ($LASTEXITCODE -ne 0 -or $actualVersion -ne "go$env:GO_VERSION") { throw "Unexpected Go version: $actualVersion" }
+          $actualRoot = & $go env GOROOT
+          if ($LASTEXITCODE -ne 0 -or $actualRoot -ne $root) { throw "Unexpected GOROOT: $actualRoot" }
+          & $go version
+          if ($LASTEXITCODE -ne 0) { throw "Go legacy version check failed" }
+          "GOROOT=$root" >> $env:GITHUB_ENV
+          $bin >> $env:GITHUB_PATH
 
       - name: Verify native x64 toolchain
         shell: pwsh
         run: |
+          $expected = Join-Path $env:GOROOT 'bin\go.exe'
+          $actual = (Get-Command go -CommandType Application -ErrorAction Stop).Source
+          if ($actual -ne $expected) { throw "Unexpected Go executable: $actual" }
           go version
           if ($LASTEXITCODE -ne 0) { throw "Go is unavailable" }
+          $version = go env GOVERSION
+          if ($LASTEXITCODE -ne 0 -or $version -ne "go$env:GO_VERSION") { throw "Unexpected Go version: $version" }
+          $root = go env GOROOT
+          if ($LASTEXITCODE -ne 0 -or $root -ne $env:GOROOT) { throw "Unexpected GOROOT: $root" }
+          $toolchain = go env GOTOOLCHAIN
+          if ($LASTEXITCODE -ne 0 -or $toolchain -ne 'local') { throw "Automatic Go toolchain switching is not disabled" }
+          Write-Host "Go executable: $actual"
+          Write-Host "GOROOT: $root"
           gcc --version
           if ($LASTEXITCODE -ne 0) { throw "GCC is unavailable" }
           $target = gcc -dumpmachine

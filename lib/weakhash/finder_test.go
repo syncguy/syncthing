@@ -133,3 +133,38 @@ func TestFinderDiagnosticFailedScan(t *testing.T) {
 		t.Fatalf("partial scan counters: %+v", stats)
 	}
 }
+
+func TestFinderIndependentReadChunks(t *testing.T) {
+	const w = 128 << 10
+	data := make([]byte, 2*w+17)
+	rand.New(rand.NewSource(44)).Read(data)
+	hash := adler32.Checksum(data[17 : 17+w])
+	limits := Limits{int64(len(data)), int64(len(data)) + w, w, 1}
+	var expected []int64
+	for _, scan := range []int{64 << 10, 1 << 20} {
+		for _, candidate := range []int{64 << 10, 1 << 20} {
+			f, err := newFinderWithChunks(t.Context(), bytes.NewReader(data), int64(len(data)), w, []uint32{hash}, limits, nil, scan, candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offsets := f.Offsets(hash)
+			if expected == nil {
+				expected = slices.Clone(offsets)
+			}
+			if !slices.Equal(offsets, expected) || !slices.Contains(offsets, int64(17)) {
+				t.Fatalf("Chunk sizes changed offsets: %v", offsets)
+			}
+			buf := make([]byte, w)
+			if err := f.ReadCandidate(t.Context(), 17, buf); err != nil || !bytes.Equal(buf, data[17:17+w]) {
+				t.Fatalf("Candidate data: %v", err)
+			}
+			s := f.Stats()
+			scanCalls := int64((w+scan-1)/scan + (len(data)-w+scan-1)/scan)
+			candidateCalls := int64((w + candidate - 1) / candidate)
+			if s.ScanReadCalls != scanCalls || s.CandidateReads != candidateCalls || s.ReadCalls != scanCalls+candidateCalls ||
+				s.ReadBytes != limits.ReadBytes || s.SHABytes != w || s.Windows != int64(len(data)-w+1) {
+				t.Fatalf("Unexpected counters: %+v", s)
+			}
+		}
+	}
+}

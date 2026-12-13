@@ -75,7 +75,7 @@ jobs:
         shell: pwsh
         run: |
           $expected = Join-Path $env:GOROOT 'bin\go.exe'
-          $actual = (Get-Command go -CommandType Application -ErrorAction Stop).Source
+          $actual = (Get-Command go -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
           if ($actual -ne $expected) { throw "Unexpected Go executable: $actual" }
           go version
           if ($LASTEXITCODE -ne 0) { throw "Go is unavailable" }

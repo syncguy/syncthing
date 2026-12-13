@@ -9,6 +9,7 @@ package model
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/adler32"
 	"io"
@@ -204,37 +205,26 @@ func (s *sharedPullerState) tempFileInWritableDir(_ string) error {
 	// Hide the temporary file
 	s.fs.Hide(s.tempName)
 
-	// Don't truncate symlink files, as that will mean that the path will
-	// contain a bunch of nulls.
-	if s.sparse && !s.file.IsSymlink() {
+	// Don't truncate symlink files, as their contents represent the target.
+	if !s.file.IsSymlink() {
 		size := s.file.Size
-		// Trailer added to encrypted files
 		if len(s.file.Encrypted) > 0 {
 			size += encryptionTrailerSize(s.file)
 		}
-		// Truncate sets the size of the file. This creates a sparse file or a
-		// space reservation, depending on the underlying filesystem.
-		if err := fd.Truncate(size); err != nil {
-			// The truncate call failed. That can happen in some cases when
-			// space reservation isn't possible or over some network
-			// filesystems... This generally doesn't matter.
-
-			if s.reused > 0 {
-				// ... but if we are attempting to reuse a file we have a
-				// corner case when the old file is larger than the new one
-				// and we can't just overwrite blocks and let the old data
-				// linger at the end. In this case we attempt a delete of
-				// the file and hope for better luck next time, when we
-				// should come around with s.reused == 0.
-
-				fd.Close()
-
-				if remErr := s.fs.Remove(s.tempName); remErr != nil {
-					l.Debugln("failed to remove temporary file:", remErr)
-				}
-
-				return err
+		// Sparse skips require a successfully prepared file. Without sparse
+		// allocation, shrink a reused temp if it has an obsolete tail, but
+		// never extend it here: missing blocks still need to be written.
+		if s.sparse {
+			err = fd.Truncate(size)
+		} else if s.reused > 0 {
+			var info fs.FileInfo
+			info, err = fd.Stat()
+			if err == nil && info.Size() > size {
+				err = fd.Truncate(size)
 			}
+		}
+		if err != nil {
+			return fmt.Errorf("preparing temp file size: %w", errors.Join(err, fd.Close()))
 		}
 	}
 
@@ -421,8 +411,18 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 	}
 
 	if s.writer != nil {
-		if len(s.file.Encrypted) > 0 {
-			s.failLocked(s.finalizeEncrypted())
+		if s.err == nil {
+			if len(s.file.Encrypted) > 0 {
+				s.failLocked(s.finalizeEncrypted())
+			} else if !s.file.IsSymlink() {
+				// Do not extend a short result and mask a missing write.
+				info, err := s.writer.fd.Stat()
+				if err != nil {
+					s.failLocked(fmt.Errorf("stat temp file before close: %w", err))
+				} else if info.Size() != s.file.Size {
+					s.failLocked(fmt.Errorf("temp file size mismatch: %d != %d", info.Size(), s.file.Size))
+				}
+			}
 		}
 		s.failLocked(s.writer.SyncClose(s.fsync))
 		s.writer = nil

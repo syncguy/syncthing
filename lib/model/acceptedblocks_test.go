@@ -7,6 +7,7 @@
 package model
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/syncthing/syncthing/lib/fs"
@@ -117,15 +118,15 @@ func TestAcceptedSourceProgress(t *testing.T) {
 	for i, source := range []pullerSource{pullerNativeOrigin, pullerNativeOther, pullerZero, pullerFinderSame, pullerFinderShifted} {
 		s.acceptCopy(file.Blocks[i+1], source)
 	}
-	if !s.reservePull(t.Context(), 17) {
-		t.Fatal("Failed to reserve tail")
+	ticket, err := s.reserveTicket(t.Context(), file.Blocks[6])
+	if err != nil {
+		t.Fatal(err)
 	}
 	p := s.Progress()
 	if p.BytesDone != 6*w || p.BytesTotal != 6*w+17 || p.PendingBytes != 17 {
 		t.Fatalf("Incorrect pre-tail progress: %+v", p)
 	}
-	s.pullDone(file.Blocks[6])
-	if s.releasePull(17) || !s.releaseProducer() {
+	if s.completeTicket(t.Context(), ticket, pullResult{ok: true, source: pullerNetwork}) || !s.releaseProducer() {
 		t.Fatal("Unexpected finisher election")
 	}
 	p = s.Progress()
@@ -144,4 +145,118 @@ func TestAcceptedSourceProgress(t *testing.T) {
 	if err := validateAcceptedBlocks(file, s.Available()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+
+func TestNetworkTicketAtomicCompletion(t *testing.T) {
+	const w = protocol.MinBlockSize
+	file := protocol.FileInfo{
+		Size: w + 17,
+		Blocks: []protocol.BlockInfo{
+			{Size: w, Hash: []byte{1}}, {Offset: w, Size: 17, Hash: []byte{2}},
+		},
+	}
+	for _, failed := range []bool{false, true} {
+		s := newSharedPullerState(file, nil, "test", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+		s.bindFileContext(t.Context(), 1)
+		s.startProducer()
+		if !s.acceptCopy(file.Blocks[0], pullerNativeOther) {
+			t.Fatal(s.failed())
+		}
+		ticket, err := s.reserveTicket(t.Context(), file.Blocks[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.releaseProducer() {
+			t.Fatal("producer elected finisher with a live ticket")
+		}
+		before := s.tickSnapshot()
+		if before.progress.BytesDone != w || before.progress.PendingBytes != 17 || before.progress.Pulling != 1 || len(before.available) != 1 {
+			t.Fatalf("before: %+v", before.progress)
+		}
+		if failed {
+			s.fail(errors.New("injected failure after write"))
+		}
+		if !s.completeTicket(t.Context(), ticket, pullResult{ok: true, source: pullerNetwork}) {
+			t.Fatal("last ticket did not elect finisher")
+		}
+		after := s.tickSnapshot()
+		wantBytes, wantBlocks := int64(w+17), 2
+		if failed {
+			wantBytes, wantBlocks = w, 1
+		}
+		if after.progress.BytesDone != wantBytes || after.progress.PendingBytes != 0 ||
+			after.progress.Pulling != 0 || len(after.available) != wantBlocks {
+			t.Fatalf("after: %+v available=%v", after.progress, after.available)
+		}
+		if len(before.available) != 1 || cap(before.available) != 1 {
+			t.Fatal("old snapshot mutated")
+		}
+		if s.completeTicket(t.Context(), ticket, pullResult{ok: true, source: pullerNetwork}) {
+			t.Fatal("duplicate ticket elected a second finisher")
+		}
+		if s.netOwners != 0 || s.netBytes != 0 || len(s.tickets) != 0 {
+			t.Fatal("ticket balance leaked")
+		}
+		s.stopFileContext()
+	}
+}
+
+func TestNetworkTicketRejectsDescriptorAndForeignOwner(t *testing.T) {
+	const w = protocol.MinBlockSize
+	file := protocol.FileInfo{
+		Size: w + 17,
+		Blocks: []protocol.BlockInfo{
+			{Size: w, Hash: []byte{1}}, {Offset: w, Size: 17, Hash: []byte{2}},
+		},
+	}
+	newState := func() *sharedPullerState {
+		s := newSharedPullerState(file, nil, "test", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+		s.startProducer()
+		return s
+	}
+	for _, wrong := range []protocol.BlockInfo{
+		{Offset: 1, Size: w, Hash: []byte{1}},
+		{Size: w - 1, Hash: []byte{1}},
+		{Size: w, Hash: []byte{2}},
+	} {
+		s := newState()
+		if ticket, err := s.reserveTicket(t.Context(), wrong); ticket != nil || err == nil {
+			t.Fatal("reserved invalid descriptor")
+		}
+		if s.acceptCopy(wrong, pullerNativeOther) || len(s.Available()) != 0 || s.Progress().BytesDone != 0 {
+			t.Fatal("accepted invalid descriptor")
+		}
+	}
+	s, other := newState(), newState()
+	first, err := s.reserveTicket(t.Context(), file.Blocks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.reserveTicket(t.Context(), file.Blocks[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := other.reserveTicket(t.Context(), file.Blocks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := s.reserveTicket(t.Context(), file.Blocks[0]); duplicate != nil || err == nil {
+		t.Fatal("reserved same position twice")
+	}
+	if s.completeTicket(t.Context(), foreign, pullResult{ok: true, source: pullerNetwork}) || s.netOwners != 2 {
+		t.Fatal("foreign ticket retired a live owner")
+	}
+	if s.completeTicket(t.Context(), first, pullResult{}) || s.netOwners != 1 {
+		t.Fatal("first failed ticket was not retired")
+	}
+	if s.completeTicket(t.Context(), first, pullResult{}) || s.netOwners != 1 {
+		t.Fatal("duplicate retirement consumed second ticket")
+	}
+	if s.releaseProducer() || !s.completeTicket(t.Context(), second, pullResult{}) || s.netOwners != 0 || s.netBytes != 0 {
+		t.Fatal("last owner was lost")
+	}
+	other.fail(errors.New("test cleanup"))
+	other.releaseProducer()
+	other.completeTicket(t.Context(), foreign, pullResult{})
 }

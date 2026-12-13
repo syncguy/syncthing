@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -66,9 +67,10 @@ func TestRollingFinderCopier(t *testing.T) {
 				target.Blocks[1].WeakHash = target.Blocks[2].WeakHash
 			}
 
+			iter := &rollingIteration{coord: newRollingCoordinator(time.Now)}
 			if tc.busy {
-				rollingSearchSlot <- struct{}{}
-				defer func() { <-rollingSearchSlot }()
+				// A different file already owns the isolated test coordinator.
+				iter.coord.active = &rollingGrant{}
 			}
 			in := make(chan copyBlocksState, 1)
 			pulls := make(chan pullBlockState, len(target.Blocks))
@@ -81,18 +83,69 @@ func TestRollingFinderCopier(t *testing.T) {
 			close(in)
 			state := cs.sharedPullerState
 			defer cleanupSharedPullerState(state)
-			f.copierRoutine(t.Context(), in, pulls, out)
-			// The copier has exited, but the outstanding network tickets
-			// still own the state. Inspect progress before retiring them.
-			select {
-			case <-out:
-				t.Fatal("Premature finisher notification")
-			default:
+			early := 0
+			if tc.shifted > 0 {
+				early = 1 // short tail
+				if tc.mixed {
+					early++ // block with absent weak hint
+				}
+			}
+			earlyDone := make(chan error, 1)
+			go func() {
+				for range early {
+					select {
+					case ticket := <-pulls:
+						block := ticket.block
+						buf := payload[block.Offset : block.Offset+int64(block.Size)]
+						err := f.verifyBuffer(buf, block)
+						if err == nil {
+							var dst *lockedWriterAt
+							dst, err = state.tempFile()
+							if err == nil {
+								var n int
+								n, err = dst.WriteAt(buf, block.Offset)
+								if err == nil && n != len(buf) {
+									err = io.ErrShortWrite
+								}
+							}
+						}
+						if err != nil {
+							state.fail(err)
+						} else {
+							state.pullDone(block)
+						}
+						finishPullTicket(state, out)
+						if err != nil {
+							earlyDone <- err
+							return
+						}
+					case <-time.After(10 * time.Second):
+						err := errors.New("early ticket not sent")
+						state.fail(err)
+						earlyDone <- err
+						return
+					}
+				}
+				earlyDone <- nil
+			}()
+			f.copierRoutine(t.Context(), in, pulls, out, iter)
+			iter.sealAndWait()
+			if err := <-earlyDone; err != nil {
+				t.Fatal(err)
+			}
+			if len(pulls) > 0 {
+				select {
+				case <-out:
+					t.Fatal("Premature finisher notification")
+				default:
+				}
 			}
 			defer func() {
-				state.fail(errors.New("test retires outstanding network work"))
-				for len(pulls) > 0 {
-					finishPullTicket((<-pulls).sharedPullerState, out)
+				if len(pulls) > 0 {
+					state.fail(errors.New("test retires outstanding network work"))
+					for len(pulls) > 0 {
+						finishPullTicket((<-pulls).sharedPullerState, out)
+					}
 				}
 				select {
 				case got := <-out:
@@ -109,8 +162,8 @@ func TestRollingFinderCopier(t *testing.T) {
 			if p := state.Progress(); p.CopiedFromOriginShifted != tc.shifted || p.CopiedFromOrigin != tc.shifted || p.CopiedFromElsewhere != 0 {
 				t.Fatalf("unexpected progress: %+v, want %d shifted", p, tc.shifted)
 			}
-			if len(pulls) != len(target.Blocks)-tc.shifted {
-				t.Fatalf("network pulls: got %d, want %d", len(pulls), len(target.Blocks)-tc.shifted)
+			if len(pulls) != len(target.Blocks)-tc.shifted-early {
+				t.Fatalf("network pulls: got %d, want %d", len(pulls), len(target.Blocks)-tc.shifted-early)
 			}
 			if tc.shifted == 0 {
 				return
@@ -205,7 +258,8 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	if len(state.blocks) != 9 || state.blocks[8].Size != 17 {
 		t.Fatalf("expected eight eligible blocks and one tail, got %d", len(state.blocks))
 	}
-	// The ordinary copier has already handed the short tail to the puller.
+	// Isolated scanner fault injection: unlike the production coordinator,
+	// this test deliberately retains a network owner during the scan.
 	if !state.reservePull(t.Context()) {
 		t.Fatal("Failed to reserve tail ticket")
 	}
@@ -253,9 +307,6 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 	}
 	if p := state.Progress(); p.CopiedFromOrigin != 0 || p.Pulled != 0 || p.Pulling != 1 {
 		t.Fatalf("unexpected progress after failure: %+v", p)
-	}
-	if len(rollingSearchSlot) != 0 {
-		t.Fatal("rolling search slot was not released")
 	}
 	state.mut.RLock()
 	registered := state.rollingCancel != nil

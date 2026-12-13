@@ -258,13 +258,26 @@ func TestCopierFinder(t *testing.T) {
 			t.Fatalf("Timed out before receiving all 4 states on pullChan (already got %v)", i)
 		}
 	}
-	var finish *sharedPullerState
+	// This test does not run a network consumer. Retire the four tickets
+	// explicitly; the copier alone must not elect a finisher.
+	finish := pulls[0].sharedPullerState
 	select {
-	case finish = <-finisherChan:
-	case <-timeout:
-		t.Fatal("Timed out before receiving 4 states on pullChan")
+	case <-finisherChan:
+		t.Fatal("Finisher notified while network tickets are still owned")
+	default:
 	}
-
+	finish.fail(errors.New("test retires unsent network work"))
+	for _, p := range pulls {
+		finishPullTicket(p.sharedPullerState, finisherChan)
+	}
+	select {
+	case got := <-finisherChan:
+		if got != finish {
+			t.Fatal("Unexpected finisher state")
+		}
+	case <-timeout:
+		t.Fatal("Timed out waiting for final owner release")
+	}
 	defer cleanupSharedPullerState(finish)
 
 	select {
@@ -914,10 +927,13 @@ func TestPullCtxCancel(t *testing.T) {
 	defer close(pullChan)
 
 	emptyState := func() pullBlockState {
-		return pullBlockState{
-			sharedPullerState: newSharedPullerState(protocol.FileInfo{}, nil, f.folderID, "", nil, nil, false, false, protocol.FileInfo{}, false, false),
-			block:             protocol.BlockInfo{Size: 42},
+		block := protocol.BlockInfo{Size: 42}
+		s := newSharedPullerState(protocol.FileInfo{}, nil, f.folderID, "", []protocol.BlockInfo{block}, nil, false, false, protocol.FileInfo{}, false, false)
+		s.startProducer()
+		if !s.reservePull(context.Background()) || s.releaseProducer() {
+			panic("test failed to reserve network ticket")
 		}
+		return pullBlockState{sharedPullerState: s, block: block}
 	}
 
 	cancel()
@@ -997,10 +1013,15 @@ func TestPullEmptyBlock(t *testing.T) {
 				block:             emptyBlock,
 			}
 
-			out := make(chan *sharedPullerState, 1)
-			f.pullBlock(t.Context(), state, out)
-
-			s := <-out
+			s := state.sharedPullerState
+			s.startProducer()
+			if !s.reservePull(t.Context()) || s.releaseProducer() {
+				t.Fatal("Failed to reserve network ticket")
+			}
+			f.pullBlock(t.Context(), state)
+			if !s.releasePull() {
+				t.Fatal("Last ticket did not elect finisher")
+			}
 			if err := s.failed(); err != nil {
 				t.Fatalf("pullBlock failed: %v", err)
 			}
@@ -1193,6 +1214,7 @@ func TestPullTempFileCaseConflict(t *testing.T) {
 	if _, err := cs.tempFile(); err != nil {
 		t.Error(err)
 	} else {
+		cs.releaseProducer()
 		cs.finalClose()
 	}
 }

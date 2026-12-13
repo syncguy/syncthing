@@ -51,7 +51,8 @@ func init() {
 type pullBlockState struct {
 	*sharedPullerState
 
-	block protocol.BlockInfo
+	block  protocol.BlockInfo
+	ticket *networkTicket
 }
 
 // A copyBlocksState is passed to copy routine if the file has blocks to be
@@ -1202,6 +1203,9 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	collectWeak := f.ComputeWeakHashes()
 	file.Blocks = slices.Clone(file.Blocks)
 	populateOffsets(file.Blocks)
+	if err := validateTargetGeometry(file); err != nil {
+		return err
+	}
 
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
 	reused := make([]int, 0, len(file.Blocks))
@@ -1482,7 +1486,9 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 			if block.Size == 0 {
 				// Copying zero bytes is a no-op.
-				state.acceptCopy(block, pullerZero)
+				if !state.acceptCopy(block, pullerZero) {
+					break blocks
+				}
 				continue
 			}
 
@@ -1499,7 +1505,9 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 					break blocks
 				}
 				state.rememberWeakZero(block)
-				state.acceptCopy(block, pullerZero)
+				if !state.acceptCopy(block, pullerZero) {
+					break blocks
+				}
 				continue
 			}
 
@@ -1547,17 +1555,18 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 // A reserved but unsent ticket is retired by its producer on cancellation.
 func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.BlockInfo, out chan<- pullBlockState) bool {
 	ctx = s.workContext(ctx)
-	if !s.reservePull(ctx, block.Size) {
-		s.fail(ctx.Err())
+	ticket, err := s.reserveTicket(ctx, block)
+	if err != nil {
+		s.fail(err)
 		return false
 	}
 	select {
-	case out <- pullBlockState{sharedPullerState: s, block: block}:
+	case out <- pullBlockState{sharedPullerState: s, block: block, ticket: ticket}:
 		return true
 	case <-ctx.Done():
 		s.fail(ctx.Err())
 		// The producer still owns the state, so this cannot elect a finisher.
-		s.releasePull(block.Size)
+		s.completeTicket(ctx, ticket, pullResult{})
 		return false
 	}
 }
@@ -1570,8 +1579,7 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 	// Check for the block in the current version of the file
 	if idx, ok := state.curFileBlocks[string(block.Hash)]; ok {
 		if f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, buf) {
-			state.acceptCopy(block, pullerNativeOrigin)
-			return true
+			return state.acceptCopy(block, pullerNativeOrigin)
 		}
 		if state.failed() != nil {
 			return false
@@ -1621,11 +1629,9 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 		}
 
 		if folderID == f.ID && e.FileName == state.file.Name {
-			state.acceptCopy(block, pullerNativeOrigin)
-		} else {
-			state.acceptCopy(block, pullerNativeOther)
+			return state.acceptCopy(block, pullerNativeOrigin)
 		}
-		return true
+		return state.acceptCopy(block, pullerNativeOther)
 	}
 
 	return false
@@ -1707,7 +1713,7 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 			state.fail(err)
 		}
 		if state.failed() != nil {
-			finishPullTicket(state.sharedPullerState, out, state.block.Size)
+			finishPullTicket(ctx, state, out, pullResult{})
 			continue
 		}
 
@@ -1721,14 +1727,13 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 
 		if bytes == 0 {
 			// Pulling zero bytes is a no-op.
-			state.pullZeroDone(state.block)
-			finishPullTicket(state.sharedPullerState, out, state.block.Size)
+			finishPullTicket(ctx, state, out, state.zeroPullResult(state.block))
 			continue
 		}
 
 		if err := requestLimiter.TakeWithContext(ctx, bytes); err != nil {
 			state.fail(err)
-			finishPullTicket(state.sharedPullerState, out, state.block.Size)
+			finishPullTicket(ctx, state, out, pullResult{})
 			continue
 		}
 
@@ -1737,26 +1742,26 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 		if err := ctx.Err(); err != nil || state.failed() != nil {
 			state.fail(err)
 			requestLimiter.Give(bytes)
-			finishPullTicket(state.sharedPullerState, out, state.block.Size)
+			finishPullTicket(ctx, state, out, pullResult{})
 			continue
 		}
 
 		wg.Go(func() {
-			defer finishPullTicket(state.sharedPullerState, out, state.block.Size)
-			defer requestLimiter.Give(bytes)
-			f.pullBlock(ctx, state)
+			result := f.pullBlock(ctx, state)
+			requestLimiter.Give(bytes)
+			finishPullTicket(ctx, state, out, result)
 		})
 	}
 	wg.Wait()
 }
 
-func finishPullTicket(s *sharedPullerState, out chan<- *sharedPullerState, size ...int) {
-	if s.releasePull(size...) {
-		out <- s
+func finishPullTicket(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState, result pullResult) {
+	if state.completeTicket(ctx, state.ticket, result) {
+		out <- state.sharedPullerState
 	}
 }
 
-func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState) {
+func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState) (result pullResult) {
 	ctx = state.workContext(ctx)
 	if err := ctx.Err(); err != nil || state.failed() != nil {
 		state.fail(err)
@@ -1787,8 +1792,7 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState)
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
-			state.rememberWeakZero(state.block)
-			state.pullZeroDone(state.block)
+			result = state.zeroPullResult(state.block)
 		}
 		return
 	}
@@ -1870,11 +1874,11 @@ loop:
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
-			state.rememberWeak(state.block, buf)
-			state.pullDone(state.block)
+			result = state.verifiedPullResult(state.block, buf)
 		}
 		break
 	}
+	return
 }
 
 func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -99,5 +100,89 @@ func TestPullOwnershipIncompleteIsFailure(t *testing.T) {
 	s.startProducer()
 	if !s.releaseProducer() || s.failed() == nil {
 		t.Fatal("incomplete file lost its last owner without failure")
+	}
+}
+
+func TestFileContextCancellationRetiresReservedTicket(t *testing.T) {
+	parent, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	s := &sharedPullerState{copyNeeded: 1, copyTotal: 1}
+	s.bindFileContext(parent, 1)
+	defer s.stopFileContext()
+	s.startProducer()
+	sibling := &sharedPullerState{}
+	sibling.bindFileContext(parent, 2)
+	defer sibling.stopFileContext()
+
+	// Stopping the optional rolling search must not cancel file work.
+	search, stopSearch := s.rollingSearchContext(s.fileCtx)
+	stopSearch()
+	if search.Err() == nil || s.fileCtx.Err() != nil {
+		t.Fatal("Search cancellation escaped its scope")
+	}
+
+	result := make(chan bool, 1)
+	go func() {
+		result <- dispatchPull(parent, s, protocol.BlockInfo{Size: 1}, make(chan pullBlockState))
+	}()
+	// The channel has no receiver. Wait for the reservation, not a sleep
+	// that assumes the dispatch goroutine has reached the send.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		s.mut.RLock()
+		reserved := s.netOwners == 1
+		s.mut.RUnlock()
+		if reserved {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatal("Ticket was not reserved")
+		}
+	}
+
+	injected := errors.New("file failure")
+	s.fail(injected)
+	select {
+	case sent := <-result:
+		if sent {
+			t.Fatal("Unexpected ticket send")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("File failure did not unblock dispatch")
+	}
+	if s.fileCtx.Err() != context.Canceled || sibling.fileCtx.Err() != nil || parent.Err() != nil {
+		t.Fatal("Incorrect cancellation scope")
+	}
+	if !errors.Is(s.failed(), injected) || s.netOwners != 0 || !s.releaseProducer() {
+		t.Fatal("Ticket leaked or first error lost")
+	}
+	cancelParent()
+	if sibling.fileCtx.Err() != context.Canceled {
+		t.Fatal("Parent cancellation did not propagate to sibling")
+	}
+}
+
+func TestFileContextCancellationBeforeFinalClose(t *testing.T) {
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ffs := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+	s := &sharedPullerState{fs: ffs, tempName: "temp", ignorePerms: true}
+	s.bindFileContext(parent, 1)
+	defer s.stopFileContext()
+	s.startProducer()
+	if !s.releaseProducer() {
+		t.Fatal("Expected sole finisher")
+	}
+	cancel()
+	if ok, err := s.finalClose(); !ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("close=%v err=%v", ok, err)
+	}
+	if _, err := ffs.Stat("temp"); !fs.IsNotExist(err) {
+		t.Fatalf("Cancelled finalizer created a temp file: %v", err)
 	}
 }

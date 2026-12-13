@@ -8,6 +8,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -49,14 +50,79 @@ func (s *sharedPullerState) rollingSearchContext(parent context.Context) (contex
 	}
 }
 
+// rollingDiagnosticTarget records the actual pending order, without changing it.
+type rollingDiagnosticTarget struct {
+	offset     int64
+	candidates int
+	tried      int
+	outcome    string
+	source     int64
+}
+
+func rollingDiagnosticReason(err error, fallback string) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	default:
+		return fallback
+	}
+}
+
 // copyShiftedBlocks runs after native copy attempts. Every pending block
 // still belongs to the copier. Return unmatched blocks for the normal pull
 // queue; never enqueue a block that has already been written and completed.
-func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem) []protocol.BlockInfo {
+func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem) (result []protocol.BlockInfo) {
 	if len(blocks) == 0 || !f.WeakHashEnabled(state.file.Size) || !state.hasCurFile || state.failed() != nil {
 		return blocks
 	}
+
+	start := time.Now()
+	reason, phase := "completed", "admission"
+	var stopErr error
+	var stats weakhash.Stats
+	var finder *weakhash.Finder
+	var targets []rollingDiagnosticTarget
+	var oldSize int64
+	var scanElapsed time.Duration
+	var candidateStart time.Time
+	var scanComplete bool
+	matched, shifted, same, mismatches, verified, processed, noOffsets := 0, 0, 0, 0, 0, 0, 0
+	defer func() {
+		if finder != nil {
+			stats = finder.Stats()
+		}
+		var candidateElapsed time.Duration
+		if !candidateStart.IsZero() {
+			candidateElapsed = time.Since(candidateStart)
+		}
+		partial := 0
+		if processed < len(targets) && targets[processed].outcome == "partial" {
+			partial = 1
+		}
+		f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", start.UnixNano(),
+			"reason", reason, "phase", phase, "error", stopErr, "pending", len(blocks),
+			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
+			"processed", processed, "returned", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
+			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets,
+			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
+			"readCalls", stats.ReadCalls, "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "hits", stats.Hits, "capDropped", stats.DiscardedHits,
+			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
+			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
+		// Emit bounded chunks only after search ends. Each entry is
+		// target byte offset : retained candidates : attempted reads : outcome : source offset.
+		for i := 0; i < len(targets); i += 64 {
+			end := min(i+64, len(targets))
+			entries := make([]string, 0, end-i)
+			for _, target := range targets[i:end] {
+				entries = append(entries, fmt.Sprintf("%d:%d:%d:%s:%d", target.offset, target.candidates, target.tried, target.outcome, target.source))
+			}
+			f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic order", "file", state.file.Name, "attempt", start.UnixNano(), "first", i, "targets", entries)
+		}
+	}()
 	if len(blocks) > rollingMaxHashes {
+		reason = "too_many_targets"
 		return blocks
 	}
 	select {
@@ -64,15 +130,22 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		defer func() { <-rollingSearchSlot }()
 	default:
 		// Do not delay another folder waiting for the optional optimization.
+		reason = "busy"
 		return blocks
 	}
 
 	searchCtx, cancel := state.rollingSearchContext(ctx)
 	defer cancel()
-	if searchCtx.Err() != nil {
+	if err := searchCtx.Err(); err != nil {
+		stopErr = err
+		reason = rollingDiagnosticReason(err, "cancelled")
 		return blocks
 	}
 
+	targets = make([]rollingDiagnosticTarget, len(blocks))
+	for i, block := range blocks {
+		targets[i] = rollingDiagnosticTarget{offset: block.Offset, outcome: "untouched"}
+	}
 	hashes := make([]uint32, 0, len(blocks))
 	for _, block := range blocks {
 		if block.Size == state.file.BlockSize() && block.WeakHash != 0 {
@@ -80,6 +153,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		}
 	}
 	if len(hashes) == 0 {
+		reason = "no_hashes"
 		return blocks
 	}
 
@@ -87,76 +161,145 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	// path before and after the scan and each candidate read. SHA verification
 	// of the actual write buffer remains mandatory even with these checks.
 	name := state.curFile.Name
+	phase = "source_open"
 	before, err := ffs.Lstat(name)
-	if err != nil || !before.IsRegular() || before.Size() < int64(state.file.BlockSize()) {
+	if err != nil {
+		reason, stopErr = "lstat_error", err
+		return blocks
+	}
+	oldSize = before.Size()
+	if !before.IsRegular() || oldSize < int64(state.file.BlockSize()) {
+		reason = "invalid_source"
 		return blocks
 	}
 	fd, err := ffs.Open(name)
 	if err != nil {
+		reason, stopErr = "open_error", err
 		return blocks
 	}
 	defer fd.Close()
 	stable := func() bool {
 		current, err := fd.Stat()
-		if err != nil || !current.IsRegular() || current.Size() != before.Size() || !current.ModTime().Equal(before.ModTime()) {
-			return false
+		switch {
+		case err != nil:
+			reason, stopErr = "stat_error", err
+		case !current.IsRegular():
+			reason = "handle_type"
+		case current.Size() != before.Size():
+			reason = "handle_size"
+		case !current.ModTime().Equal(before.ModTime()):
+			reason = "handle_mtime"
+		default:
+			path, err := ffs.Lstat(name)
+			switch {
+			case err != nil:
+				reason, stopErr = "lstat_error", err
+			case !path.IsRegular():
+				reason = "path_type"
+			case path.Size() != before.Size():
+				reason = "path_size"
+			case !path.ModTime().Equal(before.ModTime()):
+				reason = "path_mtime"
+			case !ffs.SameFile(before, current):
+				reason = "handle_identity"
+			case !ffs.SameFile(before, path):
+				reason = "path_identity"
+			default:
+				return true
+			}
 		}
-		path, err := ffs.Lstat(name)
-		return err == nil && path.IsRegular() && path.Size() == before.Size() &&
-			path.ModTime().Equal(before.ModTime()) && ffs.SameFile(before, current) && ffs.SameFile(before, path)
+		return false
 	}
+	phase = "before_scan"
 	if !stable() {
 		return blocks
 	}
 
-	finder, err := weakhash.NewFinder(searchCtx, fd, before.Size(), state.file.BlockSize(), hashes, weakhash.Limits{
+	phase = "scan"
+	scanStart := time.Now()
+	finder, err = weakhash.NewFinderWithStats(searchCtx, fd, before.Size(), state.file.BlockSize(), hashes, weakhash.Limits{
 		ScanBytes: rollingScanBytes, ReadBytes: rollingReadBytes, SHABytes: rollingSHABytes, Hashes: rollingMaxHashes,
-	})
+	}, &stats)
+	scanElapsed = time.Since(scanStart)
 	if err != nil {
+		reason, stopErr = rollingDiagnosticReason(err, "scan_error"), err
 		f.sl.DebugContext(ctx, "Rolling Adler-32 scan abandoned", "file", name, "error", err)
 		return blocks
 	}
-	matched, mismatches := 0, 0
+	scanComplete = stats.ScanBytes == before.Size()
 	defer func() {
 		stats := finder.Stats()
 		f.sl.DebugContext(ctx, "Rolling Adler-32 search", "file", name, "matched", matched, "mismatches", mismatches,
 			"scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "shaBudgetBytes", stats.SHABytes,
 			"windows", stats.Windows, "hits", stats.Hits)
 	}()
+	phase = "after_scan"
 	if !stable() {
 		return blocks
 	}
 
+	phase = "candidates"
+	candidateStart = time.Now()
 	// One bounded candidate buffer; reread candidates in historical offset
 	// order. No CopyRange: the exact SHA-verified bytes are written.
 	buf := make([]byte, state.file.BlockSize())
 	remaining := blocks[:0]
 	for i, block := range blocks {
-		if searchCtx.Err() != nil || state.failed() != nil {
+		if err := searchCtx.Err(); err != nil {
+			reason, stopErr = rollingDiagnosticReason(err, "cancelled"), err
 			return append(remaining, blocks[i:]...)
 		}
+		if err := state.failed(); err != nil {
+			reason, stopErr = "file_failed", err
+			return append(remaining, blocks[i:]...)
+		}
+		target := &targets[i]
+		target.outcome = "partial"
 		found := false
 		if block.Size == len(buf) && block.WeakHash != 0 {
-			for _, offset := range finder.Offsets(block.WeakHash) {
+			offsets := finder.Offsets(block.WeakHash)
+			target.candidates = len(offsets)
+			for _, offset := range offsets {
+				target.tried++
+				phase = "candidate_read"
 				if err := finder.ReadCandidate(searchCtx, offset, buf); err != nil {
+					reason, stopErr = rollingDiagnosticReason(err, "candidate_read_error"), err
+					if errors.Is(err, weakhash.ErrBudget) {
+						reason = finder.Stats().BudgetReason
+					}
 					return append(remaining, blocks[i:]...)
 				}
-				if !stable() || searchCtx.Err() != nil {
+				phase = "candidate_stability"
+				if !stable() {
 					return append(remaining, blocks[i:]...)
 				}
+				if err := searchCtx.Err(); err != nil {
+					reason, stopErr = rollingDiagnosticReason(err, "cancelled"), err
+					return append(remaining, blocks[i:]...)
+				}
+				phase = "candidate_sha"
+				verified++
 				if err := f.verifyBuffer(buf, block); err != nil {
 					mismatches++
 					continue
 				}
-				if searchCtx.Err() != nil || state.failed() != nil {
+				if err := searchCtx.Err(); err != nil {
+					reason, stopErr = rollingDiagnosticReason(err, "cancelled"), err
 					return append(remaining, blocks[i:]...)
 				}
+				if err := state.failed(); err != nil {
+					reason, stopErr = "file_failed", err
+					return append(remaining, blocks[i:]...)
+				}
+				phase = "destination_open"
 				dst, err := state.tempFile()
 				if err != nil {
+					reason, stopErr = "destination_open_error", err
 					return append(remaining, blocks[i:]...)
 				}
 				// Once verification has completed, use the ordinary folder
 				// cancellation and write-error path, not a search timeout.
+				phase = "destination_write"
 				err = f.withLimiter(ctx, func() error {
 					n, err := dst.WriteAt(buf, block.Offset)
 					if err == nil && n != len(buf) {
@@ -165,13 +308,19 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 					return err
 				})
 				if err != nil {
+					reason, stopErr = "destination_write_error", err
 					state.fail(fmt.Errorf("shifted block write: %w", err))
 					return append(remaining, blocks[i:]...)
 				}
+				target.source = offset
 				if offset != block.Offset {
 					state.copiedFromOriginShifted(block.Size)
+					shifted++
+					target.outcome = "shifted"
 				} else {
 					state.copiedFromOrigin(block.Size)
+					same++
+					target.outcome = "same"
 				}
 				state.copyDone(block)
 				matched++
@@ -180,8 +329,23 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			}
 		}
 		if !found {
+			switch {
+			case block.Size != len(buf) || block.WeakHash == 0:
+				target.outcome = "ineligible"
+			case target.candidates == 0:
+				target.outcome = "no_offsets"
+				noOffsets++
+			default:
+				target.outcome = "no_match"
+			}
 			remaining = append(remaining, block)
 		}
+		processed++
+		phase = "candidates"
+	}
+	phase = "done"
+	if !scanComplete {
+		reason = "scan_prefix"
 	}
 	return remaining
 }

@@ -113,9 +113,21 @@ type XattrFilterEntry struct {
 	Permit bool   `json:"permit" xml:"permit,attr"`
 }
 
-// WeakHashEnabled reports whether plaintext weak signatures are enabled for a file.
+// ComputeWeakHashes reports whether normal hashing may generate plaintext
+// Adler-32 signatures, independently of the optional search threshold.
+func (f FolderConfiguration) ComputeWeakHashes() bool {
+	switch f.Type {
+	case FolderTypeSendOnly, FolderTypeSendReceive, FolderTypeReceiveOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// WeakHashEnabled reports whether shifted-block search is enabled for a file.
 func (f FolderConfiguration) WeakHashEnabled(size int64) bool {
-	return f.Type != FolderTypeReceiveEncrypted && f.WeakHashMinSizeMiB > 0 && size/(1<<20) >= f.WeakHashMinSizeMiB
+	return (f.Type == FolderTypeSendReceive || f.Type == FolderTypeReceiveOnly) &&
+		f.WeakHashMinSizeMiB > 0 && size >= 0 && size/(1<<20) >= f.WeakHashMinSizeMiB
 }
 
 func (f FolderConfiguration) Copy() FolderConfiguration {

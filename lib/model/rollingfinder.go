@@ -30,20 +30,23 @@ const (
 	rollingDuration  = time.Hour
 )
 
-var rollingSearchSlot = make(chan struct{}, 1)
-
-// rollingSearchContext binds the optional search to both folder cancellation
-// and the first error of this file. The copier owns the sole search slot;
-// no other search can register a cancel function until it releases the slot.
-func (s *sharedPullerState) rollingSearchContext(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(parent, rollingDuration)
+// rollingSearchContext binds the optional search to folder cancellation and
+// the first error of this file. Its absolute deadline starts at the grant.
+func (s *sharedPullerState) rollingSearchContext(parent context.Context, grantedAt ...time.Time) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(rollingDuration)
+	if len(grantedAt) != 0 {
+		deadline = grantedAt[0].Add(rollingDuration)
+	}
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	s.mut.Lock()
-	if s.err != nil {
-		cancel()
-	} else {
+	failed := s.err != nil
+	if !failed {
 		s.rollingCancel = cancel
 	}
 	s.mut.Unlock()
+	if failed {
+		cancel()
+	}
 	return ctx, func() {
 		s.mut.Lock()
 		s.rollingCancel = nil
@@ -110,10 +113,9 @@ func candidateIndex(rank, preferred int) int {
 	return rank
 }
 
-// copyShiftedBlocks runs after native copy attempts. Every pending block
-// still belongs to the copier. Return unmatched blocks for the normal pull
-// queue; never enqueue a block that has already been written and completed.
-func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem) (result []protocol.BlockInfo) {
+// copyShiftedBlocks runs under the coordinator grant (or in an isolated
+// scanner test). Return unmatched blocks for the ordinary pull queue.
+func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, grantedAt ...time.Time) (result []protocol.BlockInfo) {
 	if len(blocks) == 0 || !f.WeakHashEnabled(state.file.Size) || !state.hasCurFile || state.failed() != nil {
 		return blocks
 	}
@@ -168,16 +170,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		reason = "too_many_targets"
 		return blocks
 	}
-	select {
-	case rollingSearchSlot <- struct{}{}:
-		defer func() { <-rollingSearchSlot }()
-	default:
-		// Do not delay another folder waiting for the optional optimization.
-		reason = "busy"
-		return blocks
-	}
-
-	searchCtx, cancel := state.rollingSearchContext(ctx)
+	searchCtx, cancel := state.rollingSearchContext(ctx, grantedAt...)
 	defer cancel()
 	if err := searchCtx.Err(); err != nil {
 		stopErr = err
@@ -220,7 +213,11 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		reason, stopErr = "open_error", err
 		return blocks
 	}
-	defer fd.Close()
+	defer func() {
+		if err := fd.Close(); err != nil && stopErr == nil {
+			reason, stopErr = "source_close_error", err
+		}
+	}()
 	stable := func() bool {
 		current, err := fd.Stat()
 		switch {

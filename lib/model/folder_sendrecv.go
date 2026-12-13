@@ -1547,7 +1547,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 // A reserved but unsent ticket is retired by its producer on cancellation.
 func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.BlockInfo, out chan<- pullBlockState) bool {
 	ctx = s.workContext(ctx)
-	if !s.reservePull(ctx) {
+	if !s.reservePull(ctx, block.Size) {
 		s.fail(ctx.Err())
 		return false
 	}
@@ -1557,7 +1557,7 @@ func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.Bloc
 	case <-ctx.Done():
 		s.fail(ctx.Err())
 		// The producer still owns the state, so this cannot elect a finisher.
-		s.releasePull()
+		s.releasePull(block.Size)
 		return false
 	}
 }
@@ -1707,7 +1707,7 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 			state.fail(err)
 		}
 		if state.failed() != nil {
-			finishPullTicket(state.sharedPullerState, out)
+			finishPullTicket(state.sharedPullerState, out, state.block.Size)
 			continue
 		}
 
@@ -1722,13 +1722,13 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 		if bytes == 0 {
 			// Pulling zero bytes is a no-op.
 			state.pullZeroDone(state.block)
-			finishPullTicket(state.sharedPullerState, out)
+			finishPullTicket(state.sharedPullerState, out, state.block.Size)
 			continue
 		}
 
 		if err := requestLimiter.TakeWithContext(ctx, bytes); err != nil {
 			state.fail(err)
-			finishPullTicket(state.sharedPullerState, out)
+			finishPullTicket(state.sharedPullerState, out, state.block.Size)
 			continue
 		}
 
@@ -1737,12 +1737,12 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 		if err := ctx.Err(); err != nil || state.failed() != nil {
 			state.fail(err)
 			requestLimiter.Give(bytes)
-			finishPullTicket(state.sharedPullerState, out)
+			finishPullTicket(state.sharedPullerState, out, state.block.Size)
 			continue
 		}
 
 		wg.Go(func() {
-			defer finishPullTicket(state.sharedPullerState, out)
+			defer finishPullTicket(state.sharedPullerState, out, state.block.Size)
 			defer requestLimiter.Give(bytes)
 			f.pullBlock(ctx, state)
 		})
@@ -1750,8 +1750,8 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 	wg.Wait()
 }
 
-func finishPullTicket(s *sharedPullerState, out chan<- *sharedPullerState) {
-	if s.releasePull() {
+func finishPullTicket(s *sharedPullerState, out chan<- *sharedPullerState, size ...int) {
+	if s.releasePull(size...) {
 		out <- s
 	}
 }
@@ -1826,7 +1826,15 @@ loop:
 		activity.using(selected)
 		var buf []byte
 		blockNo := int(state.block.Offset / int64(state.file.BlockSize()))
+		state.mut.Lock()
+		state.activeRequests++
+		state.updated = time.Now()
+		state.mut.Unlock()
 		buf, lastError = f.model.RequestGlobal(ctx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
+		state.mut.Lock()
+		state.activeRequests--
+		state.updated = time.Now()
+		state.mut.Unlock()
 		activity.done(selected)
 		if err := ctx.Err(); err != nil || state.failed() != nil {
 			state.fail(err)

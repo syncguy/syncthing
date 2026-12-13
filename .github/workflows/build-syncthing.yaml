@@ -15,6 +15,11 @@ on:
         required: true
         type: boolean
         default: false
+      CGO_ENABLED:
+        description: "Use native SQLite (mattn/go-sqlite3) instead of modernc.org/sqlite"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -33,12 +38,12 @@ env:
   GOTOOLCHAIN: local
   GOOS: windows
   GOARCH: amd64
-  CGO_ENABLED: "1"
-  CC: gcc
+  CGO_ENABLED: ${{ inputs.CGO_ENABLED && '1' || '0' }}
+  CC: ${{ inputs.CGO_ENABLED && 'gcc' || '' }}
   LOGGER_DISCARD: "1"
   BUILD_USER: builder
   BUILD_HOST: github.syncthing.net
-  TAGS: "sqlite_omit_load_extension sqlite_dbstat"
+  TAGS: ${{ inputs.CGO_ENABLED && 'sqlite_omit_load_extension sqlite_dbstat' || '' }}
 
 jobs:
   windows-x64:
@@ -109,10 +114,26 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $toolchain -ne 'local') { throw "Automatic Go toolchain switching is not disabled" }
           Write-Host "Go executable: $actual"
           Write-Host "GOROOT: $root"
-          gcc --version
-          if ($LASTEXITCODE -ne 0) { throw "GCC is unavailable" }
-          $target = gcc -dumpmachine
-          if ($LASTEXITCODE -ne 0 -or $target -notmatch '^x86_64.*mingw') { throw "Expected native x64 MinGW GCC, got $target" }
+          $cgo = go env CGO_ENABLED
+          if ($LASTEXITCODE -ne 0 -or $cgo -cne $env:CGO_ENABLED) { throw "Unexpected CGO_ENABLED: $cgo" }
+          if ($cgo -eq '1') {
+            gcc --version
+            if ($LASTEXITCODE -ne 0) { throw "GCC is unavailable" }
+            $target = gcc -dumpmachine
+            if ($LASTEXITCODE -ne 0 -or $target -notmatch '^x86_64.*mingw') { throw "Expected native x64 MinGW GCC, got $target" }
+            $driver = 'mattn/go-sqlite3'
+            $driverFile = 'db_open_cgo.go'
+          } elseif ($cgo -eq '0') {
+            $driver = 'modernc.org/sqlite'
+            $driverFile = 'db_open_nocgo.go'
+          } else {
+            throw "Invalid CGO_ENABLED: $cgo"
+          }
+          $tagArgs = @()
+          if ($env:TAGS) { $tagArgs = @('-tags', $env:TAGS) }
+          $driverFiles = (go list @tagArgs -f '{{join .GoFiles " "}}' ./internal/db/sqlite) -split ' '
+          if ($LASTEXITCODE -ne 0 -or $driverFiles -cnotcontains $driverFile) { throw "SQLite driver selection mismatch: $driverFiles" }
+          Write-Host "CGO_ENABLED=$cgo; SQLite driver: $driver"
           git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw "Cannot identify source revision" }
 
@@ -172,13 +193,18 @@ jobs:
       - name: Build Windows x64 ZIP using upstream build script
         shell: pwsh
         run: |
-          go run build.go -no-upgrade -tags "$env:TAGS" -goos windows -goarch amd64 -cc gcc zip syncthing
+          $buildArgs = @('-no-upgrade', '-goos', 'windows', '-goarch', 'amd64')
+          if ($env:TAGS) { $buildArgs += @('-tags', $env:TAGS) }
+          if ($env:CGO_ENABLED -eq '1') { $buildArgs += @('-cc', 'gcc') }
+          go run build.go @buildArgs zip syncthing
           if ($LASTEXITCODE -ne 0) { throw "Syncthing build failed" }
           if (-not (Test-Path syncthing.exe)) { throw "Missing executable" }
           $packages = @(Get-ChildItem -File -Filter 'syncthing-windows-amd64-*.zip')
           if ($packages.Count -ne 1 -or $packages[0].Name -cne "syncthing-windows-amd64-$env:VERSION.zip") { throw "Expected exactly one Windows x64 ZIP with requested version $env:VERSION" }
           $version = & .\syncthing.exe --version
           if ($LASTEXITCODE -ne 0 -or $version -cnotmatch "^syncthing $([regex]::Escape($env:VERSION)) ") { throw "Executable version differs from requested version: $version" }
+          $hasModernc = $version -match '\bmodernc-sqlite\b'
+          if ($hasModernc -ne ($env:CGO_ENABLED -eq '0')) { throw "Executable SQLite driver differs from requested CGO mode: $version" }
           $version
           $version | Set-Content -Encoding utf8 version.txt
           $env:GITHUB_SHA | Set-Content -Encoding utf8 source-commit.txt
@@ -192,7 +218,7 @@ jobs:
           # Same package scope and short-test timeout as build.go test.
           # The upstream upgrade server requires APIs omitted by noupgrade
           # and is not part of our Windows client package.
-          $tags = "$env:TAGS noupgrade"
+          $tags = "$env:TAGS noupgrade".Trim()
           $excluded = 'github.com/syncthing/syncthing/cmd/infra/stupgrades'
           $all = @(go list -tags $tags ./internal/... ./lib/... ./cmd/...)
           if ($LASTEXITCODE -ne 0 -or $all.Count -eq 0) { throw "Cannot enumerate test packages" }
@@ -205,7 +231,8 @@ jobs:
       - name: Run Finder diagnostics and I/O regression tests
         shell: pwsh
         run: |
-          go test -count=1 -timeout=5m -v -tags "$env:TAGS noupgrade" ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
+          $tags = "$env:TAGS noupgrade".Trim()
+          go test -count=1 -timeout=5m -v -tags $tags ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
           if ($LASTEXITCODE -ne 0) { throw "Rolling Adler-32 regression tests failed" }
 
       - name: Archive Windows x64 package and build identity

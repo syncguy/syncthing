@@ -45,6 +45,9 @@ type sharedPullerState struct {
 	collectWeak   bool
 
 	// Mutable, must be locked for access
+	producerHeld      bool // copier or its successor still owns work
+	netOwners         int  // reserved, queued, waiting or active network tickets
+	finishQueued      bool // the last owner has elected the sole finisher
 	err               error              // The first error we hit
 	rollingCancel     context.CancelFunc // Cancels the optional active shifted-block search
 	writer            *lockedWriterAt    // Wraps fd to prevent fd closing at the same time as writing
@@ -359,15 +362,23 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceSkipped).Add(float64(bytes))
 }
 
-func (s *sharedPullerState) pullStarted() {
+// reservePull transfers one pending position to a network ticket before it
+// can be sent. The ticket owns the temporary file until its work and permit
+// release are both complete.
+func (s *sharedPullerState) reservePull(ctx context.Context) bool {
 	s.mut.Lock()
+	defer s.mut.Unlock()
+	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closed {
+		return false
+	}
+	s.netOwners++
 	s.copyTotal--
 	s.copyNeeded--
 	s.pullTotal++
 	s.pullNeeded++
 	s.updated = time.Now()
 	l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded start ->", s.pullNeeded)
-	s.mut.Unlock()
+	return true
 }
 
 func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
@@ -381,6 +392,49 @@ func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceNetwork).Add(float64(block.Size))
 }
 
+// startProducer is called before publishing a new state to the copier.
+func (s *sharedPullerState) startProducer() {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	if s.producerHeld || s.netOwners != 0 || s.finishQueued || s.closed {
+		panic("bug: starting an already owned pull state")
+	}
+	s.producerHeld = true
+}
+
+// armFinishLocked elects exactly one finisher. An error cannot bypass live
+// ownership. Counters describe progress, not ownership of the open file.
+func (s *sharedPullerState) armFinishLocked() bool {
+	if s.producerHeld || s.netOwners != 0 || s.finishQueued {
+		return false
+	}
+	if s.err == nil && (s.copyNeeded != 0 || s.pullNeeded != 0) {
+		s.failLocked(errors.New("incomplete file after releasing all pull owners"))
+	}
+	s.finishQueued = true
+	return true
+}
+
+func (s *sharedPullerState) releaseProducer() bool {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	if !s.producerHeld {
+		panic("bug: releasing an unowned producer")
+	}
+	s.producerHeld = false
+	return s.armFinishLocked()
+}
+
+func (s *sharedPullerState) releasePull() bool {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	if s.netOwners <= 0 {
+		panic("bug: releasing an unowned network ticket")
+	}
+	s.netOwners--
+	return s.armFinishLocked()
+}
+
 // finalClose atomically closes and returns closed status of a file. A true
 // first return value means the file was closed and should be finished, with
 // the error indicating the success or failure of the close. A false first
@@ -390,8 +444,8 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
 
-	if s.closed {
-		// Already closed
+	if s.closed || s.producerHeld || s.netOwners != 0 {
+		// Already closed, or an owner can still access the file.
 		return false, nil
 	}
 

@@ -28,14 +28,18 @@ func copyRangeStandard(src, dst File, srcOffset, dstOffset, size int64) error {
 			buf = buf[:size]
 		}
 		n, err := src.ReadAt(buf, srcOffset)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return io.ErrUnexpectedEOF
-			}
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if _, err = dst.WriteAt(buf[:n], dstOffset); err != nil {
+		if n != len(buf) {
+			return io.ErrUnexpectedEOF
+		}
+		n, err = dst.WriteAt(buf, dstOffset)
+		if err != nil {
 			return err
+		}
+		if n != len(buf) {
+			return io.ErrShortWrite
 		}
 		srcOffset += int64(n)
 		dstOffset += int64(n)

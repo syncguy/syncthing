@@ -43,6 +43,9 @@ type sharedPullerState struct {
 	created       time.Time
 	fsync         bool
 	collectWeak   bool
+	fileCtx       context.Context
+	fileCancel    context.CancelFunc
+	attemptID     uint64
 
 	// Opening may perform slow filesystem operations, never under mut.
 	openOnce sync.Once
@@ -258,6 +261,26 @@ func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	return &lockedWriterAt{fd: fd}, nil
 }
 
+// bindFileContext runs once before the state is published to any worker.
+func (s *sharedPullerState) bindFileContext(parent context.Context, attemptID uint64) {
+	s.fileCtx, s.fileCancel = context.WithCancel(parent)
+	s.attemptID = attemptID
+}
+
+// Standalone state tests may not have an iteration context.
+func (s *sharedPullerState) workContext(fallback context.Context) context.Context {
+	if s.fileCtx != nil {
+		return s.fileCtx
+	}
+	return fallback
+}
+
+func (s *sharedPullerState) stopFileContext() {
+	if s.fileCancel != nil {
+		s.fileCancel()
+	}
+}
+
 // fail sets the error on the puller state compose of error, and marks the
 // sharedPullerState as failed. Is a no-op when called on an already failed state.
 func (s *sharedPullerState) fail(err error) {
@@ -272,6 +295,7 @@ func (s *sharedPullerState) fail(err error) {
 	s.err = err
 	cancel := s.rollingCancel
 	s.mut.Unlock()
+	s.stopFileContext()
 	if cancel != nil {
 		cancel()
 	}
@@ -479,6 +503,8 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 	}
 	s.closing = true
 	s.mut.Unlock()
+	defer s.stopFileContext()
+	s.fail(s.workContext(context.Background()).Err())
 
 	// The sole finisher may need to create an empty or fully reused temp.
 	// Do waits for an in-progress open without holding the state lock.
@@ -511,6 +537,7 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 
 	// Preserve the existing policy of unhiding the temp, even on failure.
 	s.fs.Unhide(s.tempName)
+	s.fail(s.workContext(context.Background()).Err())
 
 	s.mut.Lock()
 	defer s.mut.Unlock()

@@ -70,7 +70,7 @@ func (f *receiveOnlyFolder) Revert() {
 	f.doInSync(f.revert)
 }
 
-func (f *receiveOnlyFolder) revert(ctx context.Context) error {
+func (f *receiveOnlyFolder) revert(ctx context.Context) (retErr error) {
 	f.sl.InfoContext(ctx, "Reverting folder")
 
 	f.setState(FolderScanning)
@@ -85,8 +85,20 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 		scanChan: scanChan,
 	}
 
+	// Keep only the disk changes not yet acknowledged by an index flush.
+	var pendingDeletes []string
+	defer func() {
+		if retErr != nil {
+			for _, name := range pendingDeletes {
+				scanChan <- name
+			}
+		}
+	}()
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
-		f.updateLocalsFromScanning(files)
+		if err := f.updateLocalsFromScanning(files); err != nil {
+			return err
+		}
+		pendingDeletes = pendingDeletes[:0]
 		return nil
 	})
 
@@ -126,6 +138,7 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			if !handled {
 				continue
 			}
+			pendingDeletes = append(pendingDeletes, fi.Name)
 			fi.SetDeleted(f.shortID)
 			fi.Version = protocol.Vector{} // if this file ever resurfaces anywhere we want our delete to be strictly older
 		case gf.IsEquivalentOptional(fi, protocol.FileInfoComparison{
@@ -146,7 +159,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 		}
 
 		batch.Append(fi)
-		_ = batch.FlushIfFull()
+		if err := batch.FlushIfFull(); err != nil {
+			return err
+		}
 	}
 	if err := batch.Flush(); err != nil {
 		return err
@@ -159,6 +174,7 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 	}
 	now := time.Now()
 	for _, dir := range deleted {
+		pendingDeletes = append(pendingDeletes, dir)
 		batch.Append(protocol.FileInfo{
 			Name:       dir,
 			Type:       protocol.FileInfoTypeDirectory,
@@ -168,7 +184,9 @@ func (f *receiveOnlyFolder) revert(ctx context.Context) error {
 			Version:    protocol.Vector{},
 		})
 	}
-	_ = batch.Flush()
+	if err := batch.Flush(); err != nil {
+		return err
+	}
 
 	// We will likely have changed our local index, but that won't trigger a
 	// pull by itself. Make sure we schedule one so that we start

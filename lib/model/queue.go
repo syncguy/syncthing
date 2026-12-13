@@ -21,6 +21,7 @@ type jobQueueEntry struct {
 	name     string
 	size     int64
 	modified int64
+	bumped   bool
 }
 
 func newJobQueue() *jobQueue {
@@ -30,23 +31,28 @@ func newJobQueue() *jobQueue {
 func (q *jobQueue) Push(file string, size int64, modified time.Time) {
 	q.mut.Lock()
 	// The range of UnixNano covers a range of reasonable timestamps.
-	q.queued = append(q.queued, jobQueueEntry{file, size, modified.UnixNano()})
+	q.queued = append(q.queued, jobQueueEntry{name: file, size: size, modified: modified.UnixNano()})
 	q.mut.Unlock()
 }
 
 func (q *jobQueue) Pop() (string, bool) {
+	entry, ok := q.popForPull()
+	return entry.name, ok
+}
+
+func (q *jobQueue) popForPull() (jobQueueEntry, bool) {
 	q.mut.Lock()
 	defer q.mut.Unlock()
 
 	if len(q.queued) == 0 {
-		return "", false
+		return jobQueueEntry{}, false
 	}
 
-	f := q.queued[0].name
+	entry := q.queued[0]
 	q.queued = q.queued[1:]
-	q.progress = append(q.progress, f)
+	q.progress = append(q.progress, entry.name)
 
-	return f, true
+	return entry, true
 }
 
 func (q *jobQueue) BringToFront(filename string) {
@@ -55,13 +61,14 @@ func (q *jobQueue) BringToFront(filename string) {
 
 	for i, cur := range q.queued {
 		if cur.name == filename {
+			cur.bumped = true
 			if i > 0 {
 				// Shift the elements before the selected element one step to
 				// the right, overwriting the selected element
 				copy(q.queued[1:i+1], q.queued[0:])
-				// Put the selected element at the front
-				q.queued[0] = cur
 			}
+			// Mark the selected element even when already at the front.
+			q.queued[0] = cur
 			return
 		}
 	}

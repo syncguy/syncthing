@@ -241,10 +241,13 @@ func (f *sendReceiveFolder) pull(ctx context.Context) (bool, error) {
 }
 
 // pullerIteration runs a single puller iteration for the given folder and
-// returns the number items that should have been synced (even those that
-// might have failed). One puller iteration handles all files currently
+// returns the number of items whose database updates were confirmed.
+// One puller iteration handles all files currently
 // flagged as needed in the folder.
 func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<- string) (int, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	f.errorsMut.Lock()
 	f.tempPullErrors = make(map[string]string)
 	f.errorsMut.Unlock()
@@ -262,9 +265,10 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	f.sl.DebugContext(ctx, "Starting puller iteration", "copiers", f.Copiers, "pullerPendingKiB", f.PullerMaxPendingKiB)
 
 	var changed int // only read after updateWg closes
+	var dbErr error // only read after updateWg closes
 	updateWg.Go(func() {
 		// dbUpdaterRoutine finishes when dbUpdateChan is closed
-		changed = f.dbUpdaterRoutine(dbUpdateChan)
+		changed, dbErr = f.dbUpdaterRoutine(dbUpdateChan, scanChan, cancel)
 	})
 
 	for range f.Copiers {
@@ -300,7 +304,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	close(finisherChan)
 	doneWg.Wait()
 
-	if err == nil {
+	if err == nil && ctx.Err() == nil {
 		f.processDeletions(ctx, fileDeletions, dirDeletions, dbUpdateChan, scanChan)
 	}
 
@@ -310,6 +314,9 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 
 	f.queue.Reset()
 
+	if dbErr != nil {
+		return changed, dbErr
+	}
 	return changed, err
 }
 
@@ -1878,10 +1885,11 @@ func (f *sendReceiveFolder) Jobs(page, perpage int) ([]string, []string, int) {
 
 // dbUpdaterRoutine aggregates db updates and commits them in batches no
 // larger than 1000 items, and no more delayed than 2 seconds.
-func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob) int {
+func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, scanChan chan<- string, cancel context.CancelFunc) (int, error) {
 	const maxBatchTime = 2 * time.Second
 
 	changed := 0
+	var firstErr error
 	changedDirs := make(map[string]struct{})
 	found := false
 	var lastFile protocol.FileInfo
@@ -1895,7 +1903,21 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob) in
 
 		// All updates to file/folder objects that originated remotely
 		// (across the network) use this call to updateLocals
-		f.updateLocalsFromPulling(files)
+		committed, err := f.updateLocalsFromPullingResult(files)
+		if committed {
+			changed += len(files)
+		}
+		if err != nil {
+			status := "commit_unconfirmed"
+			if committed {
+				status = "committed_notify_failed"
+			}
+			f.sl.Warn("Local index batch failed", "status", status, "items", len(files), slogutil.Error(err))
+			for _, file := range files {
+				scanChan <- file.Name
+			}
+			return err
+		}
 
 		if found {
 			f.ReceivedFile(lastFile.Name, lastFile.IsDeleted())
@@ -1904,6 +1926,14 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob) in
 
 		return nil
 	})
+	fail := func(err error) {
+		if err == nil || firstErr != nil {
+			return
+		}
+		firstErr = err
+		cancel()
+		tick.Stop()
+	}
 
 loop:
 	for {
@@ -1911,6 +1941,13 @@ loop:
 		case job, ok := <-dbUpdateChan:
 			if !ok {
 				break loop
+			}
+			if firstErr != nil {
+				// Drain producers after a failed flush. Never append to a failed batch.
+				if job.jobType != dbUpdateInvalidate {
+					scanChan <- job.file.Name
+				}
+				continue
 			}
 
 			switch job.jobType {
@@ -1933,16 +1970,19 @@ loop:
 			job.file.Sequence = 0
 
 			batch.Append(job.file)
-			batch.FlushIfFull()
-			changed++
+			fail(batch.FlushIfFull())
 
 		case <-tick.C:
-			batch.Flush()
+			if firstErr == nil {
+				fail(batch.Flush())
+			}
 		}
 	}
 
-	batch.Flush()
-	return changed
+	if firstErr == nil {
+		fail(batch.Flush())
+	}
+	return changed, firstErr
 }
 
 func (f *sendReceiveFolder) fsyncDirs(changedDirs map[string]struct{}) {

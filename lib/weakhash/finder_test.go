@@ -87,3 +87,49 @@ func TestFinderCancellationAndShortRead(t *testing.T) {
 		t.Fatalf("small source: %v", err)
 	}
 }
+
+func TestFinderDiagnosticBudgetReason(t *testing.T) {
+	data := bytes.Repeat([]byte{9}, 100)
+	h := adler32.Checksum(data[:4])
+	for _, tc := range []struct {
+		name   string
+		limits Limits
+		reason string
+	}{
+		{"sha", Limits{20, 100, 4, 1}, "sha_budget"},
+		{"read", Limits{20, 24, 100, 1}, "read_budget"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scan Stats
+			f, err := NewFinderWithStats(t.Context(), bytes.NewReader(data), int64(len(data)), 4, []uint32{h}, tc.limits, &scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scan.ScanBytes != 20 || scan.ActualReadBytes != 20 || scan.ReadCalls != 2 || scan.Hits != 10 || scan.DiscardedHits != 7 || scan.Windows != 17 {
+				t.Fatalf("scan counters: %+v", scan)
+			}
+			buf := make([]byte, 4)
+			if err := f.ReadCandidate(t.Context(), 0, buf); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.ReadCandidate(t.Context(), 1, buf); !errors.Is(err, ErrBudget) {
+				t.Fatalf("expected budget error, got %v", err)
+			}
+			stats := f.Stats()
+			if stats.BudgetReason != tc.reason || stats.SHABytes != 4 || stats.ReadCalls != 3 || stats.ReadBytes != 24 || stats.ActualReadBytes != 24 {
+				t.Fatalf("candidate counters: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestFinderDiagnosticFailedScan(t *testing.T) {
+	var stats Stats
+	f, err := NewFinderWithStats(t.Context(), bytes.NewReader([]byte("abc")), 10, 4, []uint32{1}, Limits{100, 100, 100, 1}, &stats)
+	if f != nil || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected failed scan, got %v, %v", f, err)
+	}
+	if stats.ScanBytes != 4 || stats.ReadBytes != 4 || stats.ActualReadBytes != 3 || stats.ReadCalls != 1 || stats.Windows != 0 {
+		t.Fatalf("partial scan counters: %+v", stats)
+	}
+}

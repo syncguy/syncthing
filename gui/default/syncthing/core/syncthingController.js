@@ -446,34 +446,56 @@ angular.module('syncthing.core')
             }).error($scope.emitHTTPError);
         });
 
+        // Use byte-exact source accounting when advertised by the receiver.
+        // Older receivers still expose only block counts.
+        function progressView(s) {
+            function count(n) {
+                return typeof n === 'number' && isFinite(n) && n >= 0 ? n : 0;
+            }
+            var total = count(s.bytesTotal);
+            var done = Math.min(total, count(s.bytesDone));
+            var sources = s.sourcesV1;
+            var keys = ['temp', 'nativeOrigin', 'nativeOther', 'zero', 'finderSame', 'finderShifted', 'network'];
+            var exact = !!sources && keys.every(function (key) {
+                return sources[key] && typeof sources[key].bytes === 'number' &&
+                    isFinite(sources[key].bytes) && sources[key].bytes >= 0;
+            });
+            if (exact) {
+                exact = keys.reduce(function (sum, key) {
+                    return sum + sources[key].bytes;
+                }, 0) === done;
+            }
+            var denominator = exact ? total : count(s.total);
+            var remaining = denominator;
+            function width(n) {
+                n = Math.min(remaining, count(n));
+                remaining -= n;
+                return denominator > 0 ? 100 * n / denominator : 0;
+            }
+            var p = {
+                reused: width(exact ? sources.temp.bytes : s.reused),
+                copiedFromOrigin: width(exact ? sources.nativeOrigin.bytes + sources.zero.bytes +
+                    sources.finderSame.bytes + sources.finderShifted.bytes : s.copiedFromOrigin),
+                copiedFromElsewhere: width(exact ? sources.nativeOther.bytes : s.copiedFromElsewhere),
+                pulled: width(exact ? sources.network.bytes : s.pulled),
+                pulling: width(exact ? s.pendingBytes : s.pulling),
+                bytesTotal: total,
+                bytesDone: done,
+                shiftedBytes: exact ? sources.finderShifted.bytes : null,
+                exactSources: exact
+            };
+            p.copiedFromOriginShifted = denominator > 0 ?
+                Math.min(p.copiedFromOrigin, 100 * count(exact ? sources.finderShifted.bytes : s.copiedFromOriginShifted) / denominator) : 0;
+            return p;
+        }
+
         $scope.$on(Events.DOWNLOAD_PROGRESS, function (event, arg) {
             var stats = arg.data;
             var progress = {};
             for (var folder in stats) {
                 progress[folder] = {};
                 for (var file in stats[folder]) {
-                    var s = stats[folder][file];
-                    var reused = 100 * s.reused / s.total;
-                    var copiedFromOrigin = 100 * s.copiedFromOrigin / s.total;
-                    // Shifted blocks are already included in copiedFromOrigin.
-                    var copiedFromOriginShifted = 100 * (s.copiedFromOriginShifted || 0) / s.total;
-                    var copiedFromElsewhere = 100 * s.copiedFromElsewhere / s.total;
-                    var pulled = 100 * s.pulled / s.total;
-                    var pulling = 100 * s.pulling / s.total;
-                    // We try to round up pulling to at least a percent so that it would be at least a bit visible.
-                    if (pulling < 1 && pulled + copiedFromElsewhere + copiedFromOrigin + reused <= 99) {
-                        pulling = 1;
-                    }
-                    progress[folder][file] = {
-                        reused: reused,
-                        copiedFromOrigin: copiedFromOrigin,
-                        copiedFromOriginShifted: copiedFromOriginShifted,
-                        copiedFromElsewhere: copiedFromElsewhere,
-                        pulled: pulled,
-                        pulling: pulling,
-                        bytesTotal: s.bytesTotal,
-                        bytesDone: s.bytesDone,
-                    };
+                    progress[folder][file] = progressView(stats[folder][file]);
                 }
             }
             for (var folder in $scope.progress) {

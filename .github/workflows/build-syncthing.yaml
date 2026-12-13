@@ -165,7 +165,7 @@ jobs:
       - name: Build Windows x64 ZIP using upstream build script
         shell: pwsh
         run: |
-          go run build.go -tags "$env:TAGS" -goos windows -goarch amd64 -cc gcc zip syncthing
+          go run build.go -no-upgrade -tags "$env:TAGS" -goos windows -goarch amd64 -cc gcc zip syncthing
           if ($LASTEXITCODE -ne 0) { throw "Syncthing build failed" }
           if (-not (Test-Path syncthing.exe)) { throw "Missing executable" }
           $packages = @(Get-ChildItem -File -Filter 'syncthing-windows-amd64-*.zip')
@@ -182,13 +182,14 @@ jobs:
       - name: Run standard short test suite on Windows
         shell: pwsh
         run: |
-          go run build.go -tags "$env:TAGS" test
+          # build.go test uses extra tags directly, not the -no-upgrade flag.
+          go run build.go -tags "$env:TAGS noupgrade" test
           if ($LASTEXITCODE -ne 0) { throw "Syncthing tests failed" }
 
       - name: Run Finder diagnostics and I/O regression tests
         shell: pwsh
         run: |
-          go test -count=1 -timeout=5m -v -tags "$env:TAGS" ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
+          go test -count=1 -timeout=5m -v -tags "$env:TAGS noupgrade" ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
           if ($LASTEXITCODE -ne 0) { throw "Rolling Adler-32 regression tests failed" }
 
       - name: Archive Windows x64 package and build identity

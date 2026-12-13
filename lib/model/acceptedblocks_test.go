@@ -75,7 +75,7 @@ func TestValidateAcceptedBlocks(t *testing.T) {
 func TestFinalCloseRejectsDuplicateAcceptedBlock(t *testing.T) {
 	const w = protocol.MinBlockSize
 	s := &sharedPullerState{
-		fs: fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
+		fs:       fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
 		tempName: "temp", ignorePerms: true, sparse: true,
 		file: protocol.FileInfo{
 			Size:   2 * w,

@@ -44,6 +44,9 @@ type sharedPullerState struct {
 	fsync         bool
 	collectWeak   bool
 
+	// Opening may perform slow filesystem operations, never under mut.
+	openOnce sync.Once
+
 	// Mutable, must be locked for access
 	producerHeld      bool               // copier or its successor still owns work
 	netOwners         int                // reserved, queued, waiting or active network tickets
@@ -58,7 +61,9 @@ type sharedPullerState struct {
 	copyNeeded        int                // Number of copy actions still pending
 	pullNeeded        int                // Number of block pulls still pending
 	updated           time.Time          // Time when any of the counters above were last updated
+	closing           bool               // Sole finisher is performing filesystem operations
 	closed            bool               // True if the file has been finalClosed.
+	trailerSize       int64              // Final encrypted trailer; file itself remains immutable
 	available         []int              // Indexes of the blocks that are available in the temporary file
 	availableUpdated  time.Time          // Time when list of available blocks was last updated
 	weakHashes        []uint32           // locally computed Adler-32 values
@@ -141,33 +146,51 @@ func (w *lockedWriterAt) SyncClose(fsync bool) error {
 // tempFile returns the fd for the temporary file, reusing an open fd
 // or creating the file as necessary.
 func (s *sharedPullerState) tempFile() (*lockedWriterAt, error) {
-	s.mut.Lock()
-	defer s.mut.Unlock()
+	s.mut.RLock()
+	err := s.err
+	closing := s.closing || s.closed
+	s.mut.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if closing {
+		return nil, errors.New("temporary file already closing or closed")
+	}
 
-	// If we've already hit an error, return early
+	s.openOnce.Do(s.openWriter)
+
+	s.mut.RLock()
+	defer s.mut.RUnlock()
 	if s.err != nil {
 		return nil, s.err
 	}
-
-	// If the temp file is already open, return the file descriptor
-	if s.writer != nil {
-		return s.writer, nil
+	if s.closing || s.closed {
+		return nil, errors.New("temporary file already closing or closed")
 	}
-
-	if err := s.addWriterLocked(); err != nil {
-		s.failLocked(err)
-		return nil, err
-	}
-
 	return s.writer, nil
 }
 
-func (s *sharedPullerState) addWriterLocked() error {
-	return inWritableDir(s.tempFileInWritableDir, s.fs, s.tempName, s.ignorePerms)
+// openWriter is called only via openOnce by a live owner or the finisher.
+// Publish even if another worker failed during the open: the finisher must
+// still close the descriptor. No filesystem operation holds the state lock.
+func (s *sharedPullerState) openWriter() {
+	if s.failed() != nil {
+		return
+	}
+	var writer *lockedWriterAt
+	err := inWritableDir(func(string) error {
+		var err error
+		writer, err = s.prepareWriter()
+		return err
+	}, s.fs, s.tempName, s.ignorePerms)
+
+	s.mut.Lock()
+	s.writer = writer
+	s.mut.Unlock()
+	s.fail(err)
 }
 
-// tempFileInWritableDir should only be called from tempFile.
-func (s *sharedPullerState) tempFileInWritableDir(_ string) error {
+func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	// The permissions to use for the temporary file should be those of the
 	// final file, except we need user read & write at minimum. The
 	// permissions will be set to the final value later, but in the meantime
@@ -197,12 +220,12 @@ func (s *sharedPullerState) tempFileInWritableDir(_ string) error {
 		// what the umask dictates.
 
 		if err := s.fs.Chmod(s.tempName, mode); err != nil {
-			return fmt.Errorf("setting perms on temp file: %w", err)
+			return nil, fmt.Errorf("setting perms on temp file: %w", err)
 		}
 	}
 	fd, err := s.fs.OpenFile(s.tempName, flags, mode)
 	if err != nil {
-		return fmt.Errorf("opening temp file: %w", err)
+		return nil, fmt.Errorf("opening temp file: %w", err)
 	}
 
 	// Hide the temporary file
@@ -227,32 +250,30 @@ func (s *sharedPullerState) tempFileInWritableDir(_ string) error {
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("preparing temp file size: %w", errors.Join(err, fd.Close()))
+			return nil, fmt.Errorf("preparing temp file size: %w", errors.Join(err, fd.Close()))
 		}
 	}
 
 	// Same fd will be used by all writers
-	s.writer = &lockedWriterAt{fd: fd}
-	return nil
+	return &lockedWriterAt{fd: fd}, nil
 }
 
 // fail sets the error on the puller state compose of error, and marks the
 // sharedPullerState as failed. Is a no-op when called on an already failed state.
 func (s *sharedPullerState) fail(err error) {
-	s.mut.Lock()
-	defer s.mut.Unlock()
-
-	s.failLocked(err)
-}
-
-func (s *sharedPullerState) failLocked(err error) {
-	if s.err != nil || err == nil {
+	if err == nil {
 		return
 	}
-
+	s.mut.Lock()
+	if s.err != nil {
+		s.mut.Unlock()
+		return
+	}
 	s.err = err
-	if s.rollingCancel != nil {
-		s.rollingCancel()
+	cancel := s.rollingCancel
+	s.mut.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -306,12 +327,16 @@ func (s *sharedPullerState) rememberWeakValue(block protocol.BlockInfo, value ui
 
 // finishedFile is used after successful finalClose, never to publish partial files.
 func (s *sharedPullerState) finishedFile() protocol.FileInfo {
-	if !s.collectWeak {
-		return s.file
-	}
 	s.mut.RLock()
 	defer s.mut.RUnlock()
 	file := s.file
+	if s.trailerSize > 0 {
+		file.Size += s.trailerSize
+		file.EncryptionTrailerSize = int(s.trailerSize)
+	}
+	if !s.collectWeak {
+		return file
+	}
 	file.Blocks = slices.Clone(file.Blocks)
 	for i := range file.Blocks {
 		if s.weakComputed[i] {
@@ -368,7 +393,7 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 func (s *sharedPullerState) reservePull(ctx context.Context) bool {
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closed {
+	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closing || s.closed {
 		return false
 	}
 	s.netOwners++
@@ -396,7 +421,7 @@ func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
 func (s *sharedPullerState) startProducer() {
 	s.mut.Lock()
 	defer s.mut.Unlock()
-	if s.producerHeld || s.netOwners != 0 || s.finishQueued || s.closed {
+	if s.producerHeld || s.netOwners != 0 || s.finishQueued || s.closing || s.closed {
 		panic("bug: starting an already owned pull state")
 	}
 	s.producerHeld = true
@@ -409,7 +434,8 @@ func (s *sharedPullerState) armFinishLocked() bool {
 		return false
 	}
 	if s.err == nil && (s.copyNeeded != 0 || s.pullNeeded != 0) {
-		s.failLocked(errors.New("incomplete file after releasing all pull owners"))
+		// There are no live owners left to cancel.
+		s.err = errors.New("incomplete file after releasing all pull owners")
 	}
 	s.finishQueued = true
 	return true
@@ -442,69 +468,57 @@ func (s *sharedPullerState) releasePull() bool {
 // closed and should in either case not be finished off now.
 func (s *sharedPullerState) finalClose() (bool, error) {
 	s.mut.Lock()
-	defer s.mut.Unlock()
-
-	if s.closed || s.producerHeld || s.netOwners != 0 {
-		// Already closed, or an owner can still access the file.
+	if s.closing || s.closed || s.producerHeld || s.netOwners != 0 {
+		// Already closing/closed, or an owner can still access the file.
+		s.mut.Unlock()
 		return false, nil
 	}
-
-	if s.pullNeeded+s.copyNeeded != 0 && s.err == nil {
-		// Not done yet, and not errored
+	if (s.pullNeeded != 0 || s.copyNeeded != 0) && s.err == nil {
+		s.mut.Unlock()
 		return false, nil
 	}
+	s.closing = true
+	s.mut.Unlock()
 
-	if s.writer == nil && s.err == nil {
-		// If we didn't even create a temp file up to this point, now is the
-		// time to do so. This also truncates the file to the correct size
-		// if we're using sparse file. If we already errored there's nothing
-		// to do about it here.
-		if err := s.addWriterLocked(); err != nil {
-			s.failLocked(err)
-		}
-	}
+	// The sole finisher may need to create an empty or fully reused temp.
+	// Do waits for an in-progress open without holding the state lock.
+	s.openOnce.Do(s.openWriter)
+	s.mut.RLock()
+	writer := s.writer
+	s.mut.RUnlock()
 
-	if s.writer != nil {
-		if s.err == nil {
+	var trailerSize int64
+	if writer != nil {
+		if s.failed() == nil {
 			if len(s.file.Encrypted) > 0 {
-				s.failLocked(s.finalizeEncrypted())
+				size, err := writeEncryptionTrailer(s.file, writer)
+				s.fail(err)
+				if err == nil {
+					trailerSize = size
+				}
 			} else if !s.file.IsSymlink() {
 				// Do not extend a short result and mask a missing write.
-				info, err := s.writer.fd.Stat()
+				info, err := writer.fd.Stat()
 				if err != nil {
-					s.failLocked(fmt.Errorf("stat temp file before close: %w", err))
+					s.fail(fmt.Errorf("stat temp file before close: %w", err))
 				} else if info.Size() != s.file.Size {
-					s.failLocked(fmt.Errorf("temp file size mismatch: %d != %d", info.Size(), s.file.Size))
+					s.fail(fmt.Errorf("temp file size mismatch: %d != %d", info.Size(), s.file.Size))
 				}
 			}
 		}
-		s.failLocked(s.writer.SyncClose(s.fsync))
-		s.writer = nil
+		s.fail(writer.SyncClose(s.fsync))
 	}
 
-	s.closed = true
-
-	// Unhide the temporary file when we close it, as it's likely to
-	// immediately be renamed to the final name. If this is a failed temp
-	// file we will also unhide it, but I'm fine with that as we're now
-	// leaving it around for potentially quite a while.
+	// Preserve the existing policy of unhiding the temp, even on failure.
 	s.fs.Unhide(s.tempName)
 
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	s.writer = nil
+	s.trailerSize = trailerSize
+	s.closed = true
+	s.closing = false
 	return true, s.err
-}
-
-// finalizeEncrypted adds a trailer to the encrypted file containing the
-// serialized FileInfo and the length of that FileInfo. When initializing a
-// folder from encrypted data we can extract this FileInfo from the end of
-// the file and regain the original metadata.
-func (s *sharedPullerState) finalizeEncrypted() error {
-	trailerSize, err := writeEncryptionTrailer(s.file, s.writer)
-	if err != nil {
-		return err
-	}
-	s.file.Size += trailerSize
-	s.file.EncryptionTrailerSize = int(trailerSize)
-	return nil
 }
 
 // Returns the size of the written trailer.

@@ -304,6 +304,9 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	}
 
 	fileDeletions, dirDeletions, err := f.processNeeded(ctx, dbUpdateChan, copyChan, scanChan)
+	if err != nil {
+		cancel()
+	}
 
 	// Signal copy and puller routines that we are done with the in data for
 	// this iteration. Wait for them to finish.
@@ -528,6 +531,7 @@ nextFile:
 
 		if err := f.handleFile(ctx, fi, copyChan); err != nil {
 			f.newPullError(fileName, err)
+			f.queue.Done(fileName)
 		}
 	}
 
@@ -1231,8 +1235,24 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		have:              len(have),
 	}
 
-	copyChan <- cs
-	return nil
+	s.startProducer()
+	select {
+	case copyChan <- cs:
+		return nil
+	case <-ctx.Done():
+		// Nothing was published; no copier, ticket, writer or progress
+		// registration exists. Balance ItemStarted here.
+		s.fail(ctx.Err())
+		s.releaseProducer()
+		f.evLogger.Log(events.ItemFinished, map[string]any{
+			"folder": f.folderID,
+			"item":   file.Name,
+			"error":  events.Error(ctx.Err()),
+			"type":   "file",
+			"action": "update",
+		})
+		return ctx.Err()
+	}
 }
 
 func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int) {
@@ -1481,12 +1501,9 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				continue
 			}
 
-			state.pullStarted()
-			ps := pullBlockState{
-				sharedPullerState: state.sharedPullerState,
-				block:             block,
+			if !dispatchPull(ctx, state.sharedPullerState, block, pullChan) {
+				break blocks
 			}
-			pullChan <- ps
 		}
 
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
@@ -1501,11 +1518,8 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 			if state.failed() != nil {
 				break
 			}
-			state.pullStarted()
-			select {
-			case pullChan <- pullBlockState{sharedPullerState: state.sharedPullerState, block: block}:
-			case <-ctx.Done():
-				state.fail(ctx.Err())
+			if !dispatchPull(ctx, state.sharedPullerState, block, pullChan) {
+				break
 			}
 		}
 		// If there are no blocks to pull/copy, we still need the temporary file in place.
@@ -1516,7 +1530,29 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 			}
 		}
 
-		out <- state.sharedPullerState
+		if err := ctx.Err(); err != nil {
+			state.fail(err)
+		}
+		if state.releaseProducer() {
+			out <- state.sharedPullerState
+		}
+	}
+}
+
+// A reserved but unsent ticket is retired by its producer on cancellation.
+func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.BlockInfo, out chan<- pullBlockState) bool {
+	if !s.reservePull(ctx) {
+		s.fail(ctx.Err())
+		return false
+	}
+	select {
+	case out <- pullBlockState{sharedPullerState: s, block: block}:
+		return true
+	case <-ctx.Done():
+		s.fail(ctx.Err())
+		// The producer still owns the state, so this cannot elect a finisher.
+		s.releasePull()
+		return false
 	}
 }
 
@@ -1659,8 +1695,11 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 	var wg sync.WaitGroup
 
 	for state := range in {
+		if err := ctx.Err(); err != nil {
+			state.fail(err)
+		}
 		if state.failed() != nil {
-			out <- state.sharedPullerState
+			finishPullTicket(state.sharedPullerState, out)
 			continue
 		}
 
@@ -1675,31 +1714,37 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 		if bytes == 0 {
 			// Pulling zero bytes is a no-op.
 			state.pullDone(state.block)
-			out <- state.sharedPullerState
+			finishPullTicket(state.sharedPullerState, out)
 			continue
 		}
 
 		if err := requestLimiter.TakeWithContext(ctx, bytes); err != nil {
 			state.fail(err)
-			out <- state.sharedPullerState
+			finishPullTicket(state.sharedPullerState, out)
 			continue
 		}
 
 		wg.Go(func() {
+			defer finishPullTicket(state.sharedPullerState, out)
 			defer requestLimiter.Give(bytes)
-			f.pullBlock(ctx, state, out)
+			f.pullBlock(ctx, state)
 		})
 	}
 	wg.Wait()
 }
 
-func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState) {
+func finishPullTicket(s *sharedPullerState, out chan<- *sharedPullerState) {
+	if s.releasePull() {
+		out <- s
+	}
+}
+
+func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState) {
 	// Get an fd to the temporary file. Technically we don't need it until
 	// after fetching the block, but if we run into an error here there is
 	// no point in issuing the request to the network.
 	fd, err := state.tempFile()
 	if err != nil {
-		out <- state.sharedPullerState
 		return
 	}
 
@@ -1719,7 +1764,6 @@ func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState,
 			state.rememberWeakZero(state.block)
 			state.pullDone(state.block)
 		}
-		out <- state.sharedPullerState
 		return
 	}
 
@@ -1786,7 +1830,6 @@ loop:
 		}
 		break
 	}
-	out <- state.sharedPullerState
 }
 
 func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {
@@ -1859,6 +1902,9 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 			f.queue.Done(state.file.Name)
 
 			var receipt *fileIndexReceipt
+			if err == nil {
+				err = ctx.Err()
+			}
 			if err == nil {
 				receipt = &fileIndexReceipt{attemptID: nextFileIndexAttempt.Add(1)}
 				state.mut.RLock()

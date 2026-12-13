@@ -1235,6 +1235,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		have:              len(have),
 	}
 
+	s.bindFileContext(ctx, nextFileIndexAttempt.Add(1))
 	s.startProducer()
 	select {
 	case copyChan <- cs:
@@ -1244,6 +1245,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		// registration exists. Balance ItemStarted here.
 		s.fail(ctx.Err())
 		s.releaseProducer()
+		s.stopFileContext()
 		f.evLogger.Log(events.ItemFinished, map[string]any{
 			"folder": f.folderID,
 			"item":   file.Name,
@@ -1440,6 +1442,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 	}
 
 	for state := range in {
+		ctx := state.workContext(ctx)
 		if f.Type != config.FolderTypeReceiveEncrypted {
 			f.model.progressEmitter.Register(state.sharedPullerState)
 		}
@@ -1541,6 +1544,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 // A reserved but unsent ticket is retired by its producer on cancellation.
 func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.BlockInfo, out chan<- pullBlockState) bool {
+	ctx = s.workContext(ctx)
 	if !s.reservePull(ctx) {
 		s.fail(ctx.Err())
 		return false
@@ -1695,6 +1699,7 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 	var wg sync.WaitGroup
 
 	for state := range in {
+		ctx := state.workContext(ctx)
 		if err := ctx.Err(); err != nil {
 			state.fail(err)
 		}
@@ -1724,6 +1729,15 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 			continue
 		}
 
+		// Cancellation can race with admission. Return the acquired permit
+		// before retiring the ticket, even when no request is started.
+		if err := ctx.Err(); err != nil || state.failed() != nil {
+			state.fail(err)
+			requestLimiter.Give(bytes)
+			finishPullTicket(state.sharedPullerState, out)
+			continue
+		}
+
 		wg.Go(func() {
 			defer finishPullTicket(state.sharedPullerState, out)
 			defer requestLimiter.Give(bytes)
@@ -1740,11 +1754,20 @@ func finishPullTicket(s *sharedPullerState, out chan<- *sharedPullerState) {
 }
 
 func (f *sendReceiveFolder) pullBlock(ctx context.Context, state pullBlockState) {
+	ctx = state.workContext(ctx)
+	if err := ctx.Err(); err != nil || state.failed() != nil {
+		state.fail(err)
+		return
+	}
 	// Get an fd to the temporary file. Technically we don't need it until
 	// after fetching the block, but if we run into an error here there is
 	// no point in issuing the request to the network.
 	fd, err := state.tempFile()
 	if err != nil {
+		return
+	}
+	if err := ctx.Err(); err != nil || state.failed() != nil {
+		state.fail(err)
 		return
 	}
 
@@ -1802,6 +1825,10 @@ loop:
 		blockNo := int(state.block.Offset / int64(state.file.BlockSize()))
 		buf, lastError = f.model.RequestGlobal(ctx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
 		activity.done(selected)
+		if err := ctx.Err(); err != nil || state.failed() != nil {
+			state.fail(err)
+			break
+		}
 		if lastError != nil {
 			f.sl.DebugContext(ctx, "Block request returned error", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size, "device", selected.ID.Short(), slogutil.Error(lastError))
 			continue
@@ -1818,6 +1845,11 @@ loop:
 		if lastError != nil {
 			f.sl.DebugContext(ctx, "Block hash mismatch", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size)
 			continue
+		}
+
+		if err := ctx.Err(); err != nil || state.failed() != nil {
+			state.fail(err)
+			break
 		}
 
 		// Save the block data we got from the cluster
@@ -1906,7 +1938,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				err = ctx.Err()
 			}
 			if err == nil {
-				receipt = &fileIndexReceipt{attemptID: nextFileIndexAttempt.Add(1)}
+				receipt = &fileIndexReceipt{attemptID: state.attemptID}
 				state.mut.RLock()
 				receipt.reused = state.reused
 				receipt.copied = state.copyTotal

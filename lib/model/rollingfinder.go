@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
@@ -71,6 +73,43 @@ func rollingDiagnosticReason(err error, fallback string) string {
 	}
 }
 
+// A previous accepted full block predicts the source of its immediate
+// successor. Only retained candidates are eligible, never a new read.
+type rollingPrevious struct {
+	valid    bool
+	src, dst int64
+	size     int
+}
+
+func preferredRollingCandidate(prev rollingPrevious, target protocol.BlockInfo, offsets []int64, scanEnd int64, width int) int {
+	w := int64(width)
+	if !prev.valid || w <= 0 || scanEnd < w || prev.size != width || target.Size != width ||
+		prev.dst < 0 || prev.dst > math.MaxInt64-w || target.Offset != prev.dst+w ||
+		prev.src < 0 || prev.src > scanEnd-w {
+		return -1
+	}
+	predicted := prev.src + w
+	if predicted > scanEnd-w {
+		return -1
+	}
+	return slices.Index(offsets, predicted)
+}
+
+// candidateIndex visits the preferred entry first, then the unchanged
+// historical order without repeating that entry or mutating Finder offsets.
+func candidateIndex(rank, preferred int) int {
+	if preferred < 0 {
+		return rank
+	}
+	if rank == 0 {
+		return preferred
+	}
+	if rank <= preferred {
+		return rank - 1
+	}
+	return rank
+}
+
 // copyShiftedBlocks runs after native copy attempts. Every pending block
 // still belongs to the copier. Return unmatched blocks for the normal pull
 // queue; never enqueue a block that has already been written and completed.
@@ -90,6 +129,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	var candidateStart time.Time
 	var scanComplete bool
 	matched, shifted, same, mismatches, verified, processed, noOffsets := 0, 0, 0, 0, 0, 0, 0
+	predicted, predictedHits, predictedRankSavings := 0, 0, 0
 	defer func() {
 		if finder != nil {
 			stats = finder.Stats()
@@ -107,6 +147,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
 			"processed", processed, "returned", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
 			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets,
+			"predicted", predicted, "predictedHits", predictedHits, "predictedRankSavings", predictedRankSavings,
 			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
 			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
 			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "hits", stats.Hits, "capDropped", stats.DiscardedHits,
@@ -242,10 +283,11 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 
 	phase = "candidates"
 	candidateStart = time.Now()
-	// One bounded candidate buffer; reread candidates in historical offset
-	// order. No CopyRange: the exact SHA-verified bytes are written.
+	// One bounded candidate buffer. Prefer the previously verified shift,
+	// then fall back to the historical order. Write the verified bytes.
 	buf := make([]byte, state.file.BlockSize())
 	remaining := blocks[:0]
+	var prev rollingPrevious
 	for i, block := range blocks {
 		if err := searchCtx.Err(); err != nil {
 			reason, stopErr = rollingDiagnosticReason(err, "cancelled"), err
@@ -258,10 +300,16 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		target := &targets[i]
 		target.outcome = "partial"
 		found := false
+		offsets := finder.Offsets(block.WeakHash)
+		preferred := preferredRollingCandidate(prev, block, offsets, stats.ScanBytes, len(buf))
+		prev = rollingPrevious{}
 		if block.Size == len(buf) && block.WeakHash != 0 {
-			offsets := finder.Offsets(block.WeakHash)
 			target.candidates = len(offsets)
-			for _, offset := range offsets {
+			if preferred >= 0 {
+				predicted++
+			}
+			for rank := range offsets {
+				offset := offsets[candidateIndex(rank, preferred)]
 				target.tried++
 				phase = "candidate_read"
 				if err := finder.ReadCandidate(searchCtx, offset, buf); err != nil {
@@ -327,6 +375,11 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 					target.outcome = "same"
 				}
 				state.copyDone(block)
+				prev = rollingPrevious{valid: true, src: offset, dst: block.Offset, size: block.Size}
+				if rank == 0 && preferred >= 0 {
+					predictedHits++
+					predictedRankSavings += preferred
+				}
 				matched++
 				found = true
 				break

@@ -529,7 +529,7 @@ nextFile:
 			continue
 		}
 
-		if err := f.handleFile(ctx, fi, copyChan); err != nil {
+		if err := f.handleFileWithGenerationCheck(ctx, fi, copyChan, f.WeakHashEnabled(fi.Size)); err != nil {
 			f.newPullError(fileName, err)
 			f.queue.Done(fileName)
 		}
@@ -1179,6 +1179,10 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 // handleFile queues the copies and pulls as necessary for a single new or
 // changed file.
 func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState) error {
+	return f.handleFileWithGenerationCheck(ctx, file, copyChan, false)
+}
+
+func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool) error {
 	curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 	if err != nil {
 		return err
@@ -1235,6 +1239,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 		have:              len(have),
 	}
 
+	s.verifyGeneration = verifyGeneration
 	s.bindFileContext(ctx, nextFileIndexAttempt.Add(1))
 	s.startProducer()
 	select {
@@ -1865,10 +1870,10 @@ loop:
 }
 
 func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {
-	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil)
+	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil, nil)
 }
 
-func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt) error {
+func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error) error {
 	// Set the correct permission bits on the new file
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err := f.mtimefs.Chmod(tempName, fs.FileMode(file.Permissions&0o777)); err != nil {
@@ -1889,6 +1894,12 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			return fmt.Errorf("checking existing file: %w", err)
 		}
 
+		if beforeInstall != nil {
+			if err := beforeInstall(); err != nil {
+				return err
+			}
+		}
+
 		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
 			// The new file has been changed in conflict with the existing one. We
 			// should file it away as a conflict instead of just removing or
@@ -1906,6 +1917,10 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		}
 	} else if !fs.IsNotExist(err) {
 		return fmt.Errorf("checking existing file: %w", err)
+	} else if beforeInstall != nil {
+		if err := beforeInstall(); err != nil {
+			return err
+		}
 	}
 
 	// Replace the original content with the new one. If it didn't work,
@@ -1947,7 +1962,18 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				receipt.shifted = state.copyOriginShifted
 				receipt.minBlocks = state.file.BlockSize() / protocol.MinBlockSize
 				state.mut.RUnlock()
-				err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt)
+				beforeInstall := func() error {
+					// finalClose has retired fileCtx; the iteration context
+					// remains live until the actual installation completes.
+					if state.verifyGeneration {
+						return checkPullGeneration(ctx, f.model.sdb, f.folderID, state.file, state.curFile, state.hasCurFile)
+					}
+					return ctx.Err()
+				}
+				err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt, beforeInstall)
+				if errors.Is(err, errPullGenerationChanged) {
+					f.SchedulePull()
+				}
 			}
 
 			if err != nil {

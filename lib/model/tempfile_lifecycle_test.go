@@ -163,6 +163,7 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 	close(ffs.closeProceed)
 	s := &sharedPullerState{
 		fs: ffs, tempName: "temp", ignorePerms: true,
+		file:       protocol.FileInfo{Blocks: []protocol.BlockInfo{{}}},
 		copyNeeded: 1, copyTotal: 1,
 	}
 	s.startProducer()

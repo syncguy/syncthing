@@ -31,7 +31,7 @@ type sentFolderDownloadState struct {
 
 // update takes a set of currently active sharedPullerStates, and returns a list
 // of updates which we need to send to the client to become up to date.
-func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protocol.FileDownloadProgressUpdate {
+func (s *sentFolderDownloadState) update(pullers []pullerTickSnapshot) []protocol.FileDownloadProgressUpdate {
 	var name string
 	var updates []protocol.FileDownloadProgressUpdate
 	seen := make(map[string]struct{}, len(pullers))
@@ -41,7 +41,7 @@ func (s *sentFolderDownloadState) update(pullers []*sharedPullerState) []protoco
 
 		seen[name] = struct{}{}
 
-		pullerBlockIndexes, pullerBlockIndexesUpdated, pullerAttemptID := puller.availableSnapshot()
+		pullerBlockIndexes, pullerBlockIndexesUpdated, pullerAttemptID := puller.available, puller.availableUpdated, puller.attemptID
 		pullerVersion := puller.file.Version
 		pullerCreated := puller.created
 		pullerBlockSize := puller.file.BlockSize()
@@ -162,7 +162,7 @@ type sentDownloadState struct {
 // for the given folder, and according to the state of what we've seen before
 // returns a set of updates which we should send to the remote device to make
 // it aware of everything that we currently have available.
-func (s *sentDownloadState) update(folder string, pullers []*sharedPullerState) []protocol.FileDownloadProgressUpdate {
+func (s *sentDownloadState) update(folder string, pullers []pullerTickSnapshot) []protocol.FileDownloadProgressUpdate {
 	fs, ok := s.folderStates[folder]
 	if !ok {
 		fs = &sentFolderDownloadState{

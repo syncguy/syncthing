@@ -253,18 +253,22 @@ func TestSendDownloadProgressMessages(t *testing.T) {
 	sendMsgs(p)
 	expectEmpty()
 
-	// Does not return an update if date blocks change but date does not (should never happen)
+	// An appended position must be announced even at the same clock tick.
 	state1.available = []int{1, 2}
+	sendMsgs(p)
+	expect(0, state1, protocol.FileDownloadProgressUpdateTypeAppend, v1, []int{2}, true)
+	expectEmpty()
 
+	// A timestamp change alone must not announce the position again.
+	state1.availableUpdated = tick()
 	sendMsgs(p)
 	expectEmpty()
 
-	// If the date and blocks changes, returns only the diff
-	state1.availableUpdated = tick()
-
+	// A new attempt at the same timestamp and version replaces the prefix.
+	state1.attemptID++
 	sendMsgs(p)
-
-	expect(0, state1, protocol.FileDownloadProgressUpdateTypeAppend, v1, []int{2}, true)
+	expect(0, state1, protocol.FileDownloadProgressUpdateTypeForget, v1, nil, false)
+	expect(1, state1, protocol.FileDownloadProgressUpdateTypeAppend, v1, []int{1, 2}, true)
 	expectEmpty()
 
 	// Returns forget and update if puller version has changed

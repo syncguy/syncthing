@@ -78,6 +78,7 @@ func (f *sendOnlyFolder) pull(ctx context.Context) (bool, error) {
 			continue
 		}
 
+		file = inheritWeakHints(file, curFile)
 		batch.Append(file)
 		l.Debugln(f, "Merging versions of identical file", file)
 	}

@@ -363,11 +363,17 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 				}
 				target.source = offset
 				if offset != block.Offset {
-					state.acceptCopy(block, pullerFinderShifted)
+					if !state.acceptCopy(block, pullerFinderShifted) {
+						reason, stopErr = "file_failed", state.failed()
+						return append(remaining, blocks[i:]...)
+					}
 					shifted++
 					target.outcome = "shifted"
 				} else {
-					state.acceptCopy(block, pullerFinderSame)
+					if !state.acceptCopy(block, pullerFinderSame) {
+						reason, stopErr = "file_failed", state.failed()
+						return append(remaining, blocks[i:]...)
+					}
 					same++
 					target.outcome = "same"
 				}

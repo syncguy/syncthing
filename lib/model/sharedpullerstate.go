@@ -469,7 +469,7 @@ func writeEncryptionTrailer(file protocol.FileInfo, writer io.WriterAt) (int64, 
 	binary.BigEndian.PutUint32(bs[n:], uint32(n)) //nolint:gosec
 	bs = bs[:n+4]
 
-	if _, err := writer.WriteAt(bs, wireFile.Size); err != nil {
+	if err := writeExactAt(writer, bs, wireFile.Size); err != nil {
 		return 0, err
 	}
 

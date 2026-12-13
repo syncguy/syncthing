@@ -72,6 +72,7 @@ type sharedPullerState struct {
 	closed            bool               // True if the file has been finalClosed.
 	trailerSize       int64              // Final encrypted trailer; file itself remains immutable
 	acceptedBytes     int64              // exact bytes of all accepted positions, including temp reuse
+	sources           PullerSourcesV1    // accepted positions classified by source
 	available         []int              // Indexes of the blocks that are available in the temporary file
 	availableUpdated  time.Time          // Time when list of available blocks was last updated
 	weakHashes        []uint32           // locally computed Adler-32 values
@@ -99,6 +100,7 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 
 	return &sharedPullerState{
 		acceptedBytes:    acceptedBytes,
+		sources:          PullerSourcesV1{Temp: PullerSource{Blocks: len(reused), Bytes: acceptedBytes}},
 		file:             file,
 		fs:               fs,
 		folder:           folderID,
@@ -120,17 +122,47 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 	}
 }
 
+// PullerSource counts accepted target positions, not candidate reads.
+type PullerSource struct {
+	Blocks int   `json:"blocks"`
+	Bytes  int64 `json:"bytes"`
+}
+
+// PullerSourcesV1 adds exact source accounting without changing the existing
+// download-progress fields or the protocol sent to remote devices.
+type PullerSourcesV1 struct {
+	Temp          PullerSource `json:"temp"`
+	NativeOrigin  PullerSource `json:"nativeOrigin"`
+	NativeOther   PullerSource `json:"nativeOther"`
+	Zero          PullerSource `json:"zero"`
+	FinderSame    PullerSource `json:"finderSame"`
+	FinderShifted PullerSource `json:"finderShifted"`
+	Network       PullerSource `json:"network"`
+}
+
+type pullerSource uint8
+
+const (
+	pullerNativeOrigin pullerSource = iota
+	pullerNativeOther
+	pullerZero
+	pullerFinderSame
+	pullerFinderShifted
+	pullerNetwork
+)
+
 // A momentary state representing the progress of the puller
 type PullerProgress struct {
-	Total                   int   `json:"total"`
-	Reused                  int   `json:"reused"`
-	CopiedFromOrigin        int   `json:"copiedFromOrigin"`
-	CopiedFromOriginShifted int   `json:"copiedFromOriginShifted"`
-	CopiedFromElsewhere     int   `json:"copiedFromElsewhere"`
-	Pulled                  int   `json:"pulled"`
-	Pulling                 int   `json:"pulling"`
-	BytesDone               int64 `json:"bytesDone"`
-	BytesTotal              int64 `json:"bytesTotal"`
+	Total                   int             `json:"total"`
+	Reused                  int             `json:"reused"`
+	CopiedFromOrigin        int             `json:"copiedFromOrigin"`
+	CopiedFromOriginShifted int             `json:"copiedFromOriginShifted"`
+	CopiedFromElsewhere     int             `json:"copiedFromElsewhere"`
+	Pulled                  int             `json:"pulled"`
+	Pulling                 int             `json:"pulling"`
+	BytesDone               int64           `json:"bytesDone"`
+	BytesTotal              int64           `json:"bytesTotal"`
+	SourcesV1               PullerSourcesV1 `json:"sourcesV1"`
 }
 
 // lockedWriterAt adds a lock to protect from closing the fd at the same time as writing.
@@ -421,15 +453,63 @@ func (s *sharedPullerState) finishedFile() protocol.FileInfo {
 	return file
 }
 
+// acceptCopy records a verified write or prepared zero range in one state
+// transition. The producer owns the position until acceptance.
+func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSource) {
+	s.acceptBlock(block, source, false)
+}
+
 func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {
+	s.acceptCopy(block, pullerNativeOther)
+}
+
+func (s *sharedPullerState) acceptBlock(block protocol.BlockInfo, source pullerSource, networkTicket bool) {
 	s.mut.Lock()
-	s.copyNeeded--
+	var tally *PullerSource
+	var metric string
+	switch source {
+	case pullerNativeOrigin:
+		tally = &s.sources.NativeOrigin
+		s.copyOrigin++
+		metric = metricSourceLocalOrigin
+	case pullerNativeOther:
+		tally = &s.sources.NativeOther
+		metric = metricSourceLocalOther
+	case pullerZero:
+		tally = &s.sources.Zero
+		if !networkTicket {
+			s.copyOrigin++
+		}
+		metric = metricSourceSkipped
+	case pullerFinderSame:
+		tally = &s.sources.FinderSame
+		s.copyOrigin++
+		metric = metricSourceLocalOrigin
+	case pullerFinderShifted:
+		tally = &s.sources.FinderShifted
+		s.copyOrigin++
+		s.copyOriginShifted++
+		metric = metricSourceLocalShifted
+	case pullerNetwork:
+		tally = &s.sources.Network
+		metric = metricSourceNetwork
+	default:
+		s.mut.Unlock()
+		panic("bug: unknown accepted block source")
+	}
+	tally.Blocks++
+	tally.Bytes += int64(block.Size)
+	if networkTicket {
+		s.pullNeeded--
+	} else {
+		s.copyNeeded--
+	}
 	s.acceptedBytes += int64(block.Size)
 	s.updated = time.Now()
 	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
-	s.availableUpdated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "copyNeeded ->", s.copyNeeded)
+	s.availableUpdated = s.updated
 	s.mut.Unlock()
+	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metric).Add(float64(block.Size))
 }
 
 func (s *sharedPullerState) copiedFromOrigin(bytes int) {
@@ -486,15 +566,11 @@ func (s *sharedPullerState) reservePullLocked(ctx context.Context) bool {
 }
 
 func (s *sharedPullerState) pullDone(block protocol.BlockInfo) {
-	s.mut.Lock()
-	s.pullNeeded--
-	s.acceptedBytes += int64(block.Size)
-	s.updated = time.Now()
-	s.available = append(s.available, int(block.Offset/int64(s.file.BlockSize())))
-	s.availableUpdated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded done ->", s.pullNeeded)
-	s.mut.Unlock()
-	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metricSourceNetwork).Add(float64(block.Size))
+	s.acceptBlock(block, pullerNetwork, true)
+}
+
+func (s *sharedPullerState) pullZeroDone(block protocol.BlockInfo) {
+	s.acceptBlock(block, pullerZero, true)
 }
 
 // startProducer is called before publishing a new state to the copier.
@@ -691,6 +767,7 @@ func (s *sharedPullerState) Progress() *PullerProgress {
 		Pulling:                 s.pullNeeded,
 		BytesTotal:              s.file.Size,
 		BytesDone:               s.acceptedBytes,
+		SourcesV1:               s.sources,
 	}
 }
 

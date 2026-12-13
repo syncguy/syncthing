@@ -11,13 +11,10 @@ on:
         type: string
         default: "v2.2.0-rh"
       BUILDDEBUG:
-        description: "Verbose build script logging (0 = off, 1 = on)"
+        description: "Enable verbose build script logging"
         required: true
-        type: choice
-        default: "0"
-        options:
-          - "0"
-          - "1"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +26,7 @@ concurrency:
 env:
   VERSION: ${{ inputs.version }}
   # build.go enables debug for any non-empty value, including "0".
-  BUILDDEBUG: ${{ inputs.BUILDDEBUG == '1' && '1' || '' }}
+  BUILDDEBUG: ${{ inputs.BUILDDEBUG && '1' || '' }}
   GO_VERSION: "1.27.5"
   GO_LEGACY_RELEASE: "v1.27.5-1"
   GO_LEGACY_SHA256: "41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2"

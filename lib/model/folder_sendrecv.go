@@ -274,6 +274,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	var copyWg sync.WaitGroup
 	var doneWg sync.WaitGroup
 	var updateWg sync.WaitGroup
+	rollingIter := &rollingIteration{coord: processFinder}
 
 	f.sl.DebugContext(ctx, "Starting puller iteration", "copiers", f.Copiers, "pullerPendingKiB", f.PullerMaxPendingKiB)
 
@@ -287,7 +288,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	for range f.Copiers {
 		copyWg.Go(func() {
 			// copierRoutine finishes when copyChan is closed
-			f.copierRoutine(ctx, copyChan, pullChan, finisherChan)
+			f.copierRoutine(ctx, copyChan, pullChan, finisherChan, rollingIter)
 		})
 	}
 
@@ -312,6 +313,8 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	// this iteration. Wait for them to finish.
 	close(copyChan)
 	copyWg.Wait()
+	// Detached Finder continuations can still send network and finisher work.
+	rollingIter.sealAndWait()
 	close(pullChan)
 	pullWg.Wait()
 
@@ -464,10 +467,11 @@ nextFile:
 		default:
 		}
 
-		fileName, ok := f.queue.Pop()
+		entry, ok := f.queue.popForPull()
 		if !ok {
 			break
 		}
+		fileName := entry.name
 
 		fi, ok, err := f.model.sdb.GetGlobalFile(f.folderID, fileName)
 		if err != nil {
@@ -529,7 +533,7 @@ nextFile:
 			continue
 		}
 
-		if err := f.handleFileWithGenerationCheck(ctx, fi, copyChan, f.WeakHashEnabled(fi.Size)); err != nil {
+		if err := f.handleFileWithGenerationCheck(ctx, fi, copyChan, f.WeakHashEnabled(fi.Size), entry.bumped); err != nil {
 			f.newPullError(fileName, err)
 			f.queue.Done(fileName)
 		}
@@ -1185,7 +1189,7 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	return f.handleFileWithGenerationCheck(ctx, file, copyChan, false)
 }
 
-func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool) error {
+func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) error {
 	curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 	if err != nil {
 		return err
@@ -1241,6 +1245,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	}
 
 	s.verifyGeneration = verifyGeneration
+	s.rollingBumped = len(bumped) > 0 && bumped[0]
 	s.bindFileContext(ctx, nextFileIndexAttempt.Add(1))
 	s.startProducer()
 	select {
@@ -1433,7 +1438,15 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 
 // copierRoutine reads copierStates until the in channel closes and performs
 // the relevant copies when possible, or passes it to the puller routine.
-func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlocksState, pullChan chan<- pullBlockState, out chan<- *sharedPullerState) {
+func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlocksState, pullChan chan<- pullBlockState, out chan<- *sharedPullerState, iterations ...*rollingIteration) {
+	var iter *rollingIteration
+	if len(iterations) > 0 {
+		iter = iterations[0]
+	} else {
+		// Standalone copier tests own their own iteration and coordinator.
+		iter = &rollingIteration{coord: newRollingCoordinator(time.Now)}
+		defer iter.sealAndWait()
+	}
 	otherFolderFilesystems := make(map[string]fs.Filesystem)
 	for folder, cfg := range f.model.cfg.Folders() {
 		if folder == f.ID || !cfg.BlockIndexing {
@@ -1511,19 +1524,9 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 		}
 
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
-			// Use physical metadata, not the virtual mtime wrapper, for identity checks.
-			pending = f.copyShiftedBlocks(ctx, state, pending, f.Filesystem())
-		}
-		for _, block := range pending {
-			if err := ctx.Err(); err != nil {
-				state.fail(err)
-				break
-			}
-			if state.failed() != nil {
-				break
-			}
-			if !dispatchPull(ctx, state.sharedPullerState, block, pullChan) {
-				break
+			if f.offerRolling(ctx, iter, state, pending, pullChan, out) {
+				// The detached worker now owns the file and the suffix.
+				continue
 			}
 		}
 		// If there are no blocks to pull/copy, we still need the temporary file in place.

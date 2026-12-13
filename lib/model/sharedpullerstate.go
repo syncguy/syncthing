@@ -311,6 +311,39 @@ func (s *sharedPullerState) failed() error {
 	return err
 }
 
+// inheritWeakHints copies only missing hints from a matching ordered block
+// list. No new local computation is claimed, and neither input is mutated.
+func inheritWeakHints(dst, src protocol.FileInfo) protocol.FileInfo {
+	if dst.Type != protocol.FileInfoTypeFile || src.Type != protocol.FileInfoTypeFile ||
+		dst.IsDeleted() || src.IsDeleted() || dst.IsInvalid() || src.IsInvalid() ||
+		len(dst.Encrypted) != 0 || len(src.Encrypted) != 0 ||
+		dst.Size != src.Size || dst.BlockSize() != src.BlockSize() ||
+		len(dst.Blocks) != len(src.Blocks) || !hasMissingWeakHashes(dst.Blocks) {
+		return dst
+	}
+	var offset int64
+	for i, b := range dst.Blocks {
+		s := src.Blocks[i]
+		if b.Size != s.Size || b.Size < 0 || int64(b.Size) > dst.Size-offset ||
+			(b.Offset != 0 && b.Offset != offset) || (s.Offset != 0 && s.Offset != offset) ||
+			!slices.Equal(b.Hash, s.Hash) {
+			return dst
+		}
+		offset += int64(b.Size)
+	}
+	if offset != dst.Size {
+		return dst
+	}
+	dst.Blocks = slices.Clone(dst.Blocks)
+	for i, b := range dst.Blocks {
+		if b.Size > 0 && b.WeakHash == 0 && src.Blocks[i].WeakHash != 0 {
+			dst.Blocks[i].WeakHash = src.Blocks[i].WeakHash
+			dst.Blocks[i].WeakHashLocal = false
+		}
+	}
+	return dst
+}
+
 // hasMissingWeakHashes avoids allocating receiver collection state for rich lists.
 func hasMissingWeakHashes(blocks []protocol.BlockInfo) bool {
 	for _, block := range blocks {

@@ -131,6 +131,7 @@ type dbUpdateJob struct {
 type fileIndexReceipt struct {
 	attemptID uint64
 	installed time.Time
+
 	reused, copied, pulled, origin, shifted, minBlocks int
 }
 

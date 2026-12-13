@@ -1133,6 +1133,9 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	// of the source and the creation of the target temp file. Fix-up the metadata,
 	// update the local index of the target file and rename from temp to real name.
 
+	if f.ComputeWeakHashes() {
+		target = inheritWeakHints(target, cur)
+	}
 	if err = f.performFinish(target, curTarget, true, tempName, dbUpdateChan, scanChan); err != nil {
 		return err
 	}
@@ -1192,10 +1195,8 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	tempName := fs.TempName(file.Name)
 
-	collectWeak := f.WeakHashEnabled(file.Size)
-	if collectWeak {
-		file.Blocks = slices.Clone(file.Blocks)
-	}
+	collectWeak := f.ComputeWeakHashes()
+	file.Blocks = slices.Clone(file.Blocks)
 	populateOffsets(file.Blocks)
 
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
@@ -1265,7 +1266,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int) {
 	// Check for an old temporary file which might have some blocks we could
 	// reuse.
-	collectMissing := f.WeakHashEnabled(file.Size) && hasMissingWeakHashes(file.Blocks)
+	collectMissing := f.ComputeWeakHashes() && hasMissingWeakHashes(file.Blocks)
 	hashTemp := func() ([]protocol.BlockInfo, error) {
 		if collectMissing {
 			return scanner.HashFileWithMissingWeakHashes(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), file.Blocks)
@@ -1285,19 +1286,11 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 		return blocks, reused
 	}
 
-	// Check for any reusable blocks in the temp file
-	tempCopyBlocks, _ := blockDiff(tempBlocks, file.Blocks)
-
-	// block.String() returns a string unique to the block
-	existingBlocks := make(map[string]struct{}, len(tempCopyBlocks))
-	for _, block := range tempCopyBlocks {
-		existingBlocks[block.String()] = struct{}{}
-	}
-
-	// Since the blocks are already there, we don't need to get them.
+	// A reusable position must have the same geometry and strong hash.
 	blocks = blocks[:0]
 	for i, block := range file.Blocks {
-		_, ok := existingBlocks[block.String()]
+		ok := i < len(tempBlocks) && tempBlocks[i].Offset == block.Offset &&
+			tempBlocks[i].Size == block.Size && bytes.Equal(tempBlocks[i].Hash, block.Hash)
 		if !ok {
 			blocks = append(blocks, block)
 		} else {
@@ -1432,6 +1425,9 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 
 	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
 
+	if f.ComputeWeakHashes() {
+		file = inheritWeakHints(file, curFile)
+	}
 	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateShortcutFile}
 }
 
@@ -1665,7 +1661,8 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 		return false
 	}
 
-	if f.CopyRangeMethod != config.CopyRangeMethodStandard {
+	buffered := f.CopyRangeMethod == config.CopyRangeMethodStandard || (state.collectWeak && block.Size > 0 && block.WeakHash == 0)
+	if !buffered {
 		err = f.withLimiter(ctx, func() error {
 			dstFd.mut.Lock()
 			defer dstFd.mut.Unlock()
@@ -1680,7 +1677,7 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	}
 	// CopyRange may read the source again; only the buffered path can attest
 	// that the same verified bytes were written.
-	if f.CopyRangeMethod == config.CopyRangeMethodStandard {
+	if buffered {
 		state.rememberWeak(block, buf)
 	}
 	return true
@@ -1844,7 +1841,9 @@ loop:
 		// folders, the hash is not SHA256 as it's an encrypted hash token.
 		// In that case we can't verify the block integrity so we'll take it
 		// on trust. (The other side can and will verify.)
-		if f.Type != config.FolderTypeReceiveEncrypted {
+		if len(buf) != state.block.Size {
+			lastError = fmt.Errorf("length mismatch %d != %d", len(buf), state.block.Size)
+		} else if f.Type != config.FolderTypeReceiveEncrypted {
 			lastError = f.verifyBuffer(buf, state.block)
 		}
 		if lastError != nil {

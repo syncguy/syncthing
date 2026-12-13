@@ -86,11 +86,15 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 		blocksMap[string(block.Hash)] = idx
 	}
 
-	available := make([]int, len(reused), len(file.Blocks))
+	available := make([]int, len(reused), max(len(reused), len(file.Blocks)))
 	copy(available, reused)
 	var acceptedBytes int64
 	for _, idx := range available {
-		acceptedBytes += int64(file.Blocks[idx].Size)
+		// Invalid positions cannot contribute bytes. Final acceptance also
+		// validates the entire position list before installing the file.
+		if idx >= 0 && idx < len(file.Blocks) {
+			acceptedBytes += int64(file.Blocks[idx].Size)
+		}
 	}
 
 	return &sharedPullerState{

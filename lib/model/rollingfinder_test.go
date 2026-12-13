@@ -74,10 +74,33 @@ func TestRollingFinderCopier(t *testing.T) {
 			if err := f.handleFile(t.Context(), target, in); err != nil {
 				t.Fatal(err)
 			}
+			cs := <-in
+			in <- cs
 			close(in)
-			f.copierRoutine(t.Context(), in, pulls, out)
-			state := <-out
+			state := cs.sharedPullerState
 			defer cleanupSharedPullerState(state)
+			f.copierRoutine(t.Context(), in, pulls, out)
+			// The copier has exited, but the outstanding network tickets
+			// still own the state. Inspect progress before retiring them.
+			select {
+			case <-out:
+				t.Fatal("Premature finisher notification")
+			default:
+			}
+			defer func() {
+				state.fail(errors.New("test retires outstanding network work"))
+				for len(pulls) > 0 {
+					finishPullTicket((<-pulls).sharedPullerState, out)
+				}
+				select {
+				case got := <-out:
+					if got != state {
+						t.Error("Wrong finisher state")
+					}
+				default:
+					t.Error("No finisher notification after retiring tickets")
+				}
+			}()
 			if err := state.failed(); err != nil {
 				t.Fatal(err)
 			}
@@ -96,8 +119,10 @@ func TestRollingFinderCopier(t *testing.T) {
 			}
 			defer fd.Close()
 			pending := make(map[int64]bool)
-			for len(pulls) > 0 {
-				pending[(<-pulls).block.Offset] = true
+			for range len(pulls) {
+				p := <-pulls
+				pending[p.block.Offset] = true
+				pulls <- p
 			}
 			for _, b := range target.Blocks {
 				if pending[b.Offset] {
@@ -179,7 +204,9 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 		t.Fatalf("expected eight eligible blocks and one tail, got %d", len(state.blocks))
 	}
 	// The ordinary copier has already handed the short tail to the puller.
-	state.pullStarted()
+	if !state.reservePull(t.Context()) {
+		t.Fatal("Failed to reserve tail ticket")
+	}
 	pending := state.blocks[:8]
 	wantErr := errors.New("simulated network block failure")
 	started := make(chan struct{})
@@ -240,7 +267,13 @@ func TestRollingFinderCancelsOnFileFailure(t *testing.T) {
 
 	// The actual finisher must not publish the failed file as a local update.
 	finish := make(chan *sharedPullerState, 1)
-	finish <- state.sharedPullerState
+	if state.releaseProducer() {
+		t.Fatal("Finisher elected while tail ticket is owned")
+	}
+	finishPullTicket(state.sharedPullerState, finish)
+	if len(finish) != 1 {
+		t.Fatal("Last ticket did not elect finisher")
+	}
 	close(finish)
 	updates := make(chan dbUpdateJob, 1)
 	f.finisherRoutine(t.Context(), finish, updates, make(chan string, 1))

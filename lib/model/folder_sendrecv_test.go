@@ -239,13 +239,13 @@ func TestCopierFinder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	copyChan := make(chan copyBlocksState)
 	pullChan := make(chan pullBlockState, 4)
 	finisherChan := make(chan *sharedPullerState, 1)
 
-	// Run a single fetcher routine
-	go f.copierRoutine(t.Context(), copyChan, pullChan, finisherChan)
-	defer close(copyChan)
+	// Run a single copier routine.
+	copyChan, copyWg := startCopier(t.Context(), f, pullChan, finisherChan)
+	closeCopy := sync.OnceFunc(func() { close(copyChan) })
+	defer closeCopy()
 
 	f.handleFile(t.Context(), requiredFile, copyChan)
 
@@ -258,6 +258,10 @@ func TestCopierFinder(t *testing.T) {
 			t.Fatalf("Timed out before receiving all 4 states on pullChan (already got %v)", i)
 		}
 	}
+	// Wait for all native copies before retiring the synthetic network work.
+	closeCopy()
+	copyWg.Wait()
+
 	// This test does not run a network consumer. Retire the four tickets
 	// explicitly; the copier alone must not elect a finisher.
 	finish := pulls[0].sharedPullerState

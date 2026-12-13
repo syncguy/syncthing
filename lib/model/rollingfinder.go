@@ -53,6 +53,7 @@ func (s *sharedPullerState) rollingSearchContext(parent context.Context) (contex
 // rollingDiagnosticTarget records the actual pending order, without changing it.
 type rollingDiagnosticTarget struct {
 	offset     int64
+	weak       uint32
 	candidates int
 	tried      int
 	outcome    string
@@ -111,12 +112,12 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
 			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
 		// Emit bounded chunks only after search ends. Each entry is
-		// target byte offset : retained candidates : attempted reads : outcome : source offset.
+		// target byte offset : weak (hex) : retained candidates : attempted reads : outcome : source offset.
 		for i := 0; i < len(targets); i += 64 {
 			end := min(i+64, len(targets))
 			entries := make([]string, 0, end-i)
 			for _, target := range targets[i:end] {
-				entries = append(entries, fmt.Sprintf("%d:%d:%d:%s:%d", target.offset, target.candidates, target.tried, target.outcome, target.source))
+				entries = append(entries, fmt.Sprintf("%d:%08x:%d:%d:%s:%d", target.offset, target.weak, target.candidates, target.tried, target.outcome, target.source))
 			}
 			f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic order", "file", state.file.Name, "attempt", start.UnixNano(), "first", i, "targets", entries)
 		}
@@ -144,7 +145,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 
 	targets = make([]rollingDiagnosticTarget, len(blocks))
 	for i, block := range blocks {
-		targets[i] = rollingDiagnosticTarget{offset: block.Offset, outcome: "untouched"}
+		targets[i] = rollingDiagnosticTarget{offset: block.Offset, weak: block.WeakHash, outcome: "untouched"}
 	}
 	hashes := make([]uint32, 0, len(blocks))
 	for _, block := range blocks {
@@ -265,7 +266,9 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 				if err := finder.ReadCandidate(searchCtx, offset, buf); err != nil {
 					reason, stopErr = rollingDiagnosticReason(err, "candidate_read_error"), err
 					if errors.Is(err, weakhash.ErrBudget) {
-						reason = finder.Stats().BudgetReason
+						if budgetReason := finder.Stats().BudgetReason; budgetReason != "" {
+							reason = budgetReason
+						}
 					}
 					return append(remaining, blocks[i:]...)
 				}

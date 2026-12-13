@@ -1436,7 +1436,11 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				// it would be because the block in the temp file was *not* a
 				// block of all zeroes, so then we should not skip it.
 
-				// Pretend we copied it.
+				// Only accept a hole after the temporary file has been
+				// opened and successfully prepared to the required size.
+				if _, err := state.tempFile(); err != nil {
+					break blocks
+				}
 				state.skippedSparseBlock(block.Size)
 				state.rememberWeakZero(block)
 				state.copyDone(block)

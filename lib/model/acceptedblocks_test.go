@@ -97,3 +97,51 @@ func TestFinalCloseRejectsDuplicateAcceptedBlock(t *testing.T) {
 		t.Fatalf("Duplicate accepted positions: closed=%t err=%v", ok, err)
 	}
 }
+
+func TestAcceptedSourceProgress(t *testing.T) {
+	const w = protocol.MinBlockSize
+	file := protocol.FileInfo{Size: 6*w + 17}
+	for i := 0; i < 7; i++ {
+		size := w
+		if i == 6 {
+			size = 17
+		}
+		file.Blocks = append(file.Blocks, protocol.BlockInfo{Offset: int64(i * w), Size: size})
+	}
+	s := newSharedPullerState(file, nil, "test", "", file.Blocks[1:], []int{0}, false, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	prefix := s.Available()
+	if len(prefix) != 1 || cap(prefix) != 1 {
+		t.Fatalf("Published prefix has mutable spare capacity: %v (cap %d)", prefix, cap(prefix))
+	}
+	for i, source := range []pullerSource{pullerNativeOrigin, pullerNativeOther, pullerZero, pullerFinderSame, pullerFinderShifted} {
+		s.acceptCopy(file.Blocks[i+1], source)
+	}
+	if !s.reservePull(t.Context(), 17) {
+		t.Fatal("Failed to reserve tail")
+	}
+	p := s.Progress()
+	if p.BytesDone != 6*w || p.BytesTotal != 6*w+17 || p.PendingBytes != 17 {
+		t.Fatalf("Incorrect pre-tail progress: %+v", p)
+	}
+	s.pullDone(file.Blocks[6])
+	if s.releasePull(17) || !s.releaseProducer() {
+		t.Fatal("Unexpected finisher election")
+	}
+	p = s.Progress()
+	if p.BytesDone != file.Size || p.PendingBytes != 0 {
+		t.Fatalf("Incorrect final progress: %+v", p)
+	}
+	sources := p.SourcesV1
+	for _, source := range []PullerSource{sources.Temp, sources.NativeOrigin, sources.NativeOther, sources.Zero, sources.FinderSame, sources.FinderShifted} {
+		if source.Blocks != 1 || source.Bytes != w {
+			t.Fatalf("Incorrect full-block source: %+v", source)
+		}
+	}
+	if sources.Network.Blocks != 1 || sources.Network.Bytes != 17 {
+		t.Fatalf("Incorrect short-tail source: %+v", sources.Network)
+	}
+	if err := validateAcceptedBlocks(file, s.Available()); err != nil {
+		t.Fatal(err)
+	}
+}

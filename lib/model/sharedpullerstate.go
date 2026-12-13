@@ -48,6 +48,7 @@ type sharedPullerState struct {
 	attemptID     uint64
 
 	verifyGeneration bool // check target and basis before installing a rolling-enabled queued file
+	rollingBumped    bool // explicit queue priority, immutable after publication
 
 	// Opening may perform slow filesystem operations, never under mut.
 	openOnce sync.Once
@@ -55,6 +56,7 @@ type sharedPullerState struct {
 	// Mutable, must be locked for access
 	producerHeld      bool               // copier or its successor still owns work
 	netOwners         int                // reserved, queued, waiting or active network tickets
+	rollingOffer      *rollingProducer   // non-nil only while an original producer is registered
 	finishQueued      bool               // the last owner has elected the sole finisher
 	err               error              // The first error we hit
 	rollingCancel     context.CancelFunc // Cancels the optional active shifted-block search
@@ -452,6 +454,11 @@ func (s *sharedPullerState) skippedSparseBlock(bytes int) {
 func (s *sharedPullerState) reservePull(ctx context.Context) bool {
 	s.mut.Lock()
 	defer s.mut.Unlock()
+	return s.reservePullLocked(ctx)
+}
+
+// reservePullLocked is also called under coordinator.mu -> s.mut.
+func (s *sharedPullerState) reservePullLocked(ctx context.Context) bool {
 	if s.err != nil || ctx.Err() != nil || !s.producerHeld || s.finishQueued || s.closing || s.closed {
 		return false
 	}
@@ -461,7 +468,6 @@ func (s *sharedPullerState) reservePull(ctx context.Context) bool {
 	s.pullTotal++
 	s.pullNeeded++
 	s.updated = time.Now()
-	l.Debugln("sharedPullerState", s.folder, s.file.Name, "pullNeeded start ->", s.pullNeeded)
 	return true
 }
 
@@ -512,12 +518,21 @@ func (s *sharedPullerState) releaseProducer() bool {
 
 func (s *sharedPullerState) releasePull() bool {
 	s.mut.Lock()
-	defer s.mut.Unlock()
 	if s.netOwners <= 0 {
+		s.mut.Unlock()
 		panic("bug: releasing an unowned network ticket")
 	}
 	s.netOwners--
-	return s.armFinishLocked()
+	var notify *rollingProducer
+	if s.netOwners == 0 {
+		notify = s.rollingOffer
+	}
+	ready := s.armFinishLocked()
+	s.mut.Unlock()
+	if notify != nil {
+		notify.iter.coord.changed()
+	}
+	return ready
 }
 
 // validateAcceptedBlocks is a final, linear verification of the accepted

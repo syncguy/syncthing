@@ -48,10 +48,10 @@ func newRollingTestProducer(t *testing.T, i *rollingIteration, folder string, ne
 			o.reserved = append(o.reserved, index)
 			return true
 		},
-		claim: func() bool {
+		claim: func(deadline time.Time) bool {
 			o.mu.Lock()
 			defer o.mu.Unlock()
-			if o.net != 0 || !o.registered {
+			if o.net != 0 || !o.registered || (!deadline.IsZero() && !i.coord.now().Before(deadline)) {
 				return false
 			}
 			o.registered = false
@@ -170,5 +170,74 @@ func TestRollingCoordinatorReadyCompetitor(t *testing.T) {
 	assertRollingMode(t, c, p, rollingDirect)
 	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
 		t.Fatalf("thaw must preserve cursor: %d %d", index, mode)
+	}
+}
+
+func TestRollingCoordinatorAlreadyReadyCompetitor(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	j := &rollingIteration{coord: c}
+	k := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	t.Cleanup(j.sealAndWait)
+	t.Cleanup(k.sealAndWait)
+	first, a := newRollingTestProducer(t, i, "A", 0)
+	busy, _ := newRollingTestProducer(t, j, "B", 1)
+	ready, z := newRollingTestProducer(t, k, "C", 0)
+	busy.policy.targetBytes = 144 << 20
+	busy.policy.scanBytes = 144 << 20
+	ready.count = 1
+	c.publish(first)
+	waitRollingTestGrant(t, a, 0)
+	c.publish(busy)
+	c.publish(ready)
+	c.mu.Lock()
+	g := c.active
+	c.mu.Unlock()
+	c.release(g)
+	waitRollingTestGrant(t, z, 0)
+	assertRollingMode(t, c, busy, rollingLive)
+	if index, mode := c.next(ready); index != -1 || mode != rollingTaken {
+		t.Fatalf("ready competitor lost last block: %d %d", index, mode)
+	}
+}
+
+func TestRollingCoordinatorFailedCompetitorClaim(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	busy, a := newRollingTestProducer(t, i, "A", 1)
+	ready, _ := newRollingTestProducer(t, i, "B", 0)
+	ready.claim = func(time.Time) bool { return false }
+	c.publish(busy)
+	assertRollingMode(t, c, busy, rollingFrozen)
+	c.publish(ready)
+	assertRollingMode(t, c, ready, rollingDirect)
+	assertRollingMode(t, c, busy, rollingFrozen)
+	a.drained(c)
+	waitRollingTestGrant(t, a, 0)
+}
+
+func TestRollingCoordinatorDeadlineAtClaim(t *testing.T) {
+	var elapsed atomic.Int64
+	start := time.Now()
+	c := newRollingCoordinator(func() time.Time { return start.Add(time.Duration(elapsed.Load())) })
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	p, o := newRollingTestProducer(t, i, "A", 1)
+	claim := p.claim
+	p.claim = func(deadline time.Time) bool {
+		elapsed.Store(int64(rollingDrainTimeout))
+		return claim(deadline)
+	}
+	c.publish(p)
+	assertRollingMode(t, c, p, rollingFrozen)
+	elapsed.Store(int64(rollingDrainTimeout - 1))
+	o.drained(c)
+	assertRollingMode(t, c, p, rollingDirect)
+	select {
+	case <-o.start:
+		t.Fatal("expired producer received grant")
+	default:
 	}
 }

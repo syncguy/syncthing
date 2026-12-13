@@ -13,7 +13,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
+	"github.com/syncthing/syncthing/lib/scanner"
 )
 
 func TestWeakHashPullerStateConcurrent(t *testing.T) {
@@ -77,5 +79,68 @@ func TestWeakHashPullerStateDisabled(t *testing.T) {
 	got := state.finishedFile().Blocks[0]
 	if got.WeakHashLocal || got.WeakHash != 42 {
 		t.Fatal("disabled collection changed metadata")
+	}
+}
+
+func TestWeakHintsInherited(t *testing.T) {
+	const w = protocol.MinBlockSize
+	src := protocol.FileInfo{
+		Size: w + 17,
+		Blocks: []protocol.BlockInfo{
+			{Size: w, Hash: []byte{1}, WeakHash: 42, WeakHashLocal: true},
+			{Offset: w, Size: 17, Hash: []byte{2}, WeakHash: 43},
+		},
+	}
+	dst := src
+	dst.Blocks = []protocol.BlockInfo{
+		{Size: w, Hash: []byte{1}},
+		{Offset: w, Size: 17, Hash: []byte{2}, WeakHash: 99},
+	}
+	got := inheritWeakHints(dst, src)
+	if got.Blocks[0].WeakHash != 42 || got.Blocks[0].WeakHashLocal || got.Blocks[1].WeakHash != 99 || dst.Blocks[0].WeakHash != 0 {
+		t.Fatal("Hint inheritance changed provenance or input")
+	}
+	dst.Blocks[1].Size--
+	if got := inheritWeakHints(dst, src); got.Blocks[0].WeakHash != 0 {
+		t.Fatal("Inherited from different geometry")
+	}
+	dst.Blocks[1].Size++
+	src.Encrypted = []byte{1}
+	if got := inheritWeakHints(dst, src); got.Blocks[0].WeakHash != 0 {
+		t.Fatal("Inherited encrypted hint")
+	}
+}
+
+func TestWeakHashTempReuseWhileSearchOff(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	f.WeakHashMinSizeMiB = 0
+	payload := bytes.Repeat([]byte{7}, protocol.MinBlockSize+17)
+	blocks, err := scanner.Blocks(t.Context(), bytes.NewReader(payload), protocol.MinBlockSize, int64(len(payload)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := protocol.FileInfo{Name: "image", Size: int64(len(payload)), Blocks: blocks}
+	temp := fs.TempName(file.Name)
+	writeFile(t, f.Filesystem(), temp, payload)
+	in := make(chan copyBlocksState, 1)
+	if err := f.handleFile(t.Context(), file, in); err != nil {
+		t.Fatal(err)
+	}
+	state := <-in
+	defer state.stopFileContext()
+	if f.WeakHashEnabled(file.Size) || len(state.blocks) != 0 || state.reused != len(blocks) {
+		t.Fatal("Unexpected search or missing reused positions")
+	}
+	for i, b := range state.file.Blocks {
+		want := adler32.Checksum(payload[b.Offset : b.Offset+int64(b.Size)])
+		if b.WeakHash != want || !b.WeakHashLocal || file.Blocks[i].WeakHash != 0 {
+			t.Fatalf("Incorrect temp hint at %d", i)
+		}
+	}
+	if !state.releaseProducer() {
+		t.Fatal("Expected finisher")
+	}
+	if ok, err := state.finalClose(); !ok || err != nil {
+		t.Fatalf("close=%t err=%v", ok, err)
 	}
 }

@@ -148,7 +148,7 @@ func TestTempFileSparseTruncateFailure(t *testing.T) {
 	injected := errors.New("injected truncate error")
 	ffs := &truncateErrorFS{
 		Filesystem: fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()),
-		err: injected,
+		err:        injected,
 	}
 	s := sharedPullerState{
 		fs: ffs, tempName: "temp", sparse: true, ignorePerms: true,

@@ -18,9 +18,21 @@ func TestWeakHashThreshold(t *testing.T) {
 		if cfg.WeakHashEnabled((1 << 20) - 1) {
 			t.Fatal("enabled below threshold")
 		}
-		want := typ != FolderTypeReceiveEncrypted
+		want := typ == FolderTypeSendReceive || typ == FolderTypeReceiveOnly
 		if cfg.WeakHashEnabled(1<<20) != want {
 			t.Fatalf("wrong threshold behavior for %v", typ)
+		}
+		if cfg.WeakHashEnabled(-1) {
+			t.Fatal("negative file size must not enable search")
+		}
+		for _, threshold := range []int64{-1, 0, 1, 10240} {
+			cfg.WeakHashMinSizeMiB = threshold
+			if cfg.ComputeWeakHashes() != (typ != FolderTypeReceiveEncrypted) {
+				t.Fatalf("wrong scan decision for %v at threshold %d", typ, threshold)
+			}
+			if threshold <= 0 && cfg.WeakHashEnabled(1<<40) {
+				t.Fatal("nonpositive threshold must disable search")
+			}
 		}
 	}
 }

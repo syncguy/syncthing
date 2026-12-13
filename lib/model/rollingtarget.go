@@ -65,10 +65,11 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		defer s.mut.Unlock()
 		return s.reservePullLocked(ctx, pending[index].Size)
 	}
-	p.claim = func() bool {
+	p.claim = func(deadline time.Time) bool {
 		s.mut.Lock()
 		defer s.mut.Unlock()
-		if !healthyLocked() || s.netOwners != 0 || s.rollingOffer != p {
+		if !healthyLocked() || s.netOwners != 0 || s.rollingOffer != p ||
+			(!deadline.IsZero() && !iter.coord.now().Before(deadline)) {
 			return false
 		}
 		s.rollingOffer = nil

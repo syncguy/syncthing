@@ -72,6 +72,85 @@ jobs:
           go test -count=1 -v ./meta -run '^TestCheckGoFmt$'
           if ($LASTEXITCODE -ne 0) { throw "Formatting check failed" }
 
+      - name: Prepare complete source package (vendor, assets, RELEASE)
+        shell: pwsh
+        run: |
+          $version = (go run build.go version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^v[0-9][0-9A-Za-z.+-]*        shell: pwsh
+        run: |
+          go run build.go -tags "$env:TAGS" -goos windows -goarch amd64 -cc gcc zip syncthing
+          if ($LASTEXITCODE -ne 0) { throw "Syncthing build failed" }
+          if (-not (Test-Path syncthing.exe)) { throw "Missing executable" }
+          $packages = @(Get-ChildItem -File -Filter 'syncthing-windows-amd64-*.zip')
+          if ($packages.Count -ne 1) { throw "Expected exactly one Windows x64 ZIP" }
+          $version = & .\syncthing.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
+          $version
+          $version | Set-Content -Encoding utf8 version.txt
+          $env:GITHUB_SHA | Set-Content -Encoding utf8 source-commit.txt
+          @((Get-FileHash -Algorithm SHA256 syncthing.exe), (Get-FileHash -Algorithm SHA256 $packages[0].FullName)) |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content -Encoding utf8 SHA256SUMS.txt
+
+      - name: Run standard short test suite on Windows
+        shell: pwsh
+        run: |
+          go run build.go -tags "$env:TAGS" test
+          if ($LASTEXITCODE -ne 0) { throw "Syncthing tests failed" }
+
+      - name: Run Finder diagnostics and I/O regression tests
+        shell: pwsh
+        run: |
+          go test -count=1 -timeout=5m -v -tags "$env:TAGS" ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
+          if ($LASTEXITCODE -ne 0) { throw "Rolling Adler-32 regression tests failed" }
+
+      - name: Archive Windows x64 package and build identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: syncthing-windows-amd64-${{ github.sha }}
+          path: |
+            syncthing-windows-amd64-*.zip
+            compat.json
+            version.txt
+            source-commit.txt
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+) { throw "Invalid source version: $version" }
+          Set-Content -LiteralPath RELEASE -Value $version -Encoding ascii
+          go mod vendor
+          if ($LASTEXITCODE -ne 0) { throw "Vendoring dependencies failed" }
+          go run build.go assets
+          if ($LASTEXITCODE -ne 0) { throw "Generating embedded GUI assets failed" }
+          $sourceDir = Join-Path $env:RUNNER_TEMP 'syncthing-source-package'
+          New-Item -ItemType Directory -Force -Path $sourceDir | Out-Null
+          $archive = Join-Path $sourceDir "syncthing-source-$version.tar.gz"
+          $workspace = Get-Item -LiteralPath $env:GITHUB_WORKSPACE
+          $root = $workspace.Name
+          tar.exe -czf $archive "--exclude=$root/.git" -C $workspace.Parent.FullName $root
+          if ($LASTEXITCODE -ne 0) { throw "Source archive creation failed" }
+          $entries = @(tar.exe -tzf $archive)
+          if ($LASTEXITCODE -ne 0) { throw "Source archive cannot be read" }
+          foreach ($required in @('RELEASE', 'go.mod', 'go.sum', 'vendor/modules.txt', 'lib/api/auto/gui.files.go', 'cmd/infra/strelaypoolsrv/auto/gui.files.go', 'cmd/syncthing/main.go')) {
+            if ($entries -cnotcontains "$root/$required") { throw "Source archive missing $required" }
+          }
+          if ($entries -match "^$([regex]::Escape($root))/[.]git(/|$)") { throw "Source archive includes Git metadata" }
+          $hash = Get-FileHash -Algorithm SHA256 $archive
+          "$($hash.Hash.ToLowerInvariant())  $(Split-Path -Leaf $hash.Path)" | Set-Content -Encoding ascii (Join-Path $sourceDir 'SHA256SUMS.txt')
+          $env:GITHUB_SHA | Set-Content -Encoding ascii (Join-Path $sourceDir 'source-commit.txt')
+          $version | Set-Content -Encoding ascii (Join-Path $sourceDir 'version.txt')
+          Write-Host "Source package: $archive"
+          Write-Host "Bytes: $((Get-Item -LiteralPath $archive).Length)"
+          Write-Host "SHA256: $($hash.Hash)"
+
+      - name: Archive complete source package before binary compilation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-source
+          path: ${{ runner.temp }}/syncthing-source-package/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Build Windows x64 ZIP using upstream build script
         shell: pwsh
         run: |

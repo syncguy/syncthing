@@ -363,15 +363,14 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 				}
 				target.source = offset
 				if offset != block.Offset {
-					state.copiedFromOriginShifted(block.Size)
+					state.acceptCopy(block, pullerFinderShifted)
 					shifted++
 					target.outcome = "shifted"
 				} else {
-					state.copiedFromOrigin(block.Size)
+					state.acceptCopy(block, pullerFinderSame)
 					same++
 					target.outcome = "same"
 				}
-				state.copyDone(block)
 				prev = rollingPrevious{valid: true, src: offset, dst: block.Offset, size: block.Size}
 				if rank == 0 && preferred >= 0 {
 					predictedHits++

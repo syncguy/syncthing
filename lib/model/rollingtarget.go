@@ -60,10 +60,15 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		defer s.mut.RUnlock()
 		return s.netOwners, healthyLocked() && s.rollingOffer == p
 	}
+	var reserved *networkTicket
 	p.reserve = func(index int) bool {
-		s.mut.Lock()
-		defer s.mut.Unlock()
-		return s.reservePullLocked(ctx, pending[index].Size)
+		ticket, err := s.reserveTicket(ctx, pending[index])
+		if err != nil {
+			s.fail(err)
+			return false
+		}
+		reserved = ticket
+		return true
 	}
 	p.claim = func(deadline time.Time) bool {
 		s.mut.Lock()
@@ -117,11 +122,12 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			// This ticket was reserved under G -> S before releasing G.
 			// No coordinator can take this position even if send blocks.
 			select {
-			case pulls <- pullBlockState{sharedPullerState: s, block: pending[index]}:
+			case pulls <- pullBlockState{sharedPullerState: s, block: pending[index], ticket: reserved}:
 			case <-ctx.Done():
 				s.fail(ctx.Err())
-				s.releasePull(pending[index].Size)
+				s.completeTicket(ctx, reserved, pullResult{})
 			}
+			reserved = nil
 		}
 		switch mode {
 		case rollingTaken:

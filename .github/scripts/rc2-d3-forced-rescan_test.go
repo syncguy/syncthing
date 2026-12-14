@@ -26,10 +26,11 @@ type rc2InstallUpdateFault struct {
 	target protocol.FileInfo
 	err error
 	failures int
+	limit int
 }
 
 func (d *rc2InstallUpdateFault) Update(folder string, device protocol.DeviceID, files []protocol.FileInfo, opts ...db.UpdateOption) error {
-	if d.failures == 0 && device == protocol.LocalDeviceID {
+	if d.failures < d.limit && device == protocol.LocalDeviceID {
 		for _, file := range files {
 			if sameInstallGeneration(file, d.target) {
 				d.failures++
@@ -44,11 +45,8 @@ func (d *rc2InstallUpdateFault) Update(folder string, device protocol.DeviceID, 
 // SQLite database, stopping the folder service to control the next event.
 // A buffered job channel is the post-rename, pre-Update barrier.
 func TestForcedRescanWhileInstallPending(t *testing.T) {
-	for _, forcedFirst := range []bool{true, false} {
-		order := "recovery-first"
-		if forcedFirst {
-			order = "forced-first"
-		}
+	for _, order := range []string{"forced-first", "recovery-first", "forced-retry"} {
+		forcedFirst := order != "recovery-first"
 		t.Run(order, func(t *testing.T) {
 			w, cfg := newDefaultCfgWrapper(t)
 			cfg.FilesystemType = config.FilesystemTypeBasic
@@ -97,7 +95,7 @@ func TestForcedRescanWhileInstallPending(t *testing.T) {
 			must(t, err)
 
 			injected := errors.New("rc2 injected Update failure before commit")
-			database := &rc2InstallUpdateFault{DB: f.db, target: target, err: injected}
+			database := &rc2InstallUpdateFault{DB: f.db, target: target, err: injected, limit: 1}
 			f.db = database
 			defer func() { f.db = database.DB }()
 			logger := &recordingIndexLogger{Logger: events.NoopLogger}
@@ -152,6 +150,25 @@ func TestForcedRescanWhileInstallPending(t *testing.T) {
 			}
 			t.Log("D3.2 post-rename old request and failed Update confirmed")
 
+			if order == "forced-retry" {
+				database.limit = 2
+				if err := f.handleForcedRescans(t.Context()); !errors.Is(err, injected) {
+					t.Fatalf("expected failed recovery before invalidation, got %v", err)
+				}
+				f.forcedRescanPathsMut.Lock()
+				ticket := f.forcedRescanPaths[name]
+				f.forcedRescanPathsMut.Unlock()
+				if ticket == nil || ticket.sequence != basis.Sequence || !ticket.version.Equal(basis.Version) {
+					t.Fatal("failed recovery lost queued generation")
+				}
+				stillPending, err := f.hasInstallIntents()
+				must(t, err)
+				local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+				must(t, err)
+				if !stillPending || !ok || !sameInstallGeneration(local, basis) || len(logger.notifications) != 0 {
+					t.Fatal("failed recovery invalidated the basis or confirmed installation")
+				}
+			}
 			if forcedFirst {
 				err = f.handleForcedRescans(t.Context())
 				if err != nil {

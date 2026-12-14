@@ -199,6 +199,9 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 			t.Fatal("Open did not return")
 		}
 	}
+	if !s.beginTicket(ticket) {
+		t.Fatal("ticket not admitted")
+	}
 	if s.releaseProducer() || !s.completeTicket(t.Context(), ticket, s.zeroPullResult(ticket.block)) {
 		t.Fatal("Unexpected finisher election")
 	}

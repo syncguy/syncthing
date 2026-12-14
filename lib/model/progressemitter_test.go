@@ -106,6 +106,9 @@ func TestProgressEmitter(t *testing.T) {
 	if _, changed, updates := p.tick(); changed || len(updates) != 0 {
 		t.Fatal("unchanged tick published again")
 	}
+	if !s.beginTicket(ticket) {
+		t.Fatal("ticket not admitted")
+	}
 	if !s.completeTicket(ctx, ticket, pullResult{ok: true, source: pullerNetwork}) {
 		t.Fatal("last ticket did not elect finisher")
 	}
@@ -196,6 +199,9 @@ func TestProgressEmitterServe(t *testing.T) {
 	}
 	expect(0, 17, "network")
 	expectTimeout(w, t)
+	if !s.beginTicket(ticket) {
+		t.Fatal("ticket not admitted")
+	}
 	if !s.completeTicket(ctx, ticket, pullResult{ok: true, source: pullerNetwork}) {
 		t.Fatal("expected finisher")
 	}

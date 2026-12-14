@@ -1024,7 +1024,7 @@ func TestPullCtxCancel(t *testing.T) {
 		if err != nil || s.releaseProducer() {
 			panic("test failed to reserve network ticket")
 		}
-		return pullBlockState{sharedPullerState: s, block: block, ticket: ticket}
+		return ticket
 	}
 
 	cancel()
@@ -1046,6 +1046,68 @@ func TestPullCtxCancel(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out before receiving state %v on finisherChan", i)
 		}
+	}
+}
+
+// A repeated delivery cannot acquire a second right to write or retire
+// a live ticket. Two positions with identical SHA must still be independent.
+func TestNetworkTicketDuplicateDelivery(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	f.folder.FolderConfiguration.DisableSparseFiles = true
+	const w = protocol.MinBlockSize
+	zero := sha256.Sum256(make([]byte, w))
+	file := protocol.FileInfo{
+		Name: "duplicate", Size: 2 * w, RawBlockSize: w,
+		Blocks: []protocol.BlockInfo{
+			{Size: w, Hash: zero[:]}, {Offset: w, Size: w, Hash: zero[:]},
+		},
+	}
+	s := newSharedPullerState(file, f.Filesystem(), f.ID, fs.TempName(file.Name), file.Blocks, nil, true, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	first, err := s.reserveTicket(t.Context(), file.Blocks[0])
+	must(t, err)
+	second, err := s.reserveTicket(t.Context(), file.Blocks[1])
+	must(t, err)
+	if s.releaseProducer() {
+		t.Fatal("premature finisher")
+	}
+
+	in := make(chan pullBlockState, 4)
+	out := make(chan *sharedPullerState, 4)
+	in <- first
+	in <- first
+	in <- second
+	in <- second
+	close(in)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.pullerRoutine(t.Context(), in, out)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("puller failed to drain duplicate tickets")
+	}
+	if len(out) != 1 || <-out != s {
+		t.Fatal("expected exactly one finisher")
+	}
+	if s.failed() != nil || s.Progress().BytesDone != file.Size || s.netOwners != 0 || s.netBytes != 0 {
+		t.Fatalf("unexpected state: %+v, error=%v", s.Progress(), s.failed())
+	}
+	if s.beginTicket(first) || s.beginTicket(second) {
+		t.Fatal("retired ticket admitted again")
+	}
+	if ok, err := s.finalClose(); !ok || err != nil {
+		t.Fatalf("close=%t error=%v", ok, err)
+	}
+	fd, err := f.Filesystem().Open(s.tempName)
+	must(t, err)
+	defer fd.Close()
+	data, err := io.ReadAll(fd)
+	must(t, err)
+	if len(data) != 2*w || sha256.Sum256(data) != sha256.Sum256(make([]byte, 2*w)) {
+		t.Fatal("incorrect final contents")
 	}
 }
 
@@ -1102,19 +1164,16 @@ func TestPullEmptyBlock(t *testing.T) {
 				writeFile(t, f.Filesystem(), tempName, bytes.Repeat([]byte{0xff}, 2*blockSize))
 			}
 
-			state := pullBlockState{
-				sharedPullerState: newSharedPullerState(file, f.Filesystem(), f.folderID, tempName, file.Blocks[:1], tc.reused, false, false, protocol.FileInfo{}, !tc.disableSparse, false),
-				block:             emptyBlock,
-			}
-
-			s := state.sharedPullerState
+			s := newSharedPullerState(file, f.Filesystem(), f.folderID, tempName, file.Blocks[:1], tc.reused, false, false, protocol.FileInfo{}, !tc.disableSparse, false)
 			s.startProducer()
-			ticket, err := s.reserveTicket(t.Context(), state.block)
+			ticket, err := s.reserveTicket(t.Context(), emptyBlock)
 			if err != nil || s.releaseProducer() {
 				t.Fatal("Failed to reserve network ticket:", err)
 			}
-			state.ticket = ticket
-			result := f.pullBlock(t.Context(), state)
+			if !s.beginTicket(ticket) {
+				t.Fatal("failed to admit ticket")
+			}
+			result := f.pullBlock(t.Context(), ticket)
 			if !s.completeTicket(t.Context(), ticket, result) {
 				t.Fatal("Last ticket did not elect finisher")
 			}

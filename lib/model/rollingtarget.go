@@ -122,7 +122,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			// This ticket was reserved under G -> S before releasing G.
 			// No coordinator can take this position even if send blocks.
 			select {
-			case pulls <- pullBlockState{sharedPullerState: s, block: pending[index], ticket: reserved}:
+			case pulls <- reserved:
 			case <-ctx.Done():
 				s.fail(ctx.Err())
 				s.completeTicket(ctx, reserved, pullResult{})

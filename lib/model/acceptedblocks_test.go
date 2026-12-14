@@ -126,6 +126,9 @@ func TestAcceptedSourceProgress(t *testing.T) {
 	if p.BytesDone != 6*w || p.BytesTotal != 6*w+17 || p.PendingBytes != 17 {
 		t.Fatalf("Incorrect pre-tail progress: %+v", p)
 	}
+	if !s.beginTicket(ticket) {
+		t.Fatal("ticket not admitted")
+	}
 	if s.completeTicket(t.Context(), ticket, pullResult{ok: true, source: pullerNetwork}) || !s.releaseProducer() {
 		t.Fatal("Unexpected finisher election")
 	}
@@ -172,6 +175,9 @@ func TestNetworkTicketAtomicCompletion(t *testing.T) {
 		before := s.tickSnapshot()
 		if before.progress.BytesDone != w || before.progress.PendingBytes != 17 || before.progress.Pulling != 1 || len(before.available) != 1 {
 			t.Fatalf("before: %+v", before.progress)
+		}
+		if !s.beginTicket(ticket) || s.beginTicket(ticket) {
+			t.Fatal("ticket did not admit exactly one consumer")
 		}
 		if failed {
 			s.fail(errors.New("injected failure after write"))

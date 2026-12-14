@@ -466,10 +466,11 @@ func (s *sharedPullerState) finishedFile() protocol.FileInfo {
 
 // Each reservation is bound to one immutable target position and attempt.
 type networkTicket struct {
-	owner     *sharedPullerState
+	*sharedPullerState
 	attemptID uint64
 	index     int
 	block     protocol.BlockInfo
+	running   bool // protected by the owner's mut
 }
 
 type pullResult struct {
@@ -682,7 +683,7 @@ func (s *sharedPullerState) reserveTicket(ctx context.Context, block protocol.Bl
 	if s.positions[idx] != 0 {
 		return nil, errors.New("target position already owned or accepted")
 	}
-	ticket := &networkTicket{owner: s, attemptID: s.attemptID, index: idx, block: block}
+	ticket := &networkTicket{sharedPullerState: s, attemptID: s.attemptID, index: idx, block: s.file.Blocks[idx]}
 	if s.tickets == nil {
 		s.tickets = make(map[int]*networkTicket)
 	}
@@ -696,6 +697,20 @@ func (s *sharedPullerState) reserveTicket(ctx context.Context, block protocol.Bl
 	s.pullNeeded++
 	s.updated = time.Now()
 	return ticket, nil
+}
+
+// beginTicket gives one consumer the right to perform I/O. A duplicate or
+// stale delivery must not access the writer or retire the live ticket.
+// A failed file still admits its reserved consumer for orderly retirement.
+func (s *sharedPullerState) beginTicket(ticket *networkTicket) bool {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	if ticket == nil || ticket.sharedPullerState != s || ticket.attemptID != s.attemptID ||
+		s.tickets[ticket.index] != ticket || ticket.running {
+		return false
+	}
+	ticket.running = true
+	return true
 }
 
 // startProducer is called before publishing a new state to the copier.
@@ -737,7 +752,7 @@ func (s *sharedPullerState) releaseProducer() bool {
 // and finisher are notified only after S is released.
 func (s *sharedPullerState) completeTicket(ctx context.Context, ticket *networkTicket, result pullResult) bool {
 	s.mut.Lock()
-	if ticket == nil || ticket.owner != s || ticket.attemptID != s.attemptID || s.tickets[ticket.index] != ticket {
+	if ticket == nil || ticket.sharedPullerState != s || ticket.attemptID != s.attemptID || s.tickets[ticket.index] != ticket {
 		changed := s.markFailureLocked(errors.New("invalid or retired network ticket"))
 		s.mut.Unlock()
 		if changed {
@@ -753,7 +768,7 @@ func (s *sharedPullerState) completeTicket(ctx context.Context, ticket *networkT
 			idx, indexErr := s.targetIndexLocked(ticket.block)
 			if indexErr != nil {
 				err = indexErr
-			} else if idx != ticket.index || s.positions[idx] != 1 || !result.ok ||
+			} else if idx != ticket.index || s.positions[idx] != 1 || !ticket.running || !result.ok ||
 				(result.source != pullerNetwork && result.source != pullerZero) ||
 				(result.source == pullerZero && ticket.block.Size != 0 && !ticket.block.IsEmpty()) ||
 				int64(ticket.block.Size) > s.file.Size-s.acceptedBytes {

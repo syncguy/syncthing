@@ -45,6 +45,10 @@ func TestWeakHashPullerStateConcurrent(t *testing.T) {
 			t.Fatal(err)
 		}
 		wg.Go(func() {
+			if !state.beginTicket(ticket) {
+				t.Error("ticket not admitted")
+				return
+			}
 			result := state.verifiedPullResult(block, buffers[i])
 			if i == 0 {
 				result = state.zeroPullResult(block)

@@ -95,6 +95,10 @@ func TestRollingFinderCopier(t *testing.T) {
 				for range early {
 					select {
 					case ticket := <-pulls:
+						if !state.beginTicket(ticket) {
+							earlyDone <- errors.New("early ticket not admitted")
+							return
+						}
 						block := ticket.block
 						buf := payload[block.Offset : block.Offset+int64(block.Size)]
 						err := f.verifyBuffer(buf, block)

@@ -46,14 +46,8 @@ func init() {
 	folderFactories[config.FolderTypeSendReceive] = newSendReceiveFolder
 }
 
-// A pullBlockState is passed to the puller routine for each block that needs
-// to be fetched.
-type pullBlockState struct {
-	*sharedPullerState
-
-	block  protocol.BlockInfo
-	ticket *networkTicket
-}
+// The channel carries only the reservation, with one canonical descriptor.
+type pullBlockState = *networkTicket
 
 // A copyBlocksState is passed to copy routine if the file has blocks to be
 // copied.
@@ -1561,7 +1555,7 @@ func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.Bloc
 		return false
 	}
 	select {
-	case out <- pullBlockState{sharedPullerState: s, block: block, ticket: ticket}:
+	case out <- ticket:
 		return true
 	case <-ctx.Done():
 		s.fail(ctx.Err())
@@ -1721,6 +1715,9 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 	var wg sync.WaitGroup
 
 	for state := range in {
+		if state == nil || state.sharedPullerState == nil || !state.beginTicket(state) {
+			continue
+		}
 		ctx := state.workContext(ctx)
 		if err := ctx.Err(); err != nil {
 			state.fail(err)
@@ -1769,7 +1766,7 @@ func (f *sendReceiveFolder) pullerRoutine(ctx context.Context, in <-chan pullBlo
 }
 
 func finishPullTicket(ctx context.Context, state pullBlockState, out chan<- *sharedPullerState, result pullResult) {
-	if state.completeTicket(ctx, state.ticket, result) {
+	if state.completeTicket(ctx, state, result) {
 		out <- state.sharedPullerState
 	}
 }
@@ -1842,7 +1839,7 @@ loop:
 		// leastBusy can select another device when someone else asks.
 		activity.using(selected)
 		var buf []byte
-		blockNo := int(state.block.Offset / int64(state.file.BlockSize()))
+		blockNo := state.index
 		state.mut.Lock()
 		state.activeRequests++
 		state.updated = time.Now()

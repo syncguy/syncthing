@@ -429,6 +429,9 @@ func (t *ProgressEmitter) temporaryIndexUnsubscribe(conn protocol.Connection, pr
 func (t *ProgressEmitter) temporaryIndexForgetDevice(id protocol.DeviceID) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
+	if t.connections[id] == nil && t.sentDownloadStates[id] == nil && !t.resetPeers[id] && t.pendingForgets[id] == nil {
+		return
+	}
 	delete(t.connections, id)
 	delete(t.foldersByConns, id)
 	delete(t.sentDownloadStates, id)

@@ -170,6 +170,8 @@ type model struct {
 	connections                    map[string]protocol.Connection                         // connection ID -> connection
 	deviceConnIDs                  map[protocol.DeviceID][]string                         // device -> connection IDs (invariant: if the key exists, the value is len >= 1, with the primary connection at the start of the slice)
 	promotedConnID                 map[protocol.DeviceID]string                           // device -> latest promoted connection ID
+	progressReadyConnID            map[protocol.DeviceID]string                           // outgoing primary whose ClusterConfig was handed to the writer
+	progressFolders                map[protocol.DeviceID][]string                         // desired temporary-index subscriptions from the peer
 	connRequestLimiters            map[protocol.DeviceID]*semaphore.Semaphore
 	closed                         map[string]chan struct{} // connection ID -> closed channel
 	helloMessages                  map[protocol.DeviceID]protocol.Hello
@@ -246,6 +248,8 @@ func NewModel(cfg config.Wrapper, id protocol.DeviceID, sdb db.DB, protectedFile
 		connections:                    make(map[string]protocol.Connection),
 		deviceConnIDs:                  make(map[protocol.DeviceID][]string),
 		promotedConnID:                 make(map[protocol.DeviceID]string),
+		progressReadyConnID:            make(map[protocol.DeviceID]string),
+		progressFolders:                make(map[protocol.DeviceID][]string),
 		connRequestLimiters:            make(map[protocol.DeviceID]*semaphore.Semaphore),
 		closed:                         make(map[string]chan struct{}),
 		helloMessages:                  make(map[protocol.DeviceID]protocol.Hello),
@@ -1306,15 +1310,13 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 	})
 
 	// An empty subscription must also retire previous announcements.
-	m.mut.RLock()
+	// Store the desired folders independently of outgoing promotion.
+	m.mut.Lock()
 	if _, ok := m.getIndexHandlerRLocked(conn); ok && m.connections[conn.ConnectionID()] == conn {
-		if connIDs := m.deviceConnIDs[deviceID]; len(connIDs) > 0 {
-			if primary := m.connections[connIDs[0]]; primary != nil {
-				m.progressEmitter.temporaryIndexSubscribe(primary, tempIndexFolders)
-			}
-		}
+		m.progressFolders[deviceID] = tempIndexFolders
+		m.subscribeProgressLocked(deviceID)
 	}
-	m.mut.RUnlock()
+	m.mut.Unlock()
 
 	if deviceCfg.Introducer {
 		m.cfg.Modify(func(cfg *config.Configuration) {
@@ -1335,6 +1337,19 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 	}
 
 	return nil
+}
+
+// subscribeProgressLocked publishes only on an outgoing connection whose
+// non-secondary ClusterConfig has already been handed to its writer.
+func (m *model) subscribeProgressLocked(deviceID protocol.DeviceID) {
+	connIDs := m.deviceConnIDs[deviceID]
+	folders, known := m.progressFolders[deviceID]
+	if !known || len(connIDs) == 0 || m.progressReadyConnID[deviceID] != connIDs[0] {
+		return
+	}
+	if conn := m.connections[connIDs[0]]; conn != nil {
+		m.progressEmitter.temporaryIndexSubscribe(conn, folders)
+	}
 }
 
 func (m *model) ensureIndexHandler(conn protocol.Connection) *indexHandlerRegistry {
@@ -1896,6 +1911,9 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 	remainingConns := without(m.deviceConnIDs[deviceID], connID)
 	var wait <-chan error
 	m.progressEmitter.temporaryIndexUnsubscribe(conn, len(remainingConns) > 0)
+	if m.progressReadyConnID[deviceID] == connID {
+		delete(m.progressReadyConnID, deviceID)
+	}
 	if idxh, ok := m.indexHandlers.Get(deviceID); ok && idxh.conn.ConnectionID() == connID {
 		m.deviceDownloads[deviceID].Reset()
 		wait = m.indexHandlers.RemoveAndWaitChan(deviceID, 0)
@@ -1908,6 +1926,8 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 		m.progressEmitter.temporaryIndexForgetDevice(deviceID)
 		delete(m.deviceConnIDs, deviceID)
 		delete(m.promotedConnID, deviceID)
+		delete(m.progressFolders, deviceID)
+		delete(m.progressReadyConnID, deviceID)
 		delete(m.connRequestLimiters, deviceID)
 		delete(m.helloMessages, deviceID)
 		delete(m.remoteFolderStates, deviceID)
@@ -2395,6 +2415,13 @@ func (m *model) promoteConnections() {
 					conn.Start()
 				}
 				conn.ClusterConfig(cm, passwords)
+				m.mut.Lock()
+				if ids := m.deviceConnIDs[deviceID]; len(ids) > 0 && ids[0] == conn.ConnectionID() &&
+					m.connections[ids[0]] == conn && m.promotedConnID[deviceID] == ids[0] {
+					m.progressReadyConnID[deviceID] = ids[0]
+					m.subscribeProgressLocked(deviceID)
+				}
+				m.mut.Unlock()
 			})
 			m.promotedConnID[deviceID] = connIDs[0]
 		}

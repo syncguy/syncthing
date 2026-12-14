@@ -7,7 +7,6 @@
 package model
 
 import (
-	"slices"
 	"sync"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -18,7 +17,7 @@ import (
 // FileInfo.Blocks that the remote device already has, and version represents
 // the version of the file that the remote device is downloading.
 type deviceFolderFileDownloadState struct {
-	blockIndexes []int
+	blockIndexes map[int]struct{}
 	version      protocol.Vector
 	blockSize    int
 }
@@ -42,7 +41,8 @@ func (p *deviceFolderDownloadState) Has(file string, version protocol.Vector, in
 		return false
 	}
 
-	return slices.Contains(local.blockIndexes, index)
+	_, ok = local.blockIndexes[index]
+	return ok
 }
 
 // Update updates internal state of what has been downloaded into the temporary
@@ -56,19 +56,17 @@ func (p *deviceFolderDownloadState) Update(updates []protocol.FileDownloadProgre
 		if update.UpdateType == protocol.FileDownloadProgressUpdateTypeForget && ok && local.version.Equal(update.Version) {
 			delete(p.files, update.Name)
 		} else if update.UpdateType == protocol.FileDownloadProgressUpdateTypeAppend {
-			switch {
-			case !ok:
+			if !ok || !local.version.Equal(update.Version) {
 				local = deviceFolderFileDownloadState{
-					blockIndexes: update.BlockIndexes,
+					blockIndexes: make(map[int]struct{}, len(update.BlockIndexes)),
 					version:      update.Version,
 					blockSize:    update.BlockSize,
 				}
-			case !local.version.Equal(update.Version):
-				local.blockIndexes = append(local.blockIndexes[:0], update.BlockIndexes...)
-				local.version = update.Version
-				local.blockSize = update.BlockSize
-			default:
-				local.blockIndexes = append(local.blockIndexes, update.BlockIndexes...)
+			}
+			for _, index := range update.BlockIndexes {
+				if index >= 0 {
+					local.blockIndexes[index] = struct{}{}
+				}
 			}
 			p.files[update.Name] = local
 		}
@@ -84,9 +82,9 @@ func (p *deviceFolderDownloadState) BytesDownloaded() int64 {
 		// BlockSize is a new field introduced in 1.4.1, thus a fallback
 		// is required (will potentially underrepresent downloaded bytes).
 		if state.blockSize != 0 {
-			res += int64(len(state.blockIndexes) * state.blockSize)
+			res += int64(len(state.blockIndexes)) * int64(state.blockSize)
 		} else {
-			res += int64(len(state.blockIndexes) * protocol.MinBlockSize)
+			res += int64(len(state.blockIndexes)) * protocol.MinBlockSize
 		}
 	}
 	return res
@@ -116,20 +114,26 @@ func (t *deviceDownloadState) Update(folder string, updates []protocol.FileDownl
 	if t == nil {
 		return
 	}
-	t.mut.RLock()
+	t.mut.Lock()
+	defer t.mut.Unlock()
 	f, ok := t.folders[folder]
-	t.mut.RUnlock()
-
 	if !ok {
 		f = &deviceFolderDownloadState{
 			files: make(map[string]deviceFolderFileDownloadState),
 		}
-		t.mut.Lock()
 		t.folders[folder] = f
-		t.mut.Unlock()
 	}
-
 	f.Update(updates)
+}
+
+// Reset discards the previous incoming generation in place.
+func (t *deviceDownloadState) Reset() {
+	if t == nil {
+		return
+	}
+	t.mut.Lock()
+	clear(t.folders)
+	t.mut.Unlock()
 }
 
 // Has returns whether block at that specific index, and that specific version of the file

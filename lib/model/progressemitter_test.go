@@ -131,8 +131,9 @@ func TestProgressEmitter(t *testing.T) {
 	next := newFakeConnection(protocol.DeviceID{}, nil)
 	p.temporaryIndexSubscribe(next, []string{"folder"})
 	p.temporaryIndexUnsubscribe(fc)
-	if _, changed, updates := p.tick(); changed || len(updates) != 1 ||
-		len(updates[0].updates) != 1 || len(updates[0].updates[0].BlockIndexes) != 2 {
+	if _, changed, updates := p.tick(); changed || len(updates) != 2 ||
+		len(updates[0].updates) != 1 || updates[0].updates[0].UpdateType != protocol.FileDownloadProgressUpdateTypeForget ||
+		len(updates[1].updates) != 1 || len(updates[1].updates[0].BlockIndexes) != 2 {
 		t.Fatalf("reconnect: changed=%t updates=%v", changed, updates)
 	}
 	p.Deregister(s)
@@ -571,5 +572,115 @@ func sendMsgs(p *ProgressEmitter) {
 	ctx := context.Background()
 	for _, update := range updates {
 		update.send(ctx)
+	}
+}
+
+func TestProgressEmitterDisableReplay(t *testing.T) {
+	c, cfgCancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+	defer os.Remove(c.ConfigPath())
+	defer cfgCancel()
+	cfg := c.RawCopy()
+	cfg.Options.ProgressUpdateIntervalS = 60
+	cfg.Options.TempIndexMinBlocks = 0
+	p := NewProgressEmitter(c, events.NewLogger())
+	defer p.timer.Stop()
+	p.CommitConfiguration(config.Configuration{}, cfg)
+	// Consume the initial clear when the wrapper started disabled.
+	p.tick()
+	fc := newFakeConnection(protocol.DeviceID{}, nil)
+	p.temporaryIndexSubscribe(fc, []string{"folder"})
+	file := protocol.FileInfo{Name: "target", Size: protocol.MinBlockSize, Blocks: []protocol.BlockInfo{{Size: protocol.MinBlockSize, Hash: []byte{1}}}}
+	s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	if !s.acceptCopy(file.Blocks[0], pullerNativeOther) {
+		t.Fatal(s.failed())
+	}
+	p.Register(s)
+	receiver := newDeviceDownloadState()
+	apply := func(updates []progressUpdate) {
+		for _, update := range updates {
+			receiver.Update(update.folder, update.updates)
+		}
+	}
+	_, _, updates := p.tick()
+	apply(updates)
+	if receiver.GetBlockCounts("folder")["target"] != 1 {
+		t.Fatal("missing initial announcement")
+	}
+	off := cfg
+	off.Options.ProgressUpdateIntervalS = 0
+	p.CommitConfiguration(cfg, off)
+	output, changed, updates := p.tick()
+	apply(updates)
+	if !changed || len(output) != 0 || p.BytesCompleted("folder") != 0 || receiver.GetBlockCounts("folder")["target"] != 0 {
+		t.Fatal("disable did not clear published state")
+	}
+	p.Deregister(s)
+	next := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	next.startProducer()
+	if !next.acceptCopy(file.Blocks[0], pullerNativeOther) {
+		t.Fatal(next.failed())
+	}
+	p.Register(next)
+	p.Deregister(s)
+	p.CommitConfiguration(off, cfg)
+	output, changed, updates = p.tick()
+	apply(updates)
+	if !changed || output["folder"]["target"].BytesDone != file.Size || receiver.GetBlockCounts("folder")["target"] != 1 {
+		t.Fatal("active replacement was not restored")
+	}
+	p.temporaryIndexSubscribe(fc, nil)
+	_, _, updates = p.tick()
+	apply(updates)
+	if receiver.GetBlockCounts("folder")["target"] != 0 {
+		t.Fatal("empty subscription did not clear peer")
+	}
+}
+
+func TestProgressEmitterInterruptedForget(t *testing.T) {
+	c, cfgCancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+	defer os.Remove(c.ConfigPath())
+	defer cfgCancel()
+	cfg := c.RawCopy()
+	cfg.Options.ProgressUpdateIntervalS = 60
+	cfg.Options.TempIndexMinBlocks = 0
+	p := NewProgressEmitter(c, events.NewLogger())
+	defer p.timer.Stop()
+	p.CommitConfiguration(config.Configuration{}, cfg)
+	p.tick()
+	fc := newFakeConnection(protocol.DeviceID{}, nil)
+	p.temporaryIndexSubscribe(fc, []string{"folder"})
+	file := protocol.FileInfo{Name: "target", Size: protocol.MinBlockSize, Blocks: []protocol.BlockInfo{{Size: protocol.MinBlockSize, Hash: []byte{1}}}}
+	s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	if !s.acceptCopy(file.Blocks[0], pullerNativeOther) {
+		t.Fatal(s.failed())
+	}
+	p.Register(s)
+	_, _, updates := p.tick()
+	receiver := newDeviceDownloadState()
+	for _, update := range updates {
+		receiver.Update(update.folder, update.updates)
+	}
+	p.Deregister(s)
+	_, _, updates = p.tick()
+	if len(updates) != 1 {
+		t.Fatal("missing planned Forget")
+	}
+	p.mut.Lock()
+	p.rememberInterruptedLocked(updates)
+	p.mut.Unlock()
+	p.temporaryIndexUnsubscribe(fc, true)
+	next := newFakeConnection(protocol.DeviceID{}, nil)
+	p.temporaryIndexSubscribe(next, []string{"folder"})
+	_, _, updates = p.tick()
+	for _, update := range updates {
+		if update.conn != next {
+			t.Fatal("stale connection")
+		}
+		receiver.Update(update.folder, update.updates)
+	}
+	if receiver.GetBlockCounts("folder")["target"] != 0 {
+		t.Fatal("interrupted Forget was lost during promotion")
 	}
 }

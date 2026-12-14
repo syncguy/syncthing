@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,6 +32,13 @@ type ProgressEmitter struct {
 	mut                sync.Mutex
 
 	timer *time.Timer
+	wake  chan struct{}
+
+	// Only Serve sends messages; other callers change desired state.
+	sendCancel     context.CancelFunc
+	clearUI        bool
+	resetPeers     map[protocol.DeviceID]bool
+	pendingForgets map[protocol.DeviceID]map[string][]protocol.FileDownloadProgressUpdate
 
 	// Last published UI values. Attempt identity matters even when the
 	// replacement has identical counters and clock timestamps.
@@ -69,6 +77,9 @@ func NewProgressEmitter(cfg config.Wrapper, evLogger events.Logger) *ProgressEmi
 		connections:        make(map[protocol.DeviceID]protocol.Connection),
 		foldersByConns:     make(map[protocol.DeviceID][]string),
 		evLogger:           evLogger,
+		wake:               make(chan struct{}, 1),
+		resetPeers:         make(map[protocol.DeviceID]bool),
+		pendingForgets:     make(map[protocol.DeviceID]map[string][]protocol.FileDownloadProgressUpdate),
 	}
 
 	t.CommitConfiguration(config.Configuration{}, cfg.RawCopy())
@@ -81,6 +92,7 @@ func NewProgressEmitter(cfg config.Wrapper, evLogger events.Logger) *ProgressEmi
 func (t *ProgressEmitter) Serve(ctx context.Context) error {
 	t.cfg.Subscribe(t)
 	defer t.cfg.Unsubscribe(t)
+	defer t.timer.Stop()
 
 	for {
 		select {
@@ -88,24 +100,88 @@ func (t *ProgressEmitter) Serve(ctx context.Context) error {
 			slog.Debug("Progress emitter: stopping")
 			return nil
 		case <-t.timer.C:
-			output, changed, progressUpdates := t.tick()
-			if changed {
-				t.evLogger.Log(events.DownloadProgress, output)
-				l.Debugf("progress emitter: emitting %#v", output)
-			}
+		case <-t.wake:
+		}
 
-			// Do the sending outside of the lock.
-			// If these send block, the whole process of reporting progress to others stops, but that's probably fine.
-			// It's better to stop this component from working under back-pressure than causing other components that
-			// rely on this component to be waiting for locks.
-			//
-			// This might leave remote peers in some funky state where we are unable the fact that we no longer have
-			// something, but there is not much we can do here.
-			for _, update := range progressUpdates {
-				update.send(ctx)
+		t.mut.Lock()
+		batchCtx, cancel := context.WithCancel(ctx)
+		t.sendCancel = cancel
+		output, changed, updates := t.tickLocked()
+		t.mut.Unlock()
+
+		// UI and BEP publication have one owner. An older Append
+		// cannot be sent after the disabling Forget.
+		if changed {
+			t.evLogger.Log(events.DownloadProgress, output)
+			l.Debugf("progress emitter: emitting %#v", output)
+		}
+		for _, update := range updates {
+			if batchCtx.Err() != nil {
+				break
+			}
+			update.send(batchCtx)
+		}
+
+		t.mut.Lock()
+		if batchCtx.Err() != nil {
+			t.rememberInterruptedLocked(updates)
+		} else {
+			for _, update := range updates {
+				select {
+				case <-update.conn.Closed():
+					t.rememberInterruptedLocked([]progressUpdate{update})
+				default:
+				}
+			}
+		}
+		t.sendCancel = nil
+		cancel()
+		t.mut.Unlock()
+	}
+}
+
+func (t *ProgressEmitter) wakeLocked() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (t *ProgressEmitter) interruptLocked() {
+	if t.sendCancel != nil {
+		t.sendCancel()
+	}
+	t.wakeLocked()
+}
+
+func (t *ProgressEmitter) rememberInterruptedLocked(updates []progressUpdate) {
+	for _, update := range updates {
+		id := update.conn.DeviceID()
+		if t.connections[id] == nil && !t.resetPeers[id] {
+			// All connections to this device have closed.
+			continue
+		}
+		t.resetPeers[id] = true
+		for _, file := range update.updates {
+			// Append entries are still in the planned history unless a
+			// later Forget removed them; retain the latter as well.
+			if file.UpdateType == protocol.FileDownloadProgressUpdateTypeForget {
+				t.rememberForgetLocked(id, update.folder, file)
 			}
 		}
 	}
+}
+
+func (t *ProgressEmitter) rememberForgetLocked(id protocol.DeviceID, folder string, file protocol.FileDownloadProgressUpdate) {
+	if t.pendingForgets[id] == nil {
+		t.pendingForgets[id] = make(map[string][]protocol.FileDownloadProgressUpdate)
+	}
+	for _, old := range t.pendingForgets[id][folder] {
+		if old.Name == file.Name && old.Version.Equal(file.Version) {
+			return
+		}
+	}
+	t.pendingForgets[id][folder] = append(t.pendingForgets[id][folder], file)
 }
 
 // tick compares and publishes the exact same snapshot. BEP deltas are
@@ -114,8 +190,20 @@ func (t *ProgressEmitter) Serve(ctx context.Context) error {
 func (t *ProgressEmitter) tick() (map[string]map[string]*PullerProgress, bool, []progressUpdate) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
+	return t.tickLocked()
+}
 
-	snapshots := t.snapshotsLocked()
+func (t *ProgressEmitter) tickLocked() (map[string]map[string]*PullerProgress, bool, []progressUpdate) {
+	var snapshots map[string][]pullerTickSnapshot
+	if !t.disabled && !t.clearUI {
+		snapshots = t.snapshotsLocked()
+	}
+	if t.clearUI {
+		t.clearUI = false
+		if !t.disabled {
+			t.wakeLocked()
+		}
+	}
 	current := make(map[progressKey]progressIdentity)
 	output := make(map[string]map[string]*PullerProgress)
 	changed := false
@@ -139,7 +227,7 @@ func (t *ProgressEmitter) tick() (map[string]map[string]*PullerProgress, bool, [
 	}
 	t.lastUI = current
 	updates := t.computeSnapshotUpdates(snapshots)
-	if len(current) != 0 {
+	if !t.disabled && len(current) != 0 {
 		t.timer.Reset(t.interval)
 	}
 	return output, changed, updates
@@ -164,21 +252,37 @@ func (t *ProgressEmitter) computeProgressUpdates() []progressUpdate {
 func (t *ProgressEmitter) computeSnapshotUpdates(snapshots map[string][]pullerTickSnapshot) []progressUpdate {
 	var progressUpdates []progressUpdate
 	for id, conn := range t.connections {
-		for _, folder := range t.foldersByConns[id] {
-			pullers, ok := snapshots[folder]
-			if !ok {
-				// There's never been any puller registered for this folder yet
-				continue
+		state, ok := t.sentDownloadStates[id]
+		if !ok {
+			state = &sentDownloadState{
+				folderStates: make(map[string]*sentFolderDownloadState),
 			}
-
-			state, ok := t.sentDownloadStates[id]
-			if !ok {
-				state = &sentDownloadState{
-					folderStates: make(map[string]*sentFolderDownloadState),
+			t.sentDownloadStates[id] = state
+		}
+		// Forget before replay, including when an older peer retained
+		// its state across promotion.
+		if t.resetPeers[id] {
+			for _, folder := range state.folders() {
+				for _, file := range state.cleanup(folder) {
+					t.rememberForgetLocked(id, folder, file)
 				}
-				t.sentDownloadStates[id] = state
 			}
+			delete(t.resetPeers, id)
+		}
+		for folder, updates := range t.pendingForgets[id] {
+			progressUpdates = append(progressUpdates, progressUpdate{conn, folder, updates})
+		}
+		delete(t.pendingForgets, id)
 
+		for _, folder := range state.folders() {
+			if !slices.Contains(t.foldersByConns[id], folder) {
+				if updates := state.cleanup(folder); len(updates) > 0 {
+					progressUpdates = append(progressUpdates, progressUpdate{conn, folder, updates})
+				}
+			}
+		}
+		for _, folder := range t.foldersByConns[id] {
+			pullers := snapshots[folder]
 			activePullers := make([]pullerTickSnapshot, 0, len(pullers))
 			for _, puller := range pullers {
 				if puller.folder != folder || puller.file.IsSymlink() || puller.file.IsDirectory() || len(puller.file.Blocks) <= t.minBlocks {
@@ -186,58 +290,11 @@ func (t *ProgressEmitter) computeSnapshotUpdates(snapshots map[string][]pullerTi
 				}
 				activePullers = append(activePullers, puller)
 			}
-
-			// For every new puller that hasn't yet been seen, it will send all the blocks the puller has available
-			// For every existing puller, it will check for new blocks, and send update for the new blocks only
-			// For every puller that we've seen before but is no longer there, we will send a forget message
-			updates := state.update(folder, activePullers)
-
-			if len(updates) > 0 {
-				progressUpdates = append(progressUpdates, progressUpdate{
-					conn:    conn,
-					folder:  folder,
-					updates: updates,
-				})
+			if updates := state.update(folder, activePullers); len(updates) > 0 {
+				progressUpdates = append(progressUpdates, progressUpdate{conn, folder, updates})
 			}
 		}
 	}
-
-	// Clean up sentDownloadStates for devices which we are no longer connected to.
-	for id := range t.sentDownloadStates {
-		_, ok := t.connections[id]
-		if !ok {
-			// Null out outstanding entries for device
-			delete(t.sentDownloadStates, id)
-		}
-	}
-
-	// If a folder was unshared from some device, tell it that all temp files
-	// are now gone.
-	for id, state := range t.sentDownloadStates {
-		// For each of the folders that the state is aware of,
-		// try to match it with a shared folder we've discovered above,
-	nextFolder:
-		for _, folder := range state.folders() {
-			for _, existingFolder := range t.foldersByConns[id] {
-				if existingFolder == folder {
-					continue nextFolder
-				}
-			}
-
-			// If we fail to find that folder, we tell the state to forget about it
-			// and return us a list of updates which would clean up the state
-			// on the remote end.
-			state.cleanup(folder)
-			// updates := state.cleanup(folder)
-			// if len(updates) > 0 {
-			// XXX: Don't send this now, as the only way we've unshared a folder
-			// is by breaking the connection and reconnecting, hence sending
-			// forget messages for some random folder currently makes no sense.
-			// deviceConns[id].DownloadProgress(folder, updates, 0, nil)
-			// }
-		}
-	}
-
 	return progressUpdates
 }
 
@@ -247,24 +304,18 @@ func (t *ProgressEmitter) CommitConfiguration(_, to config.Configuration) bool {
 	defer t.mut.Unlock()
 
 	newInterval := time.Duration(to.Options.ProgressUpdateIntervalS) * time.Second
-	if newInterval > 0 {
-		if t.disabled {
-			t.disabled = false
-			slog.Debug("Progress emitter: enabled")
-		}
-		if t.interval != newInterval {
-			t.interval = newInterval
-			l.Debugln("Progress emitter: updated interval", t.interval)
-		}
-	} else if !t.disabled {
-		t.clearLocked()
-		t.disabled = true
-		slog.Debug("Progress emitter: disabled")
+	disabled := newInterval <= 0
+	if disabled && !t.disabled {
+		t.clearUI = true
+		t.timer.Stop()
 	}
-	t.minBlocks = to.Options.TempIndexMinBlocks
-	if t.interval < time.Second {
-		// can't happen when we're not disabled, but better safe than sorry.
-		t.interval = time.Second
+	if disabled != t.disabled || (!disabled && newInterval != t.interval) || t.minBlocks != to.Options.TempIndexMinBlocks {
+		t.disabled = disabled
+		t.minBlocks = to.Options.TempIndexMinBlocks
+		if !disabled {
+			t.interval = newInterval
+		}
+		t.interruptLocked()
 	}
 
 	return true
@@ -275,11 +326,8 @@ func (t *ProgressEmitter) CommitConfiguration(_, to config.Configuration) bool {
 func (t *ProgressEmitter) Register(s *sharedPullerState) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
-	if t.disabled {
-		return
-	}
 	l.Debugln("progress emitter: registering", s.folder, s.file.Name)
-	if t.emptyLocked() {
+	if !t.disabled && t.emptyLocked() {
 		t.timer.Reset(t.interval)
 	}
 	if _, ok := t.registry[s.folder]; !ok {
@@ -293,13 +341,12 @@ func (t *ProgressEmitter) Deregister(s *sharedPullerState) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	if t.disabled {
-		return
-	}
-
 	l.Debugln("progress emitter: deregistering", s.folder, s.file.Name)
 	if t.registry[s.folder][s.file.Name] == s {
 		delete(t.registry[s.folder], s.file.Name)
+		if len(t.registry[s.folder]) == 0 {
+			delete(t.registry, s.folder)
+		}
 	}
 }
 
@@ -308,6 +355,9 @@ func (t *ProgressEmitter) BytesCompleted(folder string) (bytes int64) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
+	if t.disabled {
+		return 0
+	}
 	for _, s := range t.registry[folder] {
 		bytes += s.Progress().BytesDone
 	}
@@ -345,14 +395,19 @@ func (t *ProgressEmitter) temporaryIndexSubscribe(conn protocol.Connection, fold
 	t.mut.Lock()
 	defer t.mut.Unlock()
 	id := conn.DeviceID()
-	if old, ok := t.connections[id]; !ok || old != conn {
-		delete(t.sentDownloadStates, id)
+	if t.connections[id] == conn && slices.Equal(t.foldersByConns[id], folders) {
+		return
+	}
+	if t.connections[id] != conn && t.sentDownloadStates[id] != nil {
+		t.resetPeers[id] = true
 	}
 	t.connections[id] = conn
-	t.foldersByConns[id] = folders
+	t.foldersByConns[id] = slices.Clone(folders)
+	t.interruptLocked()
 }
 
-func (t *ProgressEmitter) temporaryIndexUnsubscribe(conn protocol.Connection) {
+// Preserve potentially advertised history when other connections remain.
+func (t *ProgressEmitter) temporaryIndexUnsubscribe(conn protocol.Connection, preserve ...bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 	id := conn.DeviceID()
@@ -361,23 +416,23 @@ func (t *ProgressEmitter) temporaryIndexUnsubscribe(conn protocol.Connection) {
 	}
 	delete(t.connections, id)
 	delete(t.foldersByConns, id)
-	delete(t.sentDownloadStates, id)
+	if len(preserve) > 0 && preserve[0] {
+		t.resetPeers[id] = true
+	} else {
+		delete(t.sentDownloadStates, id)
+		delete(t.pendingForgets, id)
+		delete(t.resetPeers, id)
+	}
+	t.interruptLocked()
 }
 
-func (t *ProgressEmitter) clearLocked() {
-	for id, state := range t.sentDownloadStates {
-		conn, ok := t.connections[id]
-		if !ok {
-			continue
-		}
-		for _, folder := range state.folders() {
-			if updates := state.cleanup(folder); len(updates) > 0 {
-				conn.DownloadProgress(context.Background(), &protocol.DownloadProgress{Folder: folder, Updates: updates})
-			}
-		}
-	}
-	t.registry = make(map[string]map[string]*sharedPullerState)
-	t.sentDownloadStates = make(map[protocol.DeviceID]*sentDownloadState)
-	t.connections = make(map[protocol.DeviceID]protocol.Connection)
-	t.foldersByConns = make(map[protocol.DeviceID][]string)
+func (t *ProgressEmitter) temporaryIndexForgetDevice(id protocol.DeviceID) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+	delete(t.connections, id)
+	delete(t.foldersByConns, id)
+	delete(t.sentDownloadStates, id)
+	delete(t.pendingForgets, id)
+	delete(t.resetPeers, id)
+	t.interruptLocked()
 }

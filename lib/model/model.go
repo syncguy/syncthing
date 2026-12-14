@@ -1305,20 +1305,16 @@ func (m *model) ClusterConfig(conn protocol.Connection, cm *protocol.ClusterConf
 		Device: deviceID,
 	})
 
-	if len(tempIndexFolders) > 0 {
-		var connOK bool
-		var conn protocol.Connection
-		m.mut.RLock()
-		if connIDs, connIDOK := m.deviceConnIDs[deviceID]; connIDOK {
-			conn, connOK = m.connections[connIDs[0]]
-		}
-		m.mut.RUnlock()
-		// In case we've got ClusterConfig, and the connection disappeared
-		// from infront of our nose.
-		if connOK {
-			m.progressEmitter.temporaryIndexSubscribe(conn, tempIndexFolders)
+	// An empty subscription must also retire previous announcements.
+	m.mut.RLock()
+	if _, ok := m.getIndexHandlerRLocked(conn); ok && m.connections[conn.ConnectionID()] == conn {
+		if connIDs := m.deviceConnIDs[deviceID]; len(connIDs) > 0 {
+			if primary := m.connections[connIDs[0]]; primary != nil {
+				m.progressEmitter.temporaryIndexSubscribe(primary, tempIndexFolders)
+			}
 		}
 	}
+	m.mut.RUnlock()
 
 	if deviceCfg.Introducer {
 		m.cfg.Modify(func(cfg *config.Configuration) {
@@ -1363,6 +1359,9 @@ func (m *model) ensureIndexHandler(conn protocol.Connection) *indexHandlerRegist
 		slog.Warn("Abandoning old index handler in favour of new connection", deviceID.LogAttr(), slog.String("old", indexHandlerRegistry.conn.ConnectionID()), slog.String("new", connID))
 		m.indexHandlers.RemoveAndWait(deviceID, 0)
 	}
+
+	// The peer ClusterConfig identifies the incoming primary independently of our outgoing one.
+	m.deviceDownloads[deviceID].Reset()
 
 	// Create a new index handler for this device.
 	indexHandlerRegistry = newIndexHandlerRegistry(conn, m.sdb, m.deviceDownloads[deviceID], m.evLogger)
@@ -1896,15 +1895,17 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 	removedIsPrimary := m.promotedConnID[deviceID] == connID
 	remainingConns := without(m.deviceConnIDs[deviceID], connID)
 	var wait <-chan error
+	m.progressEmitter.temporaryIndexUnsubscribe(conn, len(remainingConns) > 0)
+	if idxh, ok := m.indexHandlers.Get(deviceID); ok && idxh.conn.ConnectionID() == connID {
+		m.deviceDownloads[deviceID].Reset()
+		wait = m.indexHandlers.RemoveAndWaitChan(deviceID, 0)
+	}
 	if removedIsPrimary {
-		m.progressEmitter.temporaryIndexUnsubscribe(conn)
-		if idxh, ok := m.indexHandlers.Get(deviceID); ok && idxh.conn.ConnectionID() == connID {
-			wait = m.indexHandlers.RemoveAndWaitChan(deviceID, 0)
-		}
 		m.scheduleConnectionPromotion()
 	}
 	if len(remainingConns) == 0 {
 		// All device connections closed
+		m.progressEmitter.temporaryIndexForgetDevice(deviceID)
 		delete(m.deviceConnIDs, deviceID)
 		delete(m.promotedConnID, deviceID)
 		delete(m.connRequestLimiters, deviceID)
@@ -2423,17 +2424,15 @@ func (m *model) DownloadProgress(conn protocol.Connection, p *protocol.DownloadP
 
 	m.mut.RLock()
 	cfg, ok := m.folderCfgs[p.Folder]
-	m.mut.RUnlock()
-
-	if !ok || !cfg.SharedWith(deviceID) {
+	_, incoming := m.getIndexHandlerRLocked(conn)
+	if !ok || cfg.Paused || !cfg.SharedWith(deviceID) || !incoming || m.connections[conn.ConnectionID()] != conn {
+		m.mut.RUnlock()
 		return nil
 	}
-
-	m.mut.RLock()
 	downloads := m.deviceDownloads[deviceID]
-	m.mut.RUnlock()
 	downloads.Update(p.Folder, p.Updates)
 	state := downloads.GetBlockCounts(p.Folder)
+	m.mut.RUnlock()
 
 	m.evLogger.Log(events.RemoteDownloadProgress, map[string]any{
 		"device": deviceID.String(),

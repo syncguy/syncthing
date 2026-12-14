@@ -110,3 +110,24 @@ func TestDeviceDownloadState(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceDownloadStateReplayAndReset(t *testing.T) {
+	s := newDeviceDownloadState()
+	v := (protocol.Vector{}).Update(1)
+	appendBlocks := func(indexes ...int) {
+		s.Update("folder", []protocol.FileDownloadProgressUpdate{{
+			Name: "target", Version: v, UpdateType: protocol.FileDownloadProgressUpdateTypeAppend,
+			BlockSize: protocol.MinBlockSize, BlockIndexes: indexes,
+		}})
+	}
+	appendBlocks(0, 1)
+	appendBlocks(0, 1, 2, 2)
+	if s.BytesDownloaded("folder") != 3*protocol.MinBlockSize || s.GetBlockCounts("folder")["target"] != 3 {
+		t.Fatal("repeated prefix counted twice")
+	}
+	s.Reset()
+	appendBlocks(2)
+	if s.Has("folder", "target", v, 0) || !s.Has("folder", "target", v, 2) || s.BytesDownloaded("folder") != protocol.MinBlockSize {
+		t.Fatal("previous generation survived reset")
+	}
+}

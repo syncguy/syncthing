@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
@@ -105,6 +107,17 @@ func TestPullDeletionIOFailure(t *testing.T) {
 					}
 					wantDeleted = true
 				}
+				sub := m.evLogger.Subscribe(events.ItemFinished)
+				defer sub.Unsubscribe()
+				checkResult := func(wantSuccess bool) {
+					ev, err := sub.Poll(time.Second)
+					must(t, err)
+					data := ev.Data.(map[string]any)
+					message, _ := data["error"].(*string)
+					if data["action"] != "delete" || data["item"] != name || (message == nil) != wantSuccess {
+						t.Fatalf("incorrect delete event: %v, success=%t", data, wantSuccess)
+					}
+				}
 				f.mtimefs = fault
 				jobs := make(chan dbUpdateJob, 1)
 				scans := make(chan string, 8)
@@ -116,6 +129,7 @@ func TestPullDeletionIOFailure(t *testing.T) {
 					}
 				}
 				runDelete()
+				checkResult(wantDeleted)
 				if (len(jobs) == 1) != wantDeleted {
 					t.Fatalf("incorrect deletion confirmation, jobs=%d wantDeleted=%t", len(jobs), wantDeleted)
 				}
@@ -130,6 +144,7 @@ func TestPullDeletionIOFailure(t *testing.T) {
 						t.Fatal("failed deletion lost file:", err)
 					}
 					runDelete()
+					checkResult(true)
 					if len(jobs) != 1 {
 						t.Fatal("deletion did not converge after fault removed")
 					}

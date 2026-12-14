@@ -11,9 +11,11 @@ import (
 	"errors"
 	"hash/adler32"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
@@ -79,6 +81,8 @@ func TestRollingFinderSourceCloseFailure(t *testing.T) {
 				b.WeakHash = adler32.Checksum(payload[b.Offset : b.Offset+int64(b.Size)])
 			}
 			target.BlocksHash = protocol.BlocksHash(target.Blocks)
+			sub := m.evLogger.Subscribe(events.ItemFinished | events.ItemIndexResult)
+			defer sub.Unsubscribe()
 			in := make(chan copyBlocksState, 1)
 			must(t, f.handleFile(t.Context(), target, in))
 			state := <-in
@@ -92,6 +96,11 @@ func TestRollingFinderSourceCloseFailure(t *testing.T) {
 			coord := newRollingCoordinator(time.Now)
 			grant := &rollingGrant{}
 			coord.active = grant
+			otherIteration := &rollingIteration{coord: coord}
+			t.Cleanup(otherIteration.sealAndWait)
+			other, owner := newRollingTestProducer(t, otherIteration, "other-folder", 0)
+			coord.publish(other)
+			assertRollingMode(t, coord, other, rollingLive)
 			releases := 0
 			reason := ""
 			remaining := f.copyShiftedBlocksWithRelease(t.Context(), state, state.blocks, fault, func() {
@@ -101,9 +110,17 @@ func TestRollingFinderSourceCloseFailure(t *testing.T) {
 				}
 				coord.release(grant)
 			}, func(r string) { reason = r })
-			if fault.closes != 1 || releases != 1 || coord.active != nil || reason != "source_close_error" {
-				t.Fatalf("close=%d release=%d active=%v reason=%s", fault.closes, releases, coord.active, reason)
+			if fault.closes != 1 || releases != 1 || reason != "source_close_error" {
+				t.Fatalf("close=%d release=%d reason=%s", fault.closes, releases, reason)
 			}
+			waitRollingTestGrant(t, owner, 0)
+			coord.mu.Lock()
+			nextGrant := coord.active
+			coord.mu.Unlock()
+			if nextGrant == nil || nextGrant.p != other {
+				t.Fatal("other folder did not acquire released Finder slot")
+			}
+			coord.release(nextGrant)
 			if !errors.Is(state.failed(), injectedClose) || readFailure && !errors.Is(state.failed(), injectedRead) {
 				t.Fatalf("source errors lost: %v", state.failed())
 			}
@@ -127,6 +144,17 @@ func TestRollingFinderSourceCloseFailure(t *testing.T) {
 				t.Fatal("failed Close began installation")
 			}
 			must(t, equalContents(f.Filesystem(), old.Name, oldData))
+			ev, err := sub.Poll(time.Second)
+			must(t, err)
+			data := ev.Data.(map[string]any)
+			message, _ := data["error"].(*string)
+			if ev.Type != events.ItemFinished || data["indexStatus"] != "not_installed" ||
+				data["attemptID"] != state.attemptID || message == nil || !strings.Contains(*message, injectedClose.Error()) {
+				t.Fatalf("false installation success: %v", data)
+			}
+			if _, err := sub.Poll(20 * time.Millisecond); !errors.Is(err, events.ErrTimeout) {
+				t.Fatalf("unexpected successful index receipt: %v", err)
+			}
 		})
 	}
 }

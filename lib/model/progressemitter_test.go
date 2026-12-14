@@ -52,18 +52,17 @@ func expectTimeout(w events.Subscription, t *testing.T) {
 }
 
 func TestProgressEmitter(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	evLogger := events.NewLogger()
 	go evLogger.Serve(ctx)
-	defer cancel()
-
-	w := evLogger.Subscribe(events.DownloadProgress)
 
 	c, cfgCancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
 	defer os.Remove(c.ConfigPath())
 	defer cfgCancel()
 	waiter, err := c.Modify(func(cfg *config.Configuration) {
-		cfg.Options.ProgressUpdateIntervalS = 60 // irrelevant, but must be positive
+		cfg.Options.ProgressUpdateIntervalS = 60
+		cfg.Options.TempIndexMinBlocks = 0
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -71,51 +70,76 @@ func TestProgressEmitter(t *testing.T) {
 	waiter.Wait()
 
 	p := NewProgressEmitter(c, evLogger)
-	go p.Serve(ctx)
-	p.interval = 0
+	defer p.timer.Stop()
+	p.minBlocks = 0
+	fc := newFakeConnection(protocol.DeviceID{}, nil)
+	p.temporaryIndexSubscribe(fc, []string{"folder"})
 
-	expectTimeout(w, t)
-
-	s := sharedPullerState{
-		updated:    time.Now(),
-		copyTotal:  2,
-		copyNeeded: 2,
+	const w = protocol.MinBlockSize
+	file := protocol.FileInfo{
+		Name: "target", Size: w + 17,
+		Blocks: []protocol.BlockInfo{
+			{Size: w, Hash: []byte{1}}, {Offset: w, Size: 17, Hash: []byte{2}},
+		},
 	}
+	s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.bindFileContext(ctx, 1)
 	s.startProducer()
-	p.Register(&s)
-
-	expectEvent(w, t, 1)
-	expectTimeout(w, t)
-
-	s.copyDone(protocol.BlockInfo{})
-
-	expectEvent(w, t, 1)
-	expectTimeout(w, t)
-
-	s.copiedFromOrigin(1)
-
-	expectEvent(w, t, 1)
-	expectTimeout(w, t)
-
-	if !s.reservePull(t.Context()) {
-		t.Fatal("Failed to reserve network ticket")
+	p.Register(s)
+	if output, changed, updates := p.tick(); !changed || len(output) != 1 || len(updates) != 0 {
+		t.Fatalf("register tick: %v %t %v", output, changed, updates)
+	}
+	if !s.acceptCopy(file.Blocks[0], pullerNativeOther) {
+		t.Fatal(s.failed())
+	}
+	ticket, err := s.reserveTicket(ctx, file.Blocks[1])
+	if err != nil || s.releaseProducer() {
+		t.Fatal("reserve:", err)
+	}
+	before, changed, updates := p.tick()
+	if !changed || before["folder"]["target"].BytesDone != w ||
+		before["folder"]["target"].PendingBytes != 17 || len(updates) != 1 ||
+		len(updates[0].updates) != 1 || len(updates[0].updates[0].BlockIndexes) != 1 ||
+		updates[0].updates[0].BlockIndexes[0] != 0 {
+		t.Fatalf("before: %+v changed=%t updates=%v", before["folder"]["target"], changed, updates)
+	}
+	if _, changed, updates := p.tick(); changed || len(updates) != 0 {
+		t.Fatal("unchanged tick published again")
+	}
+	if !s.completeTicket(ctx, ticket, pullResult{ok: true, source: pullerNetwork}) {
+		t.Fatal("last ticket did not elect finisher")
+	}
+	after, changed, updates := p.tick()
+	got := after["folder"]["target"]
+	if !changed || got.BytesDone != file.Size || got.PendingBytes != 0 || got.Pulling != 0 ||
+		got.Phase != "finishing" || len(updates) != 1 || len(updates[0].updates) != 1 ||
+		len(updates[0].updates[0].BlockIndexes) != 1 || updates[0].updates[0].BlockIndexes[0] != 1 {
+		t.Fatalf("after: %+v changed=%t updates=%v", got, changed, updates)
+	}
+	if before["folder"]["target"].BytesDone != w {
+		t.Fatal("published snapshot was mutated")
+	}
+	if _, changed, updates := p.tick(); changed || len(updates) != 0 {
+		t.Fatal("duplicate final tick")
 	}
 
-	expectEvent(w, t, 1)
-	expectTimeout(w, t)
-
-	s.pullDone(protocol.BlockInfo{})
-	if s.releasePull() || !s.releaseProducer() {
-		t.Fatal("Unexpected finisher election")
+	// A replacement connection must receive the full current prefix even
+	// though the UI state has not changed.
+	next := newFakeConnection(protocol.DeviceID{}, nil)
+	p.temporaryIndexSubscribe(next, []string{"folder"})
+	p.temporaryIndexUnsubscribe(fc)
+	if _, changed, updates := p.tick(); changed || len(updates) != 1 ||
+		len(updates[0].updates) != 1 || len(updates[0].updates[0].BlockIndexes) != 2 {
+		t.Fatalf("reconnect: changed=%t updates=%v", changed, updates)
 	}
-
-	expectEvent(w, t, 1)
-	expectTimeout(w, t)
-
-	p.Deregister(&s)
-
-	expectEvent(w, t, 0)
-	expectTimeout(w, t)
+	p.Deregister(s)
+	if output, changed, updates := p.tick(); !changed || len(output) != 0 || len(updates) != 1 ||
+		len(updates[0].updates) != 1 || updates[0].updates[0].UpdateType != protocol.FileDownloadProgressUpdateTypeForget {
+		t.Fatalf("deregister: %v %t %v", output, changed, updates)
+	}
+	if _, changed, updates := p.tick(); changed || len(updates) != 0 {
+		t.Fatal("duplicate forget")
+	}
 }
 
 func TestSendDownloadProgressMessages(t *testing.T) {
@@ -454,11 +478,10 @@ func TestSendDownloadProgressMessages(t *testing.T) {
 
 	sendMsgs(p)
 
-	// See progressemitter.go for explanation why this is commented out.
-	// Search for state.cleanup
-	// expect(-1, state2, protocol.FileDownloadProgressUpdateTypeForget, v1, nil, false)
-	// expect(-1, state4, protocol.FileDownloadProgressUpdateTypeForget, v1, nil, true)
-
+	// The new subscription has no previous history. Advertise the full
+	// current prefix only for the subscribed folder.
+	expect(-1, state1, protocol.FileDownloadProgressUpdateTypeAppend, v1, []int{1, 2, 3, 4, 5}, false)
+	expect(-1, state3, protocol.FileDownloadProgressUpdateTypeAppend, v1, []int{1, 2, 3}, true)
 	expectEmpty()
 
 	// Cleanup when device no longer exists

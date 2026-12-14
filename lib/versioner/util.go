@@ -146,6 +146,10 @@ func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath
 
 // Return the exact archive name on success; recovery must not guess by time.
 func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger) (string, error) {
+	return archiveFileWithPathAt(method, srcFs, dstFs, filePath, tagger, time.Now())
+}
+
+func archiveFileWithPathAt(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger, now time.Time) (string, error) {
 	filePath = osutil.NativeFilename(filePath)
 	info, err := srcFs.Lstat(filePath)
 	if fs.IsNotExist(err) {
@@ -180,12 +184,18 @@ func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, 
 		return "", err
 	}
 
-	now := time.Now()
-
 	ver := tagger(file, now.Format(TimeFormat))
 	dst := filepath.Join(inFolderPath, ver)
 	l.Debugln("archiving", filePath, "moving to", dst)
-	err = osutil.RenameOrCopy(method, srcFs, dstFs, filePath, dst)
+	if ver == file {
+		// Trashcan intentionally retains only the last version.
+		err = osutil.RenameOrCopy(method, srcFs, dstFs, filePath, dst)
+	} else {
+		err = osutil.RenameOrCopyNoReplace(method, srcFs, dstFs, filePath, dst)
+	}
+	if err != nil {
+		return "", err
+	}
 
 	mtime := info.ModTime()
 	// If it's a trashcan versioner type thing, then it does not have version time in the name
@@ -195,10 +205,6 @@ func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, 
 	}
 
 	_ = dstFs.Chtimes(dst, mtime, mtime)
-
-	if err != nil {
-		return "", err
-	}
 	return dst, nil
 }
 

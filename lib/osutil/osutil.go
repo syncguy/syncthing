@@ -8,6 +8,8 @@
 package osutil
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,10 +27,31 @@ var renameLock sync.Mutex
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
 func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) error {
+	return renameOrCopy(method, src, dst, from, to, false)
+}
+
+// RenameOrCopyNoReplace refuses occupied destinations under the same
+// process-wide rename lock as RenameOrCopy. Cross-filesystem copies use
+// exclusive creation. Native rename still requires the ordinary Syncthing
+// single-writer assumption (a foreign writer can race the pathname check).
+func RenameOrCopyNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) error {
+	return renameOrCopy(method, src, dst, from, to, true)
+}
+
+func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, noReplace bool) error {
 	renameLock.Lock()
 	defer renameLock.Unlock()
 
-	return withPreparedTarget(dst, from, to, func() error {
+	prepare := withPreparedTarget
+	if noReplace {
+		if err := requireAbsent(dst, to); err != nil {
+			return err
+		}
+		prepare = func(filesystem fs.Filesystem, _, to string, fn func() error) error {
+			return withWritableTargetDir(filesystem, to, fn)
+		}
+	}
+	return prepare(dst, from, to, func() error {
 		// Optimisation 1
 		if src.Type() == dst.Type() && src.URI() == dst.URI() {
 			return src.Rename(from, to)
@@ -52,6 +75,15 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 		}
 
 		// Everything is sad, do a copy and delete.
+		if noReplace {
+			if err := copyFileNoReplace(method, src, dst, from, to); err != nil {
+				return err
+			}
+			// Retain the complete archive if removing the source fails.
+			return withPreparedTarget(src, from, from, func() error {
+				return src.Remove(from)
+			})
+		}
 		if _, err := dst.Stat(to); !fs.IsNotExist(err) {
 			err := dst.Remove(to)
 			if err != nil {
@@ -83,24 +115,71 @@ func Copy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) er
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
 func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() error) error {
-	// Make sure the destination directory is writeable
+	return withWritableTargetDir(filesystem, to, func() error {
+		// On Windows, make sure the destination file is writeable (or we can't delete it)
+		if build.IsWindows {
+			filesystem.Chmod(to, 0o666)
+			if !strings.EqualFold(from, to) {
+				err := filesystem.Remove(to)
+				if err != nil && !fs.IsNotExist(err) {
+					return err
+				}
+			}
+		}
+		return f()
+	})
+}
+
+func withWritableTargetDir(filesystem fs.Filesystem, to string, f func() error) error {
 	toDir := filepath.Dir(to)
 	if info, err := filesystem.Stat(toDir); err == nil && info.IsDir() && info.Mode()&0o200 == 0 {
 		filesystem.Chmod(toDir, 0o755)
 		defer filesystem.Chmod(toDir, info.Mode())
 	}
-
-	// On Windows, make sure the destination file is writeable (or we can't delete it)
-	if build.IsWindows {
-		filesystem.Chmod(to, 0o666)
-		if !strings.EqualFold(from, to) {
-			err := filesystem.Remove(to)
-			if err != nil && !fs.IsNotExist(err) {
-				return err
-			}
-		}
-	}
 	return f()
+}
+
+func requireAbsent(filesystem fs.Filesystem, name string) error {
+	if _, err := filesystem.Lstat(name); !fs.IsNotExist(err) {
+		if err == nil {
+			err = fs.ErrExist
+		}
+		return fmt.Errorf("destination %s: %w", name, err)
+	}
+	return nil
+}
+
+// Exclusive creation protects pre-existing archives even on the copy
+// fallback. Close both handles before permitting removal of the source.
+func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) (retErr error) {
+	in, err := src.Open(from)
+	if err != nil {
+		return err
+	}
+	defer func() { retErr = errors.Join(retErr, in.Close()) }()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.IsRegular() {
+		return errors.New("non-regular archive source")
+	}
+	out, err := dst.OpenFile(to, fs.OptWriteOnly|fs.OptCreate|fs.OptExclusive, info.Mode()&fs.ModePerm)
+	if err != nil {
+		return err
+	}
+	// The exclusive name belongs to this operation within the process.
+	// On failure never remove an object we did not create.
+	defer func() {
+		retErr = errors.Join(retErr, out.Close())
+		if retErr != nil {
+			retErr = errors.Join(retErr, dst.Remove(to))
+		}
+	}()
+	if err := fs.CopyRange(method, in, out, 0, 0, info.Size()); err != nil {
+		return err
+	}
+	return out.Sync()
 }
 
 // copyFileContents copies the contents of the file named src to the file named

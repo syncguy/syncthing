@@ -13,6 +13,8 @@ on:
       - 'lib/model/deletion_io_test.go'
       - 'lib/model/temporary_sync_close_test.go'
       - 'lib/fs/install_identity*.go'
+      - 'lib/versioner/*.go'
+      - 'lib/osutil/osutil.go'
   workflow_dispatch:
 
 permissions:
@@ -135,6 +137,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
           foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer', 'TestRollingFinderSourceCloseFailure', 'TestPullDeletionIOFailure', 'TestTemporarySyncCloseErrors', 'TestNativeVerifiedWriteAfterSourceMutation')) {
             if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
+          }
+          go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchive(SameSecond|Rollback)$' ./lib/versioner 2>&1 | Tee-Object "$reports/archive.log"
+          if ($LASTEXITCODE -ne 0) { throw "Archive qualification failed" }
+          foreach ($test in @('TestReplacementArchiveSameSecond', 'TestReplacementArchiveRollback')) {
+            if (-not (Select-String -Path "$reports/archive.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
           }
           go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"
           if ($LASTEXITCODE -ne 0) { throw "Repeated ignored-child test failed" }

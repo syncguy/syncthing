@@ -9,6 +9,7 @@ package versioner
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/osutil"
@@ -55,12 +56,16 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 }
 
 func prepareReplacementArchive(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func()) (func(bool) error, error) {
+	return prepareReplacementArchiveAt(method, src, dst, path, tagger, cleanup, time.Now())
+}
+
+func prepareReplacementArchiveAt(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func(), now time.Time) (func(bool) error, error) {
 	path = osutil.NativeFilename(path)
 	original, err := src.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	archived, err := archiveFileWithPath(method, src, dst, path, tagger)
+	archived, err := archiveFileWithPathAt(method, src, dst, path, tagger, now)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +99,7 @@ func prepareReplacementArchive(method fs.CopyRangeMethod, src, dst fs.Filesystem
 		}
 		// Restore from the exact archive. This is best effort; another
 		// process can still race the path check and the move.
-		if err := osutil.RenameOrCopy(method, dst, src, archived, path); err != nil {
+		if err := osutil.RenameOrCopyNoReplace(method, dst, src, archived, path); err != nil {
 			return fmt.Errorf("restoring archive %s: %w", archived, err)
 		}
 		return src.Chtimes(path, original.ModTime(), original.ModTime())

@@ -792,3 +792,90 @@ func TestProgressEmitterBlockedSendDisable(t *testing.T) {
 		t.Fatal("active download was not replayed")
 	}
 }
+
+func TestProgressEmitterIncomingPromotion(t *testing.T) {
+	w, fcfg := newDefaultCfgWrapper(t)
+	m := setupModel(t, w)
+	defer cleanupModel(m)
+	first := addFakeConn(m, device1, fcfg.ID)
+	second := newFakeConnection(device1, m)
+	m.AddConnection(second, protocol.Hello{})
+	must(t, m.ClusterConfig(second, &protocol.ClusterConfig{Secondary: true}))
+
+	m.mut.RLock()
+	receiver := m.deviceDownloads[device1]
+	m.mut.RUnlock()
+	v := (protocol.Vector{}).Update(1)
+	appendBlocks := func(conn protocol.Connection, name string, indexes ...int) {
+		must(t, m.DownloadProgress(conn, &protocol.DownloadProgress{
+			Folder: fcfg.ID,
+			Updates: []protocol.FileDownloadProgressUpdate{{
+				Name: name, Version: v, UpdateType: protocol.FileDownloadProgressUpdateTypeAppend,
+				BlockSize: protocol.MinBlockSize, BlockIndexes: indexes,
+			}},
+		}))
+	}
+	appendBlocks(first, "target", 0, 1)
+	appendBlocks(first, "finished", 0)
+	appendBlocks(second, "target", 3) // secondary cannot publish progress
+	if receiver.GetBlockCounts(fcfg.ID)["target"] != 2 || receiver.Has(fcfg.ID, "target", v, 3) {
+		t.Fatal("secondary progress modified the incoming primary state")
+	}
+
+	first.Close(fmt.Errorf("test primary disconnected"))
+	must(t, m.ClusterConfig(second, &protocol.ClusterConfig{
+		Folders: []protocol.Folder{{
+			ID: fcfg.ID,
+			Devices: []protocol.Device{
+				{ID: myID},
+				{ID: device1},
+			},
+		}},
+	}))
+	m.mut.RLock()
+	same := m.deviceDownloads[device1] == receiver
+	m.mut.RUnlock()
+	if !same {
+		t.Fatal("index handler's download state pointer was replaced")
+	}
+	appendBlocks(second, "target", 2)
+	appendBlocks(second, "target", 2)
+	appendBlocks(first, "target", 0, 1) // late message from former primary
+	counts := receiver.GetBlockCounts(fcfg.ID)
+	if counts["target"] != 1 || counts["finished"] != 0 ||
+		receiver.Has(fcfg.ID, "target", v, 0) || !receiver.Has(fcfg.ID, "target", v, 2) ||
+		receiver.BytesDownloaded(fcfg.ID) != protocol.MinBlockSize {
+		t.Fatalf("incorrect promoted state: %v", counts)
+	}
+}
+
+func TestProgressEmitterOutgoingPromotionGate(t *testing.T) {
+	c, cancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+	defer os.Remove(c.ConfigPath())
+	defer cancel()
+	p := NewProgressEmitter(c, events.NoopLogger)
+	defer p.timer.Stop()
+	fc := newFakeConnection(device1, nil)
+	id := fc.ConnectionID()
+	m := &model{
+		progressEmitter:     p,
+		connections:         map[string]protocol.Connection{id: fc},
+		deviceConnIDs:       map[protocol.DeviceID][]string{device1: {id}},
+		progressFolders:     map[protocol.DeviceID][]string{device1: {"folder"}},
+		progressReadyConnID: make(map[protocol.DeviceID]string),
+	}
+	m.subscribeProgressLocked(device1)
+	if p.connections[device1] != nil {
+		t.Fatal("published before outgoing ClusterConfig handoff")
+	}
+	m.progressReadyConnID[device1] = id
+	m.subscribeProgressLocked(device1)
+	if p.connections[device1] != fc || len(p.foldersByConns[device1]) != 1 {
+		t.Fatal("did not activate after outgoing ClusterConfig handoff")
+	}
+	m.progressFolders[device1] = nil
+	m.subscribeProgressLocked(device1)
+	if len(p.foldersByConns[device1]) != 0 {
+		t.Fatal("empty subscription was discarded")
+	}
+}

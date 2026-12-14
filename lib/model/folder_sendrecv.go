@@ -1134,11 +1134,11 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 	}
 
 	tempName := fs.TempName(target.Name)
-	if _, err = f.mtimefs.Lstat(tempName); !fs.IsNotExist(err) {
-		if err == nil {
-			err = errors.New("rename shortcut would replace existing temporary file")
+	if _, statErr := f.mtimefs.Lstat(tempName); !fs.IsNotExist(statErr) {
+		if statErr == nil {
+			return errors.New("rename shortcut would replace existing temporary file")
 		}
-		return err
+		return statErr
 	}
 	var journalKey string
 	if f.ComputeWeakHashes() {

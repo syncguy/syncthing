@@ -167,8 +167,9 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 		copyNeeded: 1, copyTotal: 1,
 	}
 	s.startProducer()
-	if !s.reservePull(t.Context()) {
-		t.Fatal("Failed to reserve ticket")
+	ticket, err := s.reserveTicket(t.Context(), s.file.Blocks[0])
+	if err != nil {
+		t.Fatal(err)
 	}
 	type opened struct {
 		w   *lockedWriterAt
@@ -198,8 +199,7 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 			t.Fatal("Open did not return")
 		}
 	}
-	s.pullDone(protocol.BlockInfo{})
-	if s.releaseProducer() || !s.releasePull() {
+	if s.releaseProducer() || !s.completeTicket(t.Context(), ticket, s.zeroPullResult(ticket.block)) {
 		t.Fatal("Unexpected finisher election")
 	}
 	if ok, err := s.finalClose(); !ok || err != nil {

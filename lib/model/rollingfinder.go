@@ -247,8 +247,13 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		return blocks
 	}
 	defer func() {
-		if err := fd.Close(); err != nil && stopErr == nil {
-			reason, stopErr = "source_close_error", err
+		if err := fd.Close(); err != nil {
+			// This defer runs before releasing the Finder grant. A source
+			// close failure is fatal to installation, even when every
+			// candidate was already accepted. Preserve a prior read error.
+			stopErr = errors.Join(stopErr, fmt.Errorf("closing rolling source: %w", err))
+			reason = "source_close_error"
+			state.fail(stopErr)
 		}
 	}()
 	stable := func() bool {

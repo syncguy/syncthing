@@ -1012,22 +1012,17 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		err = f.inWritableDir(f.mtimefs.Remove, file.Name)
 	}
 
-	if err == nil || fs.IsNotExist(err) {
-		// It was removed or it doesn't exist to start with
-		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
-		return
+	if err != nil {
+		// Archive/conflict errors can refer to a different path. Never
+		// interpret those errors as proof that the source is absent.
+		if f.versioner != nil && !cur.IsSymlink() || file.InConflictWith(cur) && !cur.IsSymlink() {
+			return
+		}
+		err = f.confirmRemoval(file.Name, err)
 	}
-
-	if _, serr := f.mtimefs.Lstat(file.Name); serr != nil && !fs.IsPermission(serr) {
-		// We get an error just looking at the file, and it's not a permission
-		// problem. Lets assume the error is in fact some variant of "file
-		// does not exist" (possibly expressed as some parent being a file and
-		// not a directory etc) and that the delete is handled.
-		err = nil
+	if err == nil {
 		dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateDeleteFile}
 	}
-
-	slog.Info("Deleted file", f.LogAttr(), file.LogAttr())
 }
 
 // renameFile attempts to rename an existing file to a destination
@@ -2737,27 +2732,49 @@ func (f *sendReceiveFolder) deleteItemOnDisk(item protocol.FileInfo, scanChan ch
 // the directory and removes them if possible or returns an error if it fails
 func (f *sendReceiveFolder) deleteDirOnDisk(dir string, scanChan chan<- string) error {
 	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(dir)); err != nil {
+		if deletionPathAbsent(err) {
+			return nil
+		}
 		return err
 	}
 
 	if err := f.deleteDirOnDiskHandleChildren(dir, scanChan); err != nil {
+		// Only an actual absence of the root can resolve a failed walk.
+		// Preserve policy refusals and errors reading a still-present root.
+		if fs.IsNotExist(err) {
+			return f.confirmRemoval(dir, err)
+		}
 		return err
 	}
 
-	err := f.inWritableDir(f.mtimefs.Remove, dir)
-	if err == nil || fs.IsNotExist(err) {
-		// It was removed or it doesn't exist to start with
-		return nil
-	}
-	if _, serr := f.mtimefs.Lstat(dir); serr != nil && !fs.IsPermission(serr) {
-		// We get an error just looking at the directory, and it's not a
-		// permission problem. Lets assume the error is in fact some variant
-		// of "file does not exist" (possibly expressed as some parent being a
-		// file and not a directory etc) and that the delete is handled.
-		return nil
-	}
+	return f.confirmRemoval(dir, f.inWritableDir(f.mtimefs.Remove, dir))
+}
 
-	return err
+// A structural absence means the indexed path cannot be traversed inside
+// the folder. Permission, device and arbitrary stat errors do not prove it.
+func deletionPathAbsent(err error) bool {
+	var notDir *osutil.NotADirectoryError
+	var symlink *osutil.TraversesSymlinkError
+	return fs.IsNotExist(err) || errors.As(err, &notDir) || errors.As(err, &symlink)
+}
+
+// Resolve a failed ordinary Remove only from positive evidence of absence.
+// Inspect parents first: never follow a substituted symlink out of the folder.
+func (f *sendReceiveFolder) confirmRemoval(name string, removeErr error) error {
+	if removeErr == nil {
+		return nil
+	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(name)); err != nil {
+		if deletionPathAbsent(err) {
+			return nil
+		}
+		return errors.Join(removeErr, err)
+	}
+	_, err := f.mtimefs.Lstat(name)
+	if fs.IsNotExist(err) || fs.IsErrCaseConflict(err) {
+		return nil
+	}
+	return errors.Join(removeErr, err)
 }
 
 func (f *sendReceiveFolder) deleteDirOnDiskHandleChildren(dir string, scanChan chan<- string) error {
@@ -2917,8 +2934,11 @@ func (f *sendReceiveFolder) scanIfItemChanged(name string, stat fs.FileInfo, ite
 // I.e. non-nil error status means "Do not delete!" or "is already deleted".
 func (f *sendReceiveFolder) checkToBeDeleted(file, cur protocol.FileInfo, hasCur bool, scanChan chan<- string) error {
 	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(file.Name)); err != nil {
-		f.sl.Debug("Not deleting item behind symlink on disk, but updating database", slogutil.FilePath(file.Name))
-		return fs.ErrNotExist
+		if deletionPathAbsent(err) {
+			f.sl.Debug("Not deleting item behind non-directory parent, but updating database", slogutil.FilePath(file.Name))
+			return fs.ErrNotExist
+		}
+		return err
 	}
 
 	stat, err := f.mtimefs.Lstat(file.Name)

@@ -128,25 +128,9 @@ jobs:
           New-Item -ItemType Directory -Path $reports -Force | Out-Null
           git rev-parse HEAD | Set-Content "$reports/source.txt"
           go version | Set-Content "$reports/go-version.txt"
-          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier) 2>&1 | Tee-Object "$reports/test.log"
+          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
           if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
           foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier')) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
-          }
-          go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"
-          if ($LASTEXITCODE -ne 0) { throw "Repeated ignored-child test failed" }
-          if (@(Select-String -Path "$reports/ignored-child-repeats.log" -Pattern '^    --- PASS: TestInstallTypeTransitionRecovery/ignored-child ').Count -ne 10) { throw "Missing ten ignored-child PASS results" }
-      - name: Preserve native type transition evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: rc2-d3-types-${{ matrix.os }}-${{ github.sha }}
-          path: ${{ runner.temp }}/d3-types/
-          if-no-files-found: error
-          retention-days: 14
- ./lib/model 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
-          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries')) {
             if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
           }
           go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"

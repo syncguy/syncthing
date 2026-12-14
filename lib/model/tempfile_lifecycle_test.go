@@ -212,3 +212,55 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 		t.Fatal("Closed file reopened")
 	}
 }
+
+type syncCloseFaultFile struct {
+	fs.File
+	syncErr, closeErr error
+	syncs, closes    int
+}
+
+func (f *syncCloseFaultFile) Sync() error {
+	f.syncs++
+	return f.syncErr
+}
+
+func (f *syncCloseFaultFile) Close() error {
+	f.closes++
+	return f.closeErr
+}
+
+func TestTempSyncCloseErrors(t *testing.T) {
+	syncErr := errors.New("injected sync failure")
+	closeErr := errors.New("injected close failure")
+	for _, tc := range []struct {
+		name              string
+		fsync             bool
+		syncErr, closeErr error
+	}{
+		{"success", true, nil, nil},
+		{"sync failure", true, syncErr, nil},
+		{"close failure", true, nil, closeErr},
+		{"both failures", true, syncErr, closeErr},
+		{"sync disabled", false, syncErr, nil},
+		{"close failure without sync", false, syncErr, closeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fd := &syncCloseFaultFile{syncErr: tc.syncErr, closeErr: tc.closeErr}
+			w := &lockedWriterAt{fd: fd}
+			err := w.SyncClose(tc.fsync)
+			wantSync := tc.fsync && tc.syncErr != nil
+			wantClose := tc.closeErr != nil
+			if errors.Is(err, syncErr) != wantSync || errors.Is(err, closeErr) != wantClose ||
+				(err != nil) != (wantSync || wantClose) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantSyncs := 0
+			if tc.fsync {
+				wantSyncs = 1
+			}
+			if fd.syncs != wantSyncs || fd.closes != 1 {
+				t.Fatalf("syncs=%d closes=%d", fd.syncs, fd.closes)
+			}
+		})
+	}
+}

@@ -8,6 +8,7 @@ package model
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -85,7 +86,7 @@ func TestPullDeletionIOFailure(t *testing.T) {
 				case "stat-io":
 					fault.statErr = injected
 				case "stat-permission":
-					fault.statErr = fs.ErrPermission
+					fault.statErr = os.ErrPermission
 				case "remove-notexist-but-present":
 					fault.removeErr = fs.ErrNotExist
 				case "confirmed-absence":
@@ -94,7 +95,7 @@ func TestPullDeletionIOFailure(t *testing.T) {
 				case "parent-io":
 					fault.parentErr = injected
 				case "parent-permission":
-					fault.parentErr = fs.ErrPermission
+					fault.parentErr = os.ErrPermission
 				case "parent-file", "parent-link":
 					must(t, f.mtimefs.Rename(parent, "outside"))
 					if mode == "parent-file" {

@@ -687,10 +687,11 @@ func TestProgressEmitterInterruptedForget(t *testing.T) {
 
 type blockedProgressConnection struct {
 	protocol.Connection
-	receiver *deviceDownloadState
-	entered  chan struct{}
-	messages chan protocol.FileDownloadProgressUpdateType
-	blocked  bool
+	receiver      *deviceDownloadState
+	entered       chan struct{}
+	messages      chan protocol.FileDownloadProgressUpdateType
+	blocked       bool
+	forgetBlocked bool
 }
 
 func (c *blockedProgressConnection) DownloadProgress(ctx context.Context, p *protocol.DownloadProgress) {
@@ -704,6 +705,13 @@ func (c *blockedProgressConnection) DownloadProgress(ctx context.Context, p *pro
 	c.receiver.Update(p.Folder, p.Updates)
 	for _, update := range p.Updates {
 		c.messages <- update.UpdateType
+	}
+	// Force the first disabling Forget to be delivered but still in
+	// flight when the test re-enables progress. Receiving the message
+	// does not establish that Serve has committed its send batch.
+	if !c.forgetBlocked && len(p.Updates) == 1 && p.Updates[0].UpdateType == protocol.FileDownloadProgressUpdateTypeForget {
+		c.forgetBlocked = true
+		<-ctx.Done()
 	}
 }
 
@@ -787,6 +795,9 @@ func TestProgressEmitterBlockedSendDisable(t *testing.T) {
 		t.Fatal("uncertain Append survived disabling Forget")
 	}
 	p.CommitConfiguration(off, cfg)
+	// The first Forget was delivered, but its batch was interrupted.
+	// Conservative replay must Forget again before the new Append.
+	expect(protocol.FileDownloadProgressUpdateTypeForget)
 	expect(protocol.FileDownloadProgressUpdateTypeAppend)
 	if fc.receiver.GetBlockCounts("folder")["target"] != 1 {
 		t.Fatal("active download was not replayed")

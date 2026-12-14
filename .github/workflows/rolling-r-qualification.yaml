@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/rolling-r-qualification.yaml'
       - '.github/scripts/rolling-r-*'
+      - 'lib/model/progressemitter_test.go'
   workflow_dispatch:
 
 permissions:
@@ -128,6 +129,8 @@ jobs:
           for name in RollingQualificationFolderContextCancellation RollingQualificationWriteFailure RollingCoordinatorTimeout RollingCoordinatorReadyCompetitor IndexReceiptReusedAndZeroThroughCommit InstallRecoverySQLiteRestart InstallReplacementRollback PullGenerationAfterCommit; do
             test "$(grep -c "^--- PASS: Test${name} " "$RUNNER_TEMP/r-faults/model.log")" -eq 3
           done
+          go test -p 2 -race -count=50 -v -timeout 5m -run '^TestProgressEmitterBlockedSendDisable$' ./lib/model | tee "$RUNNER_TEMP/r-faults/progress-replay.log"
+          test "$(grep -c '^--- PASS: TestProgressEmitterBlockedSendDisable ' "$RUNNER_TEMP/r-faults/progress-replay.log")" -eq 50
           go test -p 2 -race -count=5 -v -timeout 6m -run '^TestRollingDBSharedUpdateGC$' ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/r-faults/sqlite.log"
           test "$(grep -c '^--- PASS: TestRollingDBSharedUpdateGC ' "$RUNNER_TEMP/r-faults/sqlite.log")" -eq 5
           for marker in 'shared blocklist: 8 concurrent' 'delete/reinsert: collected' 'SQLite integrity_check=ok'; do
@@ -234,6 +237,9 @@ jobs:
           New-Item -ItemType Directory -Force $reports | Out-Null
           git rev-parse HEAD | Tee-Object "$reports/source.txt"
           go version | Tee-Object "$reports/go-version.txt"
+          go test -count=50 -v -timeout=5m -run '^TestProgressEmitterBlockedSendDisable$' ./lib/model 2>&1 | Tee-Object "$reports/progress-replay.log"
+          if ($LASTEXITCODE -ne 0) { throw "Progress replay stress failed" }
+          if (@(Select-String -Path "$reports/progress-replay.log" -Pattern '^--- PASS: TestProgressEmitterBlockedSendDisable ').Count -ne 50) { throw "Incomplete progress replay stress" }
           go test -count=1 -timeout=12m ./lib/fs ./lib/semaphore ./internal/db/sqlite ./lib/model ./lib/versioner 2>&1 | Tee-Object "$reports/tests.log"
           if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
           go run build.go assets

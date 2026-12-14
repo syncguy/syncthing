@@ -1,0 +1,96 @@
+name: RC2 stage 1 - independent D3 regressions
+
+on:
+  push:
+    branches: [rolling-adler32]
+    paths:
+      - '.github/workflows/rc2-d3-regressions.yaml'
+      - '.github/scripts/rc2-d3-*'
+      - 'lib/model/folder*.go'
+      - 'lib/model/install_recovery*.go'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  directory-transition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Build exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/d3-directory"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/d3-directory/source.txt"
+          go version | tee "$RUNNER_TEMP/d3-directory/go-version.txt"
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/d3-syncthing" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/d3-syncthing" | tee "$RUNNER_TEMP/d3-directory/binary-sha256.txt"
+      - name: TestPullDirectoryToFileIntent (no faults, Finder OFF)
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/d3-directory-work" "$RUNNER_TEMP/d3-directory" 2>&1 | tee "$RUNNER_TEMP/d3-directory/test.log"
+          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/d3-directory/test.log"
+      - name: Preserve D3.1 evidence even on FAIL
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rc2-d3-directory-${{ github.sha }}
+          path: ${{ runner.temp }}/d3-directory/
+          if-no-files-found: error
+          retention-days: 14
+
+  forced-rescan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      CGO_ENABLED: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: TestForcedRescanWhileInstallPending (both event orders)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/d3-rescan"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/d3-rescan/source.txt"
+          go version | tee "$RUNNER_TEMP/d3-rescan/go-version.txt"
+          cp .github/scripts/rc2-d3-forced-rescan_test.go lib/model/rc2_d3_forced_rescan_test.go
+          gofmt -w lib/model/rc2_d3_forced_rescan_test.go
+          git diff --exit-code
+          go test -p 2 -race -count=1 -v -timeout 5m -run '^TestForcedRescanWhileInstallPending$' ./lib/model 2>&1 | tee "$RUNNER_TEMP/d3-rescan/test.log"
+          grep -q '^--- PASS: TestForcedRescanWhileInstallPending ' "$RUNNER_TEMP/d3-rescan/test.log"
+      - name: Preserve D3.2 evidence even on FAIL
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rc2-d3-rescan-${{ github.sha }}
+          path: ${{ runner.temp }}/d3-rescan/
+          if-no-files-found: error
+          retention-days: 14

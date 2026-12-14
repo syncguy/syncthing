@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/syncthing/syncthing/lib/ignore"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
+	"github.com/syncthing/syncthing/lib/versioner"
 )
 
 // A and B have the same indexed BlocksHash but the actual A was changed
@@ -163,8 +165,10 @@ func (f *caseRenameCrashFS) Rename(from, to string) error {
 // Use native paths and a reopened SQLite database. Linux exercises the
 // same two-spelling state machine, Windows additionally exercises aliasing.
 func TestPullCaseOnlyRenameRecovery(t *testing.T) {
-	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes"} {
+	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive"} {
 		t.Run(mode, func(t *testing.T) {
+			versioned := strings.HasPrefix(mode, "versioned-")
+			mode := strings.TrimPrefix(mode, "versioned-")
 			m, f := setupSendReceiveFolder(t)
 			t.Cleanup(m.evCancel)
 			cfg := f.FolderConfiguration
@@ -172,6 +176,13 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			cfg.Path = t.TempDir()
 			cfg.IgnorePerms = true
 			cfg.WeakHashMinSizeMiB = 0
+			if versioned {
+				cfg.Versioning.Type = "simple"
+				cfg.Versioning.Params = map[string]string{"keep": "5"}
+				v, err := versioner.New(cfg)
+				must(t, err)
+				f.versioner = v
+			}
 			f.FolderConfiguration = cfg
 			f.ignores = ignore.New(cfg.Filesystem())
 			dbPath := t.TempDir()
@@ -249,6 +260,18 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			if mode == "wrong-bytes" {
 				writeFile(t, f.mtimefs, destination, []byte("bad!"))
 			}
+			if versioned {
+				versions, err := f.versioner.GetVersions()
+				must(t, err)
+				if len(versions[source]) != 1 {
+					t.Fatalf("expected exact archive, got %v", versions)
+				}
+				if mode == "missing-archive" {
+					archiveFS, archiveName, err := versioner.ReplacementArchiveLocation(f.versioner, source, versions[source][0].VersionTime)
+					must(t, err)
+					must(t, archiveFS.Remove(archiveName))
+				}
+			}
 			pending, err := f.hasInstallIntents()
 			must(t, err)
 			if !pending {
@@ -263,7 +286,7 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			f.pendingIndexNotification = nil
 			f.lastNotifiedSequence = 0
 			err = f.reconcileBeforeMutation(t.Context())
-			bad := mode == "wrong-bytes"
+			bad := mode == "wrong-bytes" || mode == "missing-archive"
 			if (err != nil) != bad {
 				t.Fatalf("recovery error=%v, ambiguous=%t", err, bad)
 			}
@@ -273,7 +296,11 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				t.Fatal("wrong intent retention")
 			}
 			if bad {
-				must(t, equalContents(f.mtimefs, destination, []byte("bad!")))
+				want := payload
+				if mode == "wrong-bytes" {
+					want = []byte("bad!")
+				}
+				must(t, equalContents(f.mtimefs, destination, want))
 				return
 			}
 			if mode == "before-move" {

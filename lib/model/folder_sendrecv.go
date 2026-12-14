@@ -144,6 +144,7 @@ type renameIndexReceipt struct {
 	bytes          int64
 	outcomes       map[string]string
 	journalKey     string
+	finishArchive  func(bool) error
 }
 
 var nextFileIndexAttempt atomic.Uint64
@@ -1144,49 +1145,81 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		target = inheritWeakHints(target, cur)
 	}
 	var finishSource func(bool) error
-	defer func() {
-		if finishSource != nil {
-			err = errors.Join(err, finishSource(err == nil))
-		}
-	}()
+	if !strings.EqualFold(source.Name, target.Name) || source.Name == target.Name ||
+		filepath.Dir(source.Name) != filepath.Dir(target.Name) || (ok && !curTarget.IsDeleted()) {
+		return errors.New("unsupported case-only rename basis")
+	}
 
 	if f.versioner != nil {
-		actual := verified
-		err = checkTempSnapshot(f.mtimefs, source.Name, verified)
-		if err == nil {
-			if !actual.IsRegular() || actual.Size() < 0 || actual.Size() != cur.Size {
-				err = errModified
-			} else {
-				err = f.CheckAvailableSpace(uint64(actual.Size())) //nolint:gosec
+		now := time.Now()
+		archiveFS, archiveName, err := versioner.ReplacementArchiveLocation(f.versioner, source.Name, now)
+		if err != nil {
+			return err
+		}
+		if archiveName != osutil.NativeFilename(source.Name) {
+			if _, err := archiveFS.Lstat(archiveName); !fs.IsNotExist(err) {
+				if err == nil {
+					err = fs.ErrExist
+				}
+				return fmt.Errorf("case-only rename archive collision: %w", err)
 			}
 		}
-		if err == nil {
-			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
-			if err == nil {
-				var copied fs.FileInfo
-				copied, err = f.verifyRenameContent(ctx, tempName, target)
-				if err == nil {
-					err = checkTempSnapshot(f.mtimefs, source.Name, verified)
-				}
-				if err == nil {
-					verified = copied
-				}
-			}
-			if err == nil {
-				err = f.inWritableDir(func(name string) error {
-					var archiveErr error
-					finishSource, archiveErr = versioner.ArchiveForReplacement(f.versioner, name)
-					return archiveErr
-				}, source.Name)
-			}
+		sourceID, err := fs.InstallObjectIdentity(f.mtimefs, source.Name, verified)
+		if err != nil {
+			return err
 		}
+		if err := osutil.CopyNoReplace(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName, func(size int64) error {
+			if size != verified.Size() || size != cur.Size {
+				return errModified
+			}
+			return f.checkRenameCopySpace(tempName, size)
+		}); err != nil {
+			return err
+		}
+		copied, err := f.verifyRenameContent(ctx, tempName, target)
+		if err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(f.mtimefs, source.Name, verified); err != nil {
+			return err
+		}
+		id, err := fs.InstallObjectIdentity(f.mtimefs, tempName, copied)
+		if err != nil {
+			return err
+		}
+		journalKey, err = f.persistInstallIntent(installIntent{
+			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName, PreparedID: id,
+			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source,
+				Archive: &installRenameArchive{SourceID: sourceID, Path: archiveName, URI: archiveFS.URI(), Type: archiveFS.Type(), At: now}},
+		})
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(f.mtimefs, source.Name, verified); err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(f.mtimefs, tempName, copied); err != nil {
+			return err
+		}
+		err = f.inWritableDir(func(name string) error {
+			var archiveErr error
+			finishSource, archiveErr = versioner.ArchiveForReplacementAt(f.versioner, name, now)
+			return archiveErr
+		}, source.Name)
+		if err != nil {
+			return err
+		}
+		// Verify the exact archive before publishing the new spelling.
+		if _, err := verifyCaseRenameContent(ctx, f.ID, archiveFS, archiveName, cur); err != nil {
+			return err
+		}
+		verified = copied
 	} else {
 		// A single physical object moves through source, temporary and
 		// target. Retain a durable record before the first move.
-		if !strings.EqualFold(source.Name, target.Name) || source.Name == target.Name ||
-			filepath.Dir(source.Name) != filepath.Dir(target.Name) || (ok && !curTarget.IsDeleted()) {
-			return errors.New("unsupported case-only rename basis")
-		}
 		if err = checkTempSnapshot(f.mtimefs, source.Name, verified); err != nil {
 			return err
 		}
@@ -1221,7 +1254,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 	pair := &renameIndexReceipt{
 		attemptID: attemptID, source: source.Name, target: target.Name,
 		blocks: len(target.Blocks) * (target.BlockSize() / protocol.MinBlockSize),
-		bytes:  target.Size, outcomes: make(map[string]string, 2), journalKey: journalKey,
+		bytes:  target.Size, outcomes: make(map[string]string, 2), journalKey: journalKey, finishArchive: finishSource,
 	}
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
 	if err = f.performFinishWithReceipt(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
@@ -1242,10 +1275,32 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 // the actual object snapshot. The caller must recheck it before moving it.
 // This does not provide exclusion against concurrent external writers.
 func (f *sendReceiveFolder) verifyRenameContent(ctx context.Context, name string, target protocol.FileInfo) (fs.FileInfo, error) {
+	return verifyCaseRenameContent(ctx, f.ID, f.mtimefs, name, target)
+}
+
+func (f *sendReceiveFolder) checkRenameCopySpace(name string, size int64) error {
+	if size < 0 {
+		return errModified
+	}
+	if f.MinDiskFree.BaseValue() <= 0 {
+		return nil
+	}
+	usage, err := f.mtimefs.Usage(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	if uint64(size) > usage.Free || (f.MinDiskFree.Percentage() && usage.Total == 0) {
+		return errors.New("insufficient space for case-only rename copy")
+	}
+	usage.Free -= uint64(size)
+	return config.CheckFreeSpace(f.MinDiskFree, usage)
+}
+
+func verifyCaseRenameContent(ctx context.Context, folderID string, filesystem fs.Filesystem, name string, target protocol.FileInfo) (fs.FileInfo, error) {
 	if len(target.Encrypted) != 0 {
 		return nil, errors.New("cannot verify encrypted rename shortcut as plaintext")
 	}
-	blocks, info, err := scanner.HashTemporaryFile(ctx, f.ID, f.mtimefs, name, target.BlockSize(), nil)
+	blocks, info, err := scanner.HashTemporaryFile(ctx, folderID, filesystem, name, target.BlockSize(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1266,7 +1321,7 @@ func (f *sendReceiveFolder) verifyRenameContent(ctx context.Context, name string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := checkTempSnapshot(f.mtimefs, name, info); err != nil {
+	if err := checkTempSnapshot(filesystem, name, info); err != nil {
 		return nil, err
 	}
 	return info, nil
@@ -2527,6 +2582,12 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 						err = errors.Join(err, clearErr)
 					} else {
 						pair.journalKey = ""
+						if pair.finishArchive != nil {
+							if finishErr := pair.finishArchive(true); finishErr != nil {
+								f.sl.Warn("Finishing rename archive", slogutil.Error(finishErr))
+							}
+							pair.finishArchive = nil
+						}
 					}
 				}
 			}

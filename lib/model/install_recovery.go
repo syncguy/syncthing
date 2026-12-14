@@ -15,12 +15,14 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
+	"github.com/syncthing/syncthing/lib/versioner"
 )
 
 // The existing KV table stores only unresolved regular-file installations.
@@ -37,17 +39,24 @@ type installIntent struct {
 	Rename     *installCaseRename     `json:",omitempty"`
 }
 
-// Recorded before removing a non-regular basis. The identities distinguish
-// the original directory/link, a prepared temporary, and an unrelated item.
-// The durable phase is inferred from their observed locations; neither a
-// pathname nor an absent destination alone is evidence of a completed move.
-// installCaseRename records both index generations for a move of one
-// plaintext physical object, without a versioner.
+// installCaseRename records both index generations and, when applicable,
+// the exact archive location of a verified plaintext source.
 type installCaseRename struct {
 	SourceBasis   protocol.FileInfo
 	SourceDeleted protocol.FileInfo
+	Archive       *installRenameArchive `json:",omitempty"`
 }
 
+type installRenameArchive struct {
+	SourceID string
+	Path     string
+	URI      string
+	Type     fs.FilesystemType
+	At       time.Time
+}
+
+// Recorded before removing a non-regular basis. The identities distinguish
+// the original directory/link, a prepared temporary, and an unrelated item.
 type installTypeTransition struct {
 	BasisID string
 	TempID  string
@@ -261,10 +270,14 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		return err
 	}
 	if old != nil {
-		if final != nil || tmp != nil || srcDone || dstDone {
+		if final != nil || (tmp != nil && r.Archive == nil) || srcDone || dstDone {
 			return errors.New("ambiguous original case-only rename object")
 		}
-		if err := f.checkInstallObject(source, intent.PreparedID); err != nil {
+		sourceID := intent.PreparedID
+		if r.Archive != nil {
+			sourceID = r.Archive.SourceID
+		}
+		if err := f.checkInstallObject(source, sourceID); err != nil {
 			return err
 		}
 		matches, err := f.matchesInstallFile(ctx, r.SourceBasis)
@@ -274,7 +287,27 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		if !matches {
 			return errors.New("case-only rename original content changed")
 		}
+		if tmp != nil {
+			if err := f.checkInstallObject(intent.Temp, intent.PreparedID); err != nil {
+				return err
+			}
+			if err := inWritableDir(f.mtimefs.Remove, f.mtimefs, intent.Temp, f.IgnorePerms); err != nil {
+				return err
+			}
+		}
 		return f.db.DeleteKV(key)
+	}
+	if r.Archive != nil {
+		archiveFS, archivePath, err := versioner.ReplacementArchiveLocation(f.versioner, source, r.Archive.At)
+		if err != nil {
+			return err
+		}
+		if archivePath != r.Archive.Path || archiveFS.URI() != r.Archive.URI || archiveFS.Type() != r.Archive.Type {
+			return errors.New("case-only rename archive location changed")
+		}
+		if _, err := verifyCaseRenameContent(ctx, f.ID, archiveFS, archivePath, r.SourceBasis); err != nil {
+			return fmt.Errorf("case-only rename archive unconfirmed: %w", err)
+		}
 	}
 	if tmp != nil {
 		if final != nil || srcDone || dstDone {

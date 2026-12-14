@@ -22,9 +22,14 @@ import (
 // External versioners keep their existing contract: they provide no receipt
 // and cannot be rolled back automatically.
 func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
+	return ArchiveForReplacementAt(v, path, time.Now())
+}
+
+// ArchiveForReplacementAt uses the same timestamp as a durable archive plan.
+func ArchiveForReplacementAt(v Versioner, path string, now time.Time) (func(bool) error, error) {
 	switch v := v.(type) {
 	case *versionerWithErrorContext:
-		finish, err := ArchiveForReplacement(v.Versioner, path)
+		finish, err := ArchiveForReplacementAt(v.Versioner, path, now)
 		if err != nil || finish == nil {
 			return finish, v.wrapError(err, "prepare replacement")
 		}
@@ -32,17 +37,17 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 			return v.wrapError(finish(installed), "finish replacement")
 		}, nil
 	case simple:
-		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
+		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
 			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
-		}, v.minDiskFree)
+		}, now, v.minDiskFree)
 	case *staggered:
-		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
+		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
 			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
-		}, v.minDiskFree)
+		}, now, v.minDiskFree)
 	case *trashcan:
-		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, func(name, _ string) string {
+		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, func(name, _ string) string {
 			return name
-		}, nil)
+		}, nil, now)
 	default:
 		if err := v.Archive(path); err != nil {
 			return nil, err
@@ -53,6 +58,24 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 			}
 			return nil
 		}, nil
+	}
+}
+
+// ReplacementArchiveLocation identifies the exact archive before any move.
+// External versioners do not expose such a location.
+func ReplacementArchiveLocation(v Versioner, path string, now time.Time) (fs.Filesystem, string, error) {
+	path = osutil.NativeFilename(path)
+	switch v := v.(type) {
+	case *versionerWithErrorContext:
+		return ReplacementArchiveLocation(v.Versioner, path, now)
+	case simple:
+		return v.versionsFs, TagFilename(path, now.Format(TimeFormat)), nil
+	case *staggered:
+		return v.versionsFs, TagFilename(path, now.Format(TimeFormat)), nil
+	case *trashcan:
+		return v.versionsFs, path, nil
+	default:
+		return nil, "", errors.New("versioner does not expose a durable replacement archive")
 	}
 }
 

@@ -103,6 +103,14 @@ func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 	})
 }
 
+// CopyNoReplace creates and synchronizes a new destination without replacing
+// an existing file. It never removes the source.
+func CopyNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, beforeCopy ...func(int64) error) error {
+	return withWritableTargetDir(dst, to, func() error {
+		return copyFileNoReplace(method, src, dst, from, to, beforeCopy...)
+	})
+}
+
 // Copy copies the file content from source to destination.
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.

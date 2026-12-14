@@ -1206,10 +1206,10 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	}
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
 	reused := make([]int, 0, len(file.Blocks))
-	var tempExists bool
+	var tempInfo fs.FileInfo
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
-		blocks, reused, tempExists, err = f.reuseBlocks(ctx, blocks, reused, file, tempName)
+		blocks, reused, tempInfo, err = f.reuseBlocks(ctx, blocks, reused, file, tempName)
 		if err != nil {
 			return fmt.Errorf("checking temporary file: %w", err)
 		}
@@ -1221,7 +1221,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 			if !info.IsRegular() {
 				return errors.New("temporary path is not a regular file")
 			}
-			tempExists = true
+			tempInfo = fs.PhysicalFileInfo(info)
 		} else if !fs.IsNotExist(statErr) {
 			return fmt.Errorf("checking encrypted temporary file: %w", statErr)
 		}
@@ -1240,7 +1240,10 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if tempExists && len(reused) == 0 {
+	if tempInfo != nil && len(reused) == 0 {
+		if err := checkTempSnapshot(f.mtimefs, tempName, tempInfo); err != nil {
+			return err
+		}
 		// Only discard a known existing, successfully inspected temp
 		// without usable blocks. An interrupted or failed inspection
 		// returns above, preserving all previously downloaded data.
@@ -1249,6 +1252,8 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		}
 	}
 
+	s.checkTempObject = true
+	s.tempInitial = tempInfo
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
 		"item":   file.Name,
@@ -1294,7 +1299,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	}
 }
 
-func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int, bool, error) {
+func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int, fs.FileInfo, error) {
 	// Check for an old temporary file which might have some blocks we could
 	// reuse. An absent file is not the same as a failed hash.
 	collectMissing := f.ComputeWeakHashes() && hasMissingWeakHashes(file.Blocks)
@@ -1302,27 +1307,30 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 	if collectMissing {
 		target = file.Blocks
 	}
-	hashTemp := func() ([]protocol.BlockInfo, bool, error) {
+	hashTemp := func() ([]protocol.BlockInfo, fs.FileInfo, error) {
 		return scanner.HashTemporaryFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), target)
 	}
-	tempBlocks, exists, err := hashTemp()
-	if err != nil && !exists {
+	tempBlocks, info, err := hashTemp()
+	if err != nil {
 		var caseErr *fs.CaseConflictError
 		if errors.As(err, &caseErr) {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, false, err
+				return nil, nil, nil, err
 			}
 			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr != nil {
-				return nil, nil, false, rerr
+				return nil, nil, nil, rerr
 			}
-			tempBlocks, exists, err = hashTemp()
+			tempBlocks, info, err = hashTemp()
 		}
 	}
 	if err != nil {
-		return nil, nil, exists, err
+		return nil, nil, nil, err
 	}
-	if !exists {
-		return blocks, reused, false, nil
+	if info == nil {
+		return blocks, reused, nil, nil
+	}
+	if err := checkTempSnapshot(f.mtimefs, tempName, info); err != nil {
+		return nil, nil, nil, err
 	}
 
 	// A reusable position must have the same geometry and strong hash.
@@ -1344,7 +1352,7 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 		}
 	}
 
-	return blocks, reused, true, nil
+	return blocks, reused, info, nil
 }
 
 // blockDiff returns lists of common and missing (to transform src into tgt)
@@ -1491,6 +1499,17 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 	for state := range in {
 		ctx := state.workContext(ctx)
+		// Reused positions must not be advertised before verifying that
+		// the writer still names the object that supplied their hashes.
+		if state.checkTempObject && state.reused > 0 {
+			if _, err := state.tempFile(); err != nil {
+				state.fail(err)
+				if state.releaseProducer() {
+					out <- state.sharedPullerState
+				}
+				continue
+			}
+		}
 		if f.Type != config.FolderTypeReceiveEncrypted {
 			f.model.progressEmitter.Register(state.sharedPullerState)
 		}
@@ -1932,7 +1951,16 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil, nil)
 }
 
-func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error) error {
+func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) error {
+	checkTemp := func(path string) error {
+		if len(tempInfo) == 0 {
+			return nil
+		}
+		return checkTempSnapshot(f.mtimefs, path, tempInfo[0])
+	}
+	if err := checkTemp(tempName); err != nil {
+		return err
+	}
 	// Set the correct permission bits on the new file
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err := f.mtimefs.Chmod(tempName, fs.FileMode(file.Permissions&0o777)); err != nil {
@@ -1957,6 +1985,10 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			if err := beforeInstall(); err != nil {
 				return err
 			}
+		}
+
+		if err := checkTemp(tempName); err != nil {
+			return err
 		}
 
 		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
@@ -1984,10 +2016,16 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 
 	// Replace the original content with the new one. If it didn't work,
 	// leave the temp file in place for reuse.
+	if err := checkTemp(tempName); err != nil {
+		return err
+	}
 	if err := osutil.RenameOrCopy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, tempName, file.Name); err != nil {
 		return fmt.Errorf("replacing file: %w", err)
 	}
 
+	if err := checkTemp(file.Name); err != nil {
+		return err
+	}
 	// Set the correct timestamp on the new file
 	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
 
@@ -2029,7 +2067,11 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 					}
 					return ctx.Err()
 				}
-				err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt, beforeInstall)
+				if state.checkTempObject {
+					err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt, beforeInstall, state.tempFinal)
+				} else {
+					err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt, beforeInstall)
+				}
 				if errors.Is(err, errPullGenerationChanged) {
 					f.SchedulePull()
 				}

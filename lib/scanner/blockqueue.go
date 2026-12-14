@@ -47,16 +47,24 @@ func hashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 // HashTemporaryFile distinguishes an absent path from a failed read of an
 // existing file. Only an open-time not-exist error is treated as absence.
 // The caller must preserve the temporary data on any other failure.
-func HashTemporaryFile(ctx context.Context, folderID string, ffs fs.Filesystem, path string, blockSize int, target []protocol.BlockInfo) ([]protocol.BlockInfo, bool, error) {
+func HashTemporaryFile(ctx context.Context, folderID string, ffs fs.Filesystem, path string, blockSize int, target []protocol.BlockInfo) ([]protocol.BlockInfo, fs.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	fd, err := ffs.Open(path)
 	if fs.IsNotExist(err) {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
+	}
+	before, err := fd.Stat()
+	if err != nil {
+		return nil, nil, errors.Join(err, fd.Close())
+	}
+	before = fs.PhysicalFileInfo(before)
+	if !before.IsRegular() {
+		return nil, nil, errors.Join(errors.New("temporary file is not regular"), fd.Close())
 	}
 	var want func(int) bool
 	if target != nil {
@@ -65,11 +73,31 @@ func HashTemporaryFile(ctx context.Context, folderID string, ffs fs.Filesystem, 
 		}
 	}
 	blocks, err := hashOpenedFile(ctx, folderID, fd, blockSize, nil, 0, want)
+	if err == nil {
+		var total int64
+		for _, block := range blocks {
+			total += int64(block.Size)
+		}
+		if total != before.Size() {
+			err = errors.New("incomplete temporary file read")
+		}
+	}
+	if err == nil {
+		after, statErr := fd.Stat()
+		if statErr != nil {
+			err = statErr
+		} else {
+			after = fs.PhysicalFileInfo(after)
+			if !ffs.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+				err = errors.New("temporary file changed during hashing")
+			}
+		}
+	}
 	err = errors.Join(err, fd.Close(), ctx.Err())
 	if err != nil {
-		return nil, true, err
+		return nil, nil, err
 	}
-	return blocks, true, nil
+	return blocks, before, nil
 }
 
 func hashOpenedFile(ctx context.Context, folderID string, fd fs.File, blockSize int, counter Counter, minSizeMiB int64, want func(int) bool) ([]protocol.BlockInfo, error) {

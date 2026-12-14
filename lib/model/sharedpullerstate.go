@@ -49,6 +49,9 @@ type sharedPullerState struct {
 
 	verifyGeneration bool // check target and basis before installing a rolling-enabled queued file
 	rollingBumped    bool // explicit queue priority, immutable after publication
+	checkTempObject  bool // set for states published by handleFile
+	tempInitial      fs.FileInfo
+	tempFinal        fs.FileInfo // set by the sole finisher before installation
 
 	// Opening may perform slow filesystem operations, never under mut.
 	openOnce sync.Once
@@ -270,6 +273,30 @@ func (s *sharedPullerState) openWriter() {
 	s.fail(err)
 }
 
+// Match an on-disk path against a snapshot from an open descriptor.
+// This is a detection barrier, not a lock against external writes/renames.
+func checkTempSnapshot(ffs fs.Filesystem, path string, expected fs.FileInfo) error {
+	if expected == nil {
+		return errors.New("missing temporary file identity")
+	}
+	current, err := ffs.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !sameTempSnapshot(ffs, expected, current) {
+		return errors.New("temporary file identity or metadata changed")
+	}
+	return nil
+}
+
+func sameTempSnapshot(ffs fs.Filesystem, expected, current fs.FileInfo) bool {
+	expected = fs.PhysicalFileInfo(expected)
+	current = fs.PhysicalFileInfo(current)
+	return expected != nil && current != nil && current.IsRegular() &&
+		ffs.SameFile(expected, current) && expected.Size() == current.Size() &&
+		expected.ModTime().Equal(current.ModTime())
+}
+
 func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	// The permissions to use for the temporary file should be those of the
 	// final file, except we need user read & write at minimum. The
@@ -286,6 +313,11 @@ func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	// Attempt to create the temp file
 	// RDWR because of issue #2994.
 	flags := fs.OptReadWrite
+	if s.checkTempObject && s.reused > 0 {
+		if err := checkTempSnapshot(s.fs, s.tempName, s.tempInitial); err != nil {
+			return nil, fmt.Errorf("checking reused temp before open: %w", err)
+		}
+	}
 	if s.reused == 0 {
 		flags |= fs.OptCreate | fs.OptExclusive
 	} else if !s.ignorePerms {
@@ -306,6 +338,19 @@ func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	fd, err := s.fs.OpenFile(s.tempName, flags, mode)
 	if err != nil {
 		return nil, fmt.Errorf("opening temp file: %w", err)
+	}
+
+	if s.checkTempObject && s.reused > 0 {
+		info, err := fd.Stat()
+		if err == nil && !sameTempSnapshot(s.fs, s.tempInitial, info) {
+			err = errors.New("opened temp differs from hashed file")
+		}
+		if err == nil {
+			err = checkTempSnapshot(s.fs, s.tempName, s.tempInitial)
+		}
+		if err != nil {
+			return nil, errors.Join(err, fd.Close())
+		}
 	}
 
 	// Hide the temporary file
@@ -920,7 +965,35 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 				}
 			}
 		}
+		// Check the actual open descriptor against the path before closing.
+		// A Windows filesystem can update mtime at Close, so refresh it
+		// afterward, but keep the descriptor's physical identity.
+		var opened fs.FileInfo
+		if s.checkTempObject && s.failed() == nil {
+			info, err := writer.fd.Stat()
+			if err == nil {
+				opened = fs.PhysicalFileInfo(info)
+				pathInfo, pathErr := s.fs.Lstat(s.tempName)
+				err = pathErr
+				if err == nil && (!pathInfo.IsRegular() || !s.fs.SameFile(opened, fs.PhysicalFileInfo(pathInfo))) {
+					err = errors.New("temporary path no longer names the writer")
+				}
+			}
+			s.fail(err)
+		}
 		s.fail(writer.SyncClose(s.fsync))
+		if opened != nil && s.failed() == nil {
+			info, err := s.fs.Lstat(s.tempName)
+			if err == nil {
+				info = fs.PhysicalFileInfo(info)
+				if !info.IsRegular() || !s.fs.SameFile(opened, info) || info.Size() != opened.Size() {
+					err = errors.New("temporary file replaced during close")
+				} else {
+					s.tempFinal = info
+				}
+			}
+			s.fail(err)
+		}
 	}
 
 	// Preserve the existing policy of unhiding the temp, even on failure.

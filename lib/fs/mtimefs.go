@@ -179,6 +179,18 @@ func (m mtimeFileInfo) ModTime() time.Time {
 	return m.mtime
 }
 
+// PhysicalFileInfo removes virtual mtime metadata before identity checks.
+// This also restores the underlying FileInfo type expected by SameFile.
+func PhysicalFileInfo(info FileInfo) FileInfo {
+	for {
+		wrapped, ok := info.(mtimeFileInfo)
+		if !ok {
+			return info
+		}
+		info = wrapped.FileInfo
+	}
+}
+
 type mtimeFile struct {
 	File
 

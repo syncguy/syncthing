@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -364,5 +365,99 @@ func TestTempLifecyclePreserveOnHashFailure(t *testing.T) {
 				t.Fatalf("retry close=%t error=%v", ok, err)
 			}
 		})
+	}
+}
+
+func TestTempLifecycleIdentityBeforeWriteAndInstall(t *testing.T) {
+	for _, sparse := range []bool{false, true} {
+		for _, partial := range []bool{false, true} {
+			for _, phase := range []string{"before-write", "before-install", "unchanged"} {
+				name := fmt.Sprintf("%s/sparse=%t/partial=%t", phase, sparse, partial)
+				t.Run(name, func(t *testing.T) {
+					_, f := setupSendReceiveFolder(t)
+					f.DisableSparseFiles = !sparse
+					const w = protocol.MinBlockSize
+					data := bytes.Repeat([]byte{7}, w+17)
+					h0 := sha256.Sum256(data[:w])
+					h1 := sha256.Sum256(data[w:])
+					file := protocol.FileInfo{
+						Name: "image", Size: w + 17, RawBlockSize: w,
+						Blocks: []protocol.BlockInfo{
+							{Size: w, Hash: h0[:]}, {Offset: w, Size: 17, Hash: h1[:]},
+						},
+					}
+					temp := fs.TempName(file.Name)
+					initial := data
+					if partial {
+						initial = data[:w]
+					}
+					writeFile(t, f.mtimefs, temp, initial)
+					in := make(chan copyBlocksState, 1)
+					must(t, f.handleFile(t.Context(), file, in))
+					state := <-in
+					defer state.stopFileContext()
+					replace := func() {
+						info, err := f.mtimefs.Lstat(temp)
+						must(t, err)
+						must(t, f.mtimefs.Rename(temp, "saved"))
+						writeFile(t, f.mtimefs, temp, bytes.Repeat([]byte{9}, int(info.Size())))
+						must(t, f.mtimefs.Chtimes(temp, info.ModTime(), info.ModTime()))
+					}
+					if phase == "before-write" {
+						replace()
+						if writer, err := state.tempFile(); err == nil || writer != nil {
+							t.Fatal("replacement opened for writing")
+						}
+						if !state.releaseProducer() {
+							t.Fatal("missing finisher")
+						}
+						if ok, err := state.finalClose(); !ok || err == nil {
+							t.Fatalf("close=%t error=%v", ok, err)
+						}
+						return
+					}
+					writer, err := state.tempFile()
+					must(t, err)
+					if partial {
+						n, err := writer.WriteAt(data[w:], w)
+						must(t, err)
+						if n != 17 || !state.acceptCopy(file.Blocks[1], pullerNativeOther) {
+							t.Fatal("tail not accepted")
+						}
+					}
+					if !state.releaseProducer() {
+						t.Fatal("missing finisher")
+					}
+					if ok, err := state.finalClose(); !ok || err != nil {
+						t.Fatalf("close=%t error=%v", ok, err)
+					}
+					if phase == "before-install" {
+						replace()
+					}
+					updates := make(chan dbUpdateJob, 1)
+					err = f.performFinishWithReceipt(state.finishedFile(), protocol.FileInfo{}, false, temp, updates, nil, nil, nil, state.tempFinal)
+					if phase == "before-install" {
+						if err == nil || len(updates) != 0 {
+							t.Fatal("replacement published to index")
+						}
+						if _, err := f.mtimefs.Lstat(file.Name); !fs.IsNotExist(err) {
+							t.Fatal("unexpected installed file")
+						}
+						return
+					}
+					must(t, err)
+					if len(updates) != 1 {
+						t.Fatal("missing index job")
+					}
+					fd, err := f.mtimefs.Open(file.Name)
+					must(t, err)
+					got, err := io.ReadAll(fd)
+					must(t, errors.Join(err, fd.Close()))
+					if !bytes.Equal(got, data) {
+						t.Fatal("installed bytes differ")
+					}
+				})
+			}
+		}
 	}
 }

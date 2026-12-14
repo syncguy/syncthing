@@ -132,6 +132,25 @@ func (r *caseFilesystemRegistry) cleaner() {
 
 var globalCaseFilesystemRegistry = caseFilesystemRegistry{caseCaches: make(map[fskey]*caseCache)}
 
+// InvalidateCaseCache discards cached directory spellings for this root.
+// A separate filesystem instance (for example a versioner) may have moved
+// an object without updating the folder runner's case cache. Match the
+// root regardless of options, including virtual mtime and fault wrappers.
+func InvalidateCaseCache(filesystem Filesystem) {
+	registry := &globalCaseFilesystemRegistry
+	registry.mut.RLock()
+	var caches []*caseCache
+	for key, cache := range registry.caseCaches {
+		if key.fstype == filesystem.Type() && key.uri == filesystem.URI() {
+			caches = append(caches, cache)
+		}
+	}
+	registry.mut.RUnlock()
+	for _, cache := range caches {
+		cache.Purge()
+	}
+}
+
 // OptionDetectCaseConflicts ensures that the potentially case-insensitive filesystem
 // behaves like a case-sensitive filesystem. Meaning that it takes into account
 // the real casing of a path and returns ErrCaseConflict if the given path differs

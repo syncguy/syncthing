@@ -1209,6 +1209,9 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 			finishSource, archiveErr = versioner.ArchiveForReplacementAt(f.versioner, name, now)
 			return archiveErr
 		}, source.Name)
+		// The versioner may use a separate case cache or a common-root
+		// filesystem for the move, even when it returns an error.
+		fs.InvalidateCaseCache(f.mtimefs)
 		if err != nil {
 			return err
 		}

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -313,6 +314,11 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				must(t, err)
 			}
 			must(t, equalContents(f.mtimefs, destination, payload))
+			names, err := f.mtimefs.DirNames(".")
+			must(t, err)
+			if !slices.Contains(names, destination) || slices.Contains(names, source) {
+				t.Fatalf("unexpected actual directory spellings: %v", names)
+			}
 			if _, err := f.mtimefs.Lstat(source); !fs.IsNotExist(err) && !fs.IsErrCaseConflict(err) {
 				t.Fatalf("original spelling remains: %v", err)
 			}

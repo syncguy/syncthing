@@ -240,6 +240,9 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		intent.PreparedID == "" || intent.Transition != nil || (intent.HasBasis && !intent.Basis.IsDeleted()) {
 		return errors.New("invalid case-only rename intent")
 	}
+	// A new runner can share the old case cache in this process.
+	// Re-read actual directory spellings before inferring durable phases.
+	fs.InvalidateCaseCache(f.mtimefs)
 	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(source)); err != nil {
 		return err
 	}

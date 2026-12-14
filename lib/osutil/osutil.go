@@ -176,7 +176,23 @@ func copyFileNoReplaceRecorded(method fs.CopyRangeMethod, src, dst fs.Filesystem
 	if err != nil {
 		return err
 	}
-	defer func() { retErr = errors.Join(retErr, in.Close()) }()
+	var out fs.File
+	var opened fs.FileInfo
+	// Close both handles before deciding whether the copy succeeded.
+	// In particular a late source Close failure must not strand a
+	// destination that would block retry of an exclusive copy.
+	defer func() {
+		if out != nil {
+			retErr = errors.Join(retErr, out.Close())
+		}
+		retErr = errors.Join(retErr, in.Close())
+		if retErr != nil && opened != nil {
+			current, err := dst.Lstat(to)
+			if err == nil && dst.SameFile(fs.PhysicalFileInfo(opened), fs.PhysicalFileInfo(current)) {
+				retErr = errors.Join(retErr, dst.Remove(to))
+			}
+		}
+	}()
 	info, err := in.Stat()
 	if err != nil {
 		return err
@@ -191,24 +207,15 @@ func copyFileNoReplaceRecorded(method fs.CopyRangeMethod, src, dst fs.Filesystem
 			return err
 		}
 	}
-	out, err := dst.OpenFile(to, fs.OptWriteOnly|fs.OptCreate|fs.OptExclusive, info.Mode()&fs.ModePerm)
+	out, err = dst.OpenFile(to, fs.OptWriteOnly|fs.OptCreate|fs.OptExclusive, info.Mode()&fs.ModePerm)
 	if err != nil {
 		return err
 	}
 	// Capture the opened object, not just the name. On an ordinary
 	// failure, refuse cleanup if the pathname now identifies another file.
-	opened, statErr := out.Stat()
-	defer func() {
-		retErr = errors.Join(retErr, out.Close())
-		if retErr != nil {
-			current, err := dst.Lstat(to)
-			if err == nil && opened != nil && dst.SameFile(fs.PhysicalFileInfo(opened), fs.PhysicalFileInfo(current)) {
-				retErr = errors.Join(retErr, dst.Remove(to))
-			}
-		}
-	}()
-	if statErr != nil {
-		return statErr
+	opened, err = out.Stat()
+	if err != nil {
+		return err
 	}
 	if created != nil {
 		if err := created(opened); err != nil {

@@ -45,9 +45,9 @@ func expectEvent(w events.Subscription, t *testing.T, size int) {
 }
 
 func expectTimeout(w events.Subscription, t *testing.T) {
-	_, err := w.Poll(timeout)
+	event, err := w.Poll(timeout)
 	if err != events.ErrTimeout {
-		t.Fatal("Unexpected non-Timeout error:", err, "at", caller(1))
+		t.Fatalf("Unexpected event: %#v, error: %v at %s", event, err, caller(1))
 	}
 }
 
@@ -140,6 +140,70 @@ func TestProgressEmitter(t *testing.T) {
 	if _, changed, updates := p.tick(); changed || len(updates) != 0 {
 		t.Fatal("duplicate forget")
 	}
+}
+
+// The deterministic tick test above checks the exact state. This test
+// also exercises the real timer, event logger and Serve delivery path.
+func TestProgressEmitterServe(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	evLogger := events.NewLogger()
+	go evLogger.Serve(ctx)
+	w := evLogger.Subscribe(events.DownloadProgress)
+	c, cfgCancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+	defer os.Remove(c.ConfigPath())
+	defer cfgCancel()
+	waiter, err := c.Modify(func(cfg *config.Configuration) {
+		cfg.Options.ProgressUpdateIntervalS = 60
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiter.Wait()
+	p := NewProgressEmitter(c, evLogger)
+	p.interval = time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.Serve(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		p.timer.Stop()
+	}()
+
+	file := protocol.FileInfo{Name: "target", Size: 17, Blocks: []protocol.BlockInfo{{Size: 17, Hash: []byte{1}}}}
+	s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.bindFileContext(ctx, 1)
+	s.startProducer()
+	ticket, err := s.reserveTicket(ctx, file.Blocks[0])
+	if err != nil || s.releaseProducer() {
+		t.Fatal("reserve:", err)
+	}
+	p.Register(s)
+
+	expect := func(bytes, pending int64, phase string) {
+		t.Helper()
+		event, err := w.Poll(5 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := event.Data.(map[string]map[string]*PullerProgress)["folder"]["target"]
+		if got == nil || got.BytesDone != bytes || got.PendingBytes != pending || got.Phase != phase {
+			t.Fatalf("unexpected progress: %+v", got)
+		}
+	}
+	expect(0, 17, "network")
+	expectTimeout(w, t)
+	if !s.completeTicket(ctx, ticket, pullResult{ok: true, source: pullerNetwork}) {
+		t.Fatal("expected finisher")
+	}
+	expect(17, 0, "finishing")
+	expectTimeout(w, t)
+	p.Deregister(s)
+	expectEvent(w, t, 0)
+	expectTimeout(w, t)
 }
 
 func TestSendDownloadProgressMessages(t *testing.T) {

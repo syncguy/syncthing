@@ -140,13 +140,19 @@ func retrieveVersions(fileSystem fs.Filesystem) (map[string][]FileVersion, error
 type fileTagger func(string, string) string
 
 func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger) error {
+	_, err := archiveFileWithPath(method, srcFs, dstFs, filePath, tagger)
+	return err
+}
+
+// Return the exact archive name on success; recovery must not guess by time.
+func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger) (string, error) {
 	filePath = osutil.NativeFilename(filePath)
 	info, err := srcFs.Lstat(filePath)
 	if fs.IsNotExist(err) {
 		l.Debugln("not archiving nonexistent file", filePath)
-		return nil
+		return "", nil
 	} else if err != nil {
-		return err
+		return "", err
 	}
 	if info.IsSymlink() {
 		panic("bug: attempting to version a symlink")
@@ -158,11 +164,11 @@ func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath
 			slog.Debug("Creating versions dir")
 			err := dstFs.MkdirAll(".", fs.ModePerm)
 			if err != nil {
-				return err
+				return "", err
 			}
 			_ = dstFs.Hide(".")
 		} else {
-			return err
+			return "", err
 		}
 	}
 
@@ -171,7 +177,7 @@ func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath
 	err = dupDirTree(srcFs, dstFs, inFolderPath)
 	if err != nil {
 		l.Debugln("archiving", filePath, err)
-		return err
+		return "", err
 	}
 
 	now := time.Now()
@@ -190,7 +196,10 @@ func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath
 
 	_ = dstFs.Chtimes(dst, mtime, mtime)
 
-	return err
+	if err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 // dupDirTree ensures folderPath exists in dstFs, copying permissions mostly

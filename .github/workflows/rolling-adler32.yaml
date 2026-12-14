@@ -85,16 +85,16 @@ jobs:
           PY
       - name: Test protocol, scanner, SQLite, model and configuration
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
-        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash
+        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs
       - name: Check concurrent puller state
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
-          go test -race -count=1 -timeout=5m -v ./lib/model -run '^Test(HandleFile|ReusedPositions|WeakHashPullerState|WeakHashLocal|RollingFinder|RollingCoordinator|RollingPolicy|AcceptedSourceProgress|ValidateAcceptedBlocks|FinalCloseRejectsDuplicateAcceptedBlock|NetworkTicket|ProgressEmitter|SendDownloadProgressMessages|PullOwnership|FileContextCancellation|PullCtxCancel|PullEmptyBlock|TempLifecycle)' | tee /tmp/rolling-race.txt
+          go test -race -count=1 -timeout=5m -v ./lib/model -run '^Test(InstallReplacement|HandleFile|ReusedPositions|WeakHashPullerState|WeakHashLocal|RollingFinder|RollingCoordinator|RollingPolicy|AcceptedSourceProgress|ValidateAcceptedBlocks|FinalCloseRejectsDuplicateAcceptedBlock|NetworkTicket|ProgressEmitter|SendDownloadProgressMessages|PullOwnership|FileContextCancellation|PullCtxCancel|PullEmptyBlock|TempLifecycle)' | tee /tmp/rolling-race.txt
           grep -q '^--- PASS: TestWeakHashPullerStateConcurrent' /tmp/rolling-race.txt
           grep -q '^--- PASS: TestRollingFinderCopier' /tmp/rolling-race.txt
-          for testname in TestTempLifecycleIdentityBeforeWriteAndInstall TestTempLifecyclePreserveOnHashFailure TestHandleFileRejectsDescriptorsPreservesTemp TestReusedPositionsBeforePublication TestWeakHashLocalAcceptance TestWeakHashLocalZeroAcceptance TestRollingCoordinatorReservedPrefix TestRollingCoordinatorAlreadyReadyCompetitor TestRollingCoordinatorFailedCompetitorClaim TestRollingCoordinatorDeadlineAtClaim TestRollingPolicyP1 TestRollingPolicyFairness TestAcceptedSourceProgress TestValidateAcceptedBlocks TestFinalCloseRejectsDuplicateAcceptedBlock TestNetworkTicketAtomicCompletion TestNetworkTicketRejectsDescriptorAndForeignOwner TestNetworkTicketDuplicateDelivery TestProgressEmitter TestProgressEmitterServe TestSendDownloadProgressMessages TestPullOwnershipFailureWaitsForLastOwner TestFileContextCancellationRetiresReservedTicket TestPullCtxCancel TestPullEmptyBlock TestTempLifecycleConcurrentOpen; do
+          for testname in TestInstallReplacementRollback TestTempLifecycleIdentityBeforeWriteAndInstall TestTempLifecyclePreserveOnHashFailure TestHandleFileRejectsDescriptorsPreservesTemp TestReusedPositionsBeforePublication TestWeakHashLocalAcceptance TestWeakHashLocalZeroAcceptance TestRollingCoordinatorReservedPrefix TestRollingCoordinatorAlreadyReadyCompetitor TestRollingCoordinatorFailedCompetitorClaim TestRollingCoordinatorDeadlineAtClaim TestRollingPolicyP1 TestRollingPolicyFairness TestAcceptedSourceProgress TestValidateAcceptedBlocks TestFinalCloseRejectsDuplicateAcceptedBlock TestNetworkTicketAtomicCompletion TestNetworkTicketRejectsDescriptorAndForeignOwner TestNetworkTicketDuplicateDelivery TestProgressEmitter TestProgressEmitterServe TestSendDownloadProgressMessages TestPullOwnershipFailureWaitsForLastOwner TestFileContextCancellationRetiresReservedTicket TestPullCtxCancel TestPullEmptyBlock TestTempLifecycleConcurrentOpen; do
             grep -q "^--- PASS: ${testname} " /tmp/rolling-race.txt
           done
       - name: Check fake filesystem identity under race detector

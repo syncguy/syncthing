@@ -1008,10 +1008,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 
 // renameFile attempts to rename an existing file to a destination
 // and set the right attributes on it.
-func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) error {
-	// Used in the defer closure below, updated by the function body. Take
-	// care not declare another err.
-	var err error
+func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
@@ -1106,17 +1103,48 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	}
 
 	tempName := fs.TempName(target.Name)
+	if _, err = f.mtimefs.Lstat(tempName); !fs.IsNotExist(err) {
+		if err == nil {
+			err = errors.New("rename shortcut would replace existing temporary file")
+		}
+		return err
+	}
+	var finishSource func(bool) error
+	defer func() {
+		if finishSource != nil {
+			err = errors.Join(err, finishSource(err == nil))
+		}
+	}()
 
 	if f.versioner != nil {
 		err = f.CheckAvailableSpace(uint64(source.Size)) //nolint:gosec
 		if err == nil {
 			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
 			if err == nil {
-				err = f.inWritableDir(f.versioner.Archive, source.Name)
+				err = f.inWritableDir(func(name string) error {
+					var archiveErr error
+					finishSource, archiveErr = versioner.ArchiveForReplacement(f.versioner, name)
+					return archiveErr
+				}, source.Name)
 			}
 		}
 	} else {
-		err = osutil.RenameOrCopy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
+		var original fs.FileInfo
+		original, err = f.mtimefs.Lstat(source.Name)
+		if err == nil {
+			err = f.renameForInstallation(source.Name, tempName, nil)
+		}
+		if err == nil {
+			finishSource = func(installed bool) error {
+				if installed {
+					return nil
+				}
+				if err := checkTempSnapshot(f.mtimefs, tempName, original); err != nil {
+					return fmt.Errorf("rename shortcut recovery: %w", err)
+				}
+				return f.renameForInstallation(tempName, source.Name, nil)
+			}
+		}
 	}
 	if err != nil {
 		return err
@@ -1951,7 +1979,7 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil, nil)
 }
 
-func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) error {
+func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) (retErr error) {
 	checkTemp := func(path string) error {
 		if len(tempInfo) == 0 {
 			return nil
@@ -1973,6 +2001,14 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		return fmt.Errorf("setting metadata: %w", err)
 	}
 
+	var existing fs.FileInfo
+	var finishOld func(bool) error
+	var installed bool
+	defer func() {
+		if finishOld != nil {
+			retErr = errors.Join(retErr, finishOld(installed))
+		}
+	}()
 	if stat, err := f.mtimefs.Lstat(file.Name); err == nil {
 		// There is an old file or directory already in place. We need to
 		// handle that.
@@ -1991,20 +2027,27 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			return err
 		}
 
-		if !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile) {
-			// The new file has been changed in conflict with the existing one. We
-			// should file it away as a conflict instead of just removing or
-			// archiving.
-			// Directories and symlinks aren't checked for conflicts.
-
+		conflict := !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile)
+		switch {
+		case conflict && !isConflict(curFile.Name) && f.MaxConflicts != 0:
+			finishOld, err = f.stageConflictForReplacement(curFile.Name, file.ModifiedBy.String(), scanChan)
+		case !conflict && !curFile.IsDirectory() && !curFile.IsSymlink() && f.versioner != nil:
 			err = f.inWritableDir(func(name string) error {
-				return f.moveForConflict(name, file.ModifiedBy.String(), scanChan)
+				var archiveErr error
+				finishOld, archiveErr = versioner.ArchiveForReplacement(f.versioner, name)
+				return archiveErr
 			}, curFile.Name)
-		} else {
+		case stat.IsRegular():
+			// Rename over the old regular file, without removing it first.
+			// This also covers a conflict with retention disabled.
+			existing = fs.PhysicalFileInfo(stat)
+		default:
+			// Preserve the existing policy for non-file items. Recovery
+			// of directory/symlink transitions is handled separately.
 			err = f.deleteItemOnDisk(curFile, scanChan)
 		}
 		if err != nil {
-			return fmt.Errorf("moving for conflict: %w", err)
+			return fmt.Errorf("preparing old item for replacement: %w", err)
 		}
 	} else if !fs.IsNotExist(err) {
 		return fmt.Errorf("checking existing file: %w", err)
@@ -2019,15 +2062,18 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	if err := checkTemp(tempName); err != nil {
 		return err
 	}
-	if err := osutil.RenameOrCopy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, tempName, file.Name); err != nil {
+	if err := f.renameForInstallation(tempName, file.Name, existing); err != nil {
 		return fmt.Errorf("replacing file: %w", err)
 	}
 
 	if err := checkTemp(file.Name); err != nil {
-		return err
+		return fmt.Errorf("file installed but identity unconfirmed: %w", err)
 	}
-	// Set the correct timestamp on the new file
-	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
+	installed = true
+	// A failed metadata update is a partial installation, not a success.
+	if err := f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()); err != nil {
+		return fmt.Errorf("file installed but timestamp update failed: %w", err)
+	}
 
 	// Record the updated file in the index.
 	if receipt != nil {
@@ -2036,6 +2082,84 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	}
 	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleFile, receipt: receipt}
 	return nil
+}
+
+// renameForInstallation is a same-filesystem move. Do not use
+// RenameOrCopy here: on Windows its target preparation removes the old file.
+func (f *sendReceiveFolder) renameForInstallation(from, to string, existing fs.FileInfo) (retErr error) {
+	if existing == nil {
+		if _, err := f.mtimefs.Lstat(to); !fs.IsNotExist(err) {
+			if err != nil {
+				return err
+			}
+			return errors.New("installation destination appeared")
+		}
+	} else {
+		if err := checkTempSnapshot(f.mtimefs, to, existing); err != nil {
+			return err
+		}
+		if build.IsWindows && existing.Mode()&0o200 == 0 {
+			mode := existing.Mode() & fs.ModePerm
+			if err := f.mtimefs.Chmod(to, mode|0o200); err != nil {
+				return err
+			}
+			defer func() {
+				if retErr != nil && checkTempSnapshot(f.mtimefs, to, existing) == nil {
+					retErr = errors.Join(retErr, f.mtimefs.Chmod(to, mode))
+				}
+			}()
+		}
+	}
+	return f.inWritableDir(func(name string) error {
+		return f.mtimefs.Rename(from, name)
+	}, to)
+}
+
+// Retain a conflict until installation completes. If installation fails,
+// restore the old name only if no new item has appeared there.
+func (f *sendReceiveFolder) stageConflictForReplacement(name, lastModBy string, scanChan chan<- string) (func(bool) error, error) {
+	conflict := conflictName(name, lastModBy)
+	if _, err := f.mtimefs.Lstat(conflict); !fs.IsNotExist(err) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("conflict destination already exists")
+	}
+	before, err := f.mtimefs.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.inWritableDir(func(string) error {
+		return f.mtimefs.Rename(name, conflict)
+	}, name); err != nil {
+		return nil, err
+	}
+	return func(installed bool) error {
+		if !installed {
+			if err := checkTempSnapshot(f.mtimefs, conflict, before); err != nil {
+				return err
+			}
+			return f.renameForInstallation(conflict, name, nil)
+		}
+		metricFolderConflictsTotal.WithLabelValues(f.ID).Inc()
+		if f.MaxConflicts > -1 {
+			matches := existingConflicts(name, f.mtimefs)
+			if len(matches) > f.MaxConflicts {
+				slices.SortFunc(matches, func(a, b string) int {
+					return strings.Compare(b, a)
+				})
+				for _, match := range matches[f.MaxConflicts:] {
+					if err := f.mtimefs.Remove(match); err != nil {
+						f.sl.Debug("Failed to remove extra conflict copy", slogutil.Error(err))
+					}
+				}
+			}
+		}
+		if scanChan != nil {
+			scanChan <- conflict
+		}
+		return nil
+	}, nil
 }
 
 func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *sharedPullerState, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {

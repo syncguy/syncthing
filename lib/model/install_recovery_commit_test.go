@@ -24,10 +24,10 @@ import (
 
 type installCommitFaultDB struct {
 	db.DB
-	mode string
-	fault error
-	updates int
-	failures int
+	mode      string
+	fault     error
+	updates   int
+	failures  int
 	committed bool
 }
 

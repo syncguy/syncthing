@@ -449,21 +449,34 @@ angular.module('syncthing.core')
         // Use byte-exact source accounting when advertised by the receiver.
         // Older receivers still expose only block counts.
         function progressView(s) {
+            s = s || {};
+            function valid(n) {
+                return Number.isSafeInteger(n) && n >= 0;
+            }
             function count(n) {
-                return typeof n === 'number' && isFinite(n) && n >= 0 ? n : 0;
+                return typeof n === 'number' && isFinite(n) && n >= 0 ? Math.floor(Math.min(n, Number.MAX_SAFE_INTEGER)) : 0;
             }
             var total = count(s.bytesTotal);
             var done = Math.min(total, count(s.bytesDone));
             var sources = s.sourcesV1;
             var keys = ['temp', 'nativeOrigin', 'nativeOther', 'zero', 'finderSame', 'finderShifted', 'network'];
-            var exact = !!sources && keys.every(function (key) {
-                return sources[key] && typeof sources[key].bytes === 'number' &&
-                    isFinite(sources[key].bytes) && sources[key].bytes >= 0;
-            });
+            var blockKeys = ['total', 'reused', 'copiedFromOrigin', 'copiedFromElsewhere', 'pulled', 'pulling', 'copiedFromOriginShifted'];
+            var blockValid = blockKeys.every(function (key) { return valid(s[key]); });
+            var exact = !!sources && blockValid && valid(s.bytesTotal) && valid(s.bytesDone) &&
+                valid(s.pendingBytes) && s.bytesDone <= s.bytesTotal && s.pendingBytes <= s.bytesTotal - s.bytesDone &&
+                keys.every(function (key) {
+                    return sources[key] && valid(sources[key].bytes) && valid(sources[key].blocks);
+                });
             if (exact) {
-                exact = keys.reduce(function (sum, key) {
-                    return sum + sources[key].bytes;
-                }, 0) === done;
+                var sumBytes = keys.reduce(function (sum, key) { return sum + sources[key].bytes; }, 0);
+                var sumBlocks = keys.reduce(function (sum, key) { return sum + sources[key].blocks; }, 0);
+                var originBlocks = sources.nativeOrigin.blocks + sources.zero.blocks + sources.finderSame.blocks + sources.finderShifted.blocks;
+                exact = Number.isSafeInteger(sumBytes) && Number.isSafeInteger(sumBlocks) &&
+                    sumBytes === s.bytesDone && sumBlocks <= s.total &&
+                    s.reused === sources.temp.blocks && s.copiedFromOrigin === originBlocks &&
+                    s.copiedFromElsewhere === sources.nativeOther.blocks && s.pulled === sources.network.blocks &&
+                    s.copiedFromOriginShifted === sources.finderShifted.blocks &&
+                    s.pulling <= s.total - sumBlocks;
             }
             var denominator = exact ? total : count(s.total);
             var remaining = denominator;
@@ -482,10 +495,13 @@ angular.module('syncthing.core')
                 bytesTotal: total,
                 bytesDone: done,
                 shiftedBytes: exact ? sources.finderShifted.bytes : null,
-                exactSources: exact
+                networkBytes: exact ? sources.network.bytes : null,
+                exactSources: exact,
+                invalidSources: !!sources && !exact
             };
             p.copiedFromOriginShifted = denominator > 0 ?
                 Math.min(p.copiedFromOrigin, 100 * count(exact ? sources.finderShifted.bytes : s.copiedFromOriginShifted) / denominator) : 0;
+            p.donePercent = Math.min(100, p.reused + p.copiedFromOrigin + p.copiedFromElsewhere + p.pulled);
             return p;
         }
 

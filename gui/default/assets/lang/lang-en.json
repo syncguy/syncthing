@@ -1,4 +1,5 @@
 {
+    "Progress": "Progress",
     "A device with that ID is already added.": "A device with that ID is already added.",
     "A negative number of days doesn't make sense.": "A negative number of days doesn't make sense.",
     "A new major version may not be compatible with previous versions.": "A new major version may not be compatible with previous versions.",
@@ -55,6 +56,7 @@
     "Bugs": "Bugs",
     "Calculate Adler-32 signatures for new or changed files when scanning.": "Calculate Adler-32 signatures for new or changed files when scanning.",
     "By block count": "By block count",
+    "Incomplete progress data": "Incomplete progress data",
     "Cancel": "Cancel",
     "Cannot be enabled when the folder type is \"{%foldertype%}\".": "Cannot be enabled when the folder type is \"{{foldertype}}\".",
     "Changelog": "Changelog",

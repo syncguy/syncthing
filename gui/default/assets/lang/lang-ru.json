@@ -1,4 +1,5 @@
 {
+    "Progress": "Готовность",
     "A device with that ID is already added.": "Устройство с таким ID уже добавлено.",
     "A negative number of days doesn't make sense.": "Число дней не может быть отрицательным.",
     "A new major version may not be compatible with previous versions.": "Новое обновление основной версии может быть несовместимо с предыдущими версиями.",
@@ -55,6 +56,7 @@
     "Bugs": "Ошибки",
     "Calculate Adler-32 signatures for new or changed files when scanning.": "Вычислять сигнатуры Adler-32 при сканировании новых или изменённых файлов.",
     "By block count": "По числу блоков",
+    "Incomplete progress data": "Неполные данные о ходе синхронизации",
     "Cancel": "Отмена",
     "Cannot be enabled when the folder type is \"{%foldertype%}\".": "Не может быть включено для папок с типом «{{foldertype}}».",
     "Changelog": "Журнал изменений",

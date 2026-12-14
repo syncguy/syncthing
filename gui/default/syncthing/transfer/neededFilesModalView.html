@@ -39,17 +39,22 @@
         <!-- Size/Progress -->
         <td class="col-xs-4">
           <div ng-if="f.type == 'progress' && f.action == 'sync' && progress[neededFolder] && progress[neededFolder][f.name]">
-            <div class="progress" role="progressbar" tabindex="0" aria-valuemin="0" aria-valuemax="100"
-                 ng-attr-aria-valuenow="{{progress[neededFolder][f.name].bytesTotal > 0 ? 100 * progress[neededFolder][f.name].bytesDone / progress[neededFolder][f.name].bytesTotal : 0}}"
-                 ng-attr-aria-label="{{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:1}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}" tooltip data-trigger="hover focus click" data-original-title="{{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:1}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}">
-              <div class="progress-bar progress-bar-success" ng-style="{'width': progress[neededFolder][f.name].reused + '%'}"></div>
-              <div class="progress-bar" ng-style="{'width': progress[neededFolder][f.name].copiedFromOrigin + '%'}"></div>
-              <div class="progress-bar progress-bar-info" ng-style="{'width': progress[neededFolder][f.name].copiedFromElsewhere + '%'}"></div>
-              <div class="progress-bar progress-bar-warning" ng-style="{'width': progress[neededFolder][f.name].pulled + '%'}"></div>
-              <div class="progress-bar progress-bar-danger" ng-style="{'width': progress[neededFolder][f.name].pulling + '%'}"></div>
-              <span class="show frontal">
-                {{progress[neededFolder][f.name].bytesDone | binary}}B / {{progress[neededFolder][f.name].bytesTotal | binary}}B
-              </span>
+            <div ng-init="rhTip = false" ng-mouseenter="rhTip = true" ng-mouseleave="rhTip = false">
+              <div class="progress" role="progressbar" tabindex="0" aria-valuemin="0" aria-valuemax="100"
+                   ng-focus="rhTip = true" ng-blur="rhTip = false" ng-click="rhTip = true" ng-keydown="$event.keyCode === 27 && (rhTip = false)"
+                   ng-attr-aria-valuenow="{{progress[neededFolder][f.name].donePercent}}"
+                   ng-attr-aria-valuetext="{{'Progress' | translate}}: {{progress[neededFolder][f.name].donePercent | number:2}}%; {{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}; {{'Downloaded' | translate}}: {{progress[neededFolder][f.name].exactSources ? ((progress[neededFolder][f.name].networkBytes | binary) + 'B') : ((progress[neededFolder][f.name].pulled | number:2) + '% (' + ('By block count' | translate) + ')')}}{{progress[neededFolder][f.name].invalidSources ? '; ' + ('Incomplete progress data' | translate) : ''}}"
+                   ng-attr-aria-describedby="rh-progress-{{$id}}">
+                <div class="progress-bar progress-bar-success" ng-style="{'width': progress[neededFolder][f.name].reused.toFixed(6) + '%'}"></div>
+                <div class="progress-bar" ng-style="{'width': progress[neededFolder][f.name].copiedFromOrigin.toFixed(6) + '%'}"></div>
+                <div class="progress-bar progress-bar-info" ng-style="{'width': progress[neededFolder][f.name].copiedFromElsewhere.toFixed(6) + '%'}"></div>
+                <div class="progress-bar progress-bar-warning" ng-style="{'width': progress[neededFolder][f.name].pulled.toFixed(6) + '%'}"></div>
+                <div class="progress-bar progress-bar-danger" ng-style="{'width': progress[neededFolder][f.name].pulling.toFixed(6) + '%'}"></div>
+                <span class="show frontal">
+                  <span ng-if="!progress[neededFolder][f.name].exactSources">≈ </span>{{progress[neededFolder][f.name].bytesDone | binary}}B / {{progress[neededFolder][f.name].bytesTotal | binary}}B
+                </span>
+              </div>
+              <div ng-attr-id="rh-progress-{{$id}}" class="small-data" ng-show="rhTip" role="tooltip">{{'Progress' | translate}}: {{progress[neededFolder][f.name].donePercent | number:2}}%; {{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}; {{'Downloaded' | translate}}: {{progress[neededFolder][f.name].exactSources ? ((progress[neededFolder][f.name].networkBytes | binary) + 'B') : ((progress[neededFolder][f.name].pulled | number:2) + '% (' + ('By block count' | translate) + ')')}}{{progress[neededFolder][f.name].invalidSources ? '; ' + ('Incomplete progress data' | translate) : ''}}</div>
             </div>
           </div>
           <div ng-if="f.type != 'progress' || f.action != 'sync' || !progress[neededFolder] || !progress[neededFolder][f.name]" class="text-right small-data">

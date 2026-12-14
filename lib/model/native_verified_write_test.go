@@ -121,7 +121,7 @@ func TestEncryptedRevertFailedRemoveKeepsIndex(t *testing.T) {
 	writeFile(t, f.mtimefs, name, payload)
 	file := protocol.FileInfo{
 		Name: name, Size: int64(len(payload)), RawBlockSize: protocol.MinBlockSize,
-		Blocks: []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
+		Blocks:     []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
 		LocalFlags: protocol.FlagLocalReceiveOnly,
 	}
 	must(t, f.db.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{file}))

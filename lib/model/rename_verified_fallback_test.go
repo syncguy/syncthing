@@ -100,3 +100,43 @@ func TestPullRenameVerifiedFallback(t *testing.T) {
 	}
 	must(t, equalContents(f.mtimefs, destination, expected))
 }
+
+// The old case-only shortcut trusted the index even when the actual
+// source had changed without a detectable size or timestamp change.
+func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	const source, destination = "old-image", "OLD-IMAGE"
+	expected, modified := []byte("old!"), []byte("bad!")
+	writeFile(t, f.mtimefs, source, expected)
+	must(t, f.scanSubdirs(t.Context(), nil))
+	basis, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+	must(t, err)
+	if !ok || len(basis.Blocks) == 0 {
+		t.Fatal("missing indexed source")
+	}
+	info, err := f.mtimefs.Lstat(source)
+	must(t, err)
+	writeFile(t, f.mtimefs, source, modified)
+	must(t, f.mtimefs.Chtimes(source, info.ModTime(), info.ModTime()))
+
+	deleted := basis
+	deleted.Version = basis.Version.Copy()
+	deleted.SetDeleted(device1.Short())
+	target := basis
+	target.Name = destination
+	target.Version = basis.Version.Copy().Update(device1.Short())
+	jobs := make(chan dbUpdateJob, 4)
+	scans := make(chan string, 32)
+	err = f.renameFile(basis, deleted, target, jobs, scans)
+	if err == nil {
+		t.Fatal("case-only rename accepted source bytes that do not match SHA-256")
+	}
+	must(t, equalContents(f.mtimefs, source, modified))
+	if _, err := f.mtimefs.Lstat(destination); !fs.IsNotExist(err) && !fs.IsErrCaseConflict(err) {
+		t.Fatalf("unexpected destination after rejected rename: %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Fatal("rejected rename submitted index jobs")
+	}
+}

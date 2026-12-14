@@ -112,7 +112,7 @@ jobs:
           go test -race -count=10 -timeout=5m -v ./lib/model -run '^TestRollingFinder(CancelsOnFileFailure|AlreadyFailed)$' | tee /tmp/rolling-cancel.txt
           test "$(grep -c '^--- PASS: TestRollingFinderCancelsOnFileFailure ' /tmp/rolling-cancel.txt)" -eq 10
           test "$(grep -c '^--- PASS: TestRollingFinderAlreadyFailed ' /tmp/rolling-cancel.txt)" -eq 10
-- name: Bounded native memory comparison and progress baseline
+      - name: Bounded native memory comparison and progress baseline
         shell: bash
         timeout-minutes: 8
         run: |
@@ -152,4 +152,3 @@ jobs:
           run_bench native-before "$RUNNER_TEMP/rh-baseline.test" "$baseline_dir/lib/model" '^BenchmarkRHNativeMiss$' 6
           run_bench native-after "$RUNNER_TEMP/rh-current.test" "$PWD/lib/model" '^BenchmarkRHNativeMiss$' 6
           run_bench progress "$RUNNER_TEMP/rh-current.test" "$PWD/lib/model" '^BenchmarkRHProgressTick$' 54
-

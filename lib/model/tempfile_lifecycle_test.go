@@ -216,7 +216,7 @@ func TestTempLifecycleConcurrentOpen(t *testing.T) {
 type syncCloseFaultFile struct {
 	fs.File
 	syncErr, closeErr error
-	syncs, closes    int
+	syncs, closes     int
 }
 
 func (f *syncCloseFaultFile) Sync() error {

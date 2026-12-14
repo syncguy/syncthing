@@ -9,6 +9,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -272,7 +273,7 @@ func TestCopierFinder(t *testing.T) {
 	}
 	finish.fail(errors.New("test retires unsent network work"))
 	for _, p := range pulls {
-		finishPullTicket(p.sharedPullerState, finisherChan)
+		finishPullTicket(t.Context(), p, finisherChan, pullResult{})
 	}
 	select {
 	case got := <-finisherChan:
@@ -407,10 +408,10 @@ func TestDeregisterOnFailInCopy(t *testing.T) {
 	// Fail the state, then retire every synthetic network ticket. The
 	// finisher cannot be notified until the producer and all tickets exit.
 	toPull.sharedPullerState.fail(os.ErrNotExist)
-	finishPullTicket(toPull.sharedPullerState, finisherBufferChan)
+	finishPullTicket(t.Context(), toPull, finisherBufferChan, pullResult{})
 	drainWg.Go(func() {
 		for p := range pullChan {
-			finishPullTicket(p.sharedPullerState, finisherBufferChan)
+			finishPullTicket(t.Context(), p, finisherBufferChan, pullResult{})
 		}
 	})
 
@@ -935,12 +936,14 @@ func TestPullCtxCancel(t *testing.T) {
 
 	emptyState := func() pullBlockState {
 		block := protocol.BlockInfo{Size: 42}
-		s := newSharedPullerState(protocol.FileInfo{}, nil, f.folderID, "", []protocol.BlockInfo{block}, nil, false, false, protocol.FileInfo{}, false, false)
+		file := protocol.FileInfo{Size: 42, Blocks: []protocol.BlockInfo{block}}
+		s := newSharedPullerState(file, nil, f.folderID, "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
 		s.startProducer()
-		if !s.reservePull(context.Background()) || s.releaseProducer() {
+		ticket, err := s.reserveTicket(context.Background(), block)
+		if err != nil || s.releaseProducer() {
 			panic("test failed to reserve network ticket")
 		}
-		return pullBlockState{sharedPullerState: s, block: block}
+		return pullBlockState{sharedPullerState: s, block: block, ticket: ticket}
 	}
 
 	cancel()
@@ -1009,24 +1012,29 @@ func TestPullEmptyBlock(t *testing.T) {
 			}
 			tempName := fs.TempName(file.Name)
 
-			// Pre-fill the temp file with non-zero data so that a missing
-			// overwrite would be detectable.
+			// For the reuse case the second, distinct position is already
+			// present; the first must be overwritten with zeros.
 			if tc.preFillTempFile {
-				writeFile(t, f.Filesystem(), tempName, bytes.Repeat([]byte{0xff}, blockSize))
+				file.Size = 2 * blockSize
+				hash := sha256.Sum256(bytes.Repeat([]byte{0xff}, blockSize))
+				file.Blocks = append(file.Blocks, protocol.BlockInfo{Offset: blockSize, Size: blockSize, Hash: hash[:]})
+				writeFile(t, f.Filesystem(), tempName, bytes.Repeat([]byte{0xff}, 2*blockSize))
 			}
 
 			state := pullBlockState{
-				sharedPullerState: newSharedPullerState(file, f.Filesystem(), f.folderID, tempName, file.Blocks, tc.reused, false, false, protocol.FileInfo{}, !tc.disableSparse, false),
+				sharedPullerState: newSharedPullerState(file, f.Filesystem(), f.folderID, tempName, file.Blocks[:1], tc.reused, false, false, protocol.FileInfo{}, !tc.disableSparse, false),
 				block:             emptyBlock,
 			}
 
 			s := state.sharedPullerState
 			s.startProducer()
-			if !s.reservePull(t.Context()) || s.releaseProducer() {
-				t.Fatal("Failed to reserve network ticket")
+			ticket, err := s.reserveTicket(t.Context(), state.block)
+			if err != nil || s.releaseProducer() {
+				t.Fatal("Failed to reserve network ticket:", err)
 			}
-			f.pullBlock(t.Context(), state)
-			if !s.releasePull() {
+			state.ticket = ticket
+			result := f.pullBlock(t.Context(), state)
+			if !s.completeTicket(t.Context(), ticket, result) {
 				t.Fatal("Last ticket did not elect finisher")
 			}
 			if err := s.failed(); err != nil {
@@ -1040,10 +1048,13 @@ func TestPullEmptyBlock(t *testing.T) {
 			data, err := io.ReadAll(fd)
 			must(t, err)
 
-			if len(data) != blockSize {
-				t.Fatalf("temp file too short: got %d bytes, want at least %d", len(data), emptyBlock.Offset+int64(blockSize))
+			if len(data) != int(file.Size) {
+				t.Fatalf("temp file length: got %d bytes, want %d", len(data), file.Size)
 			}
-			for i, b := range data {
+			if p := s.Progress(); p.SourcesV1.Zero.Bytes != blockSize || p.SourcesV1.Network.Bytes != 0 || p.Pulled != 0 {
+				t.Fatalf("local zero incorrectly counted: %+v", p)
+			}
+			for i, b := range data[:blockSize] {
 				if b != 0 {
 					t.Fatalf("byte %d: got %#x, want 0", i, b)
 				}

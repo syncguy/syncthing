@@ -82,6 +82,7 @@ type folder struct {
 
 	indexNotificationMut     sync.Mutex
 	pendingIndexNotification []string // one committed batch awaiting a sequence notification
+	lastNotifiedSequence     int64    // in-process folder index wakeup watermark
 
 	watchCancel      context.CancelFunc
 	watchChan        chan []string
@@ -1468,6 +1469,8 @@ func (f *folder) retryIndexNotificationLocked() error {
 	return nil
 }
 
+// Caller holds indexNotificationMut. This is a wakeup for the folder's
+// monotonically increasing local index, not a durable per-file receipt.
 func (f *folder) publishIndexNotification(filenames []string, seq int64) {
 	f.evLogger.Log(events.LocalIndexUpdated, map[string]any{
 		"folder":    f.ID,
@@ -1476,6 +1479,28 @@ func (f *folder) publishIndexNotification(filenames []string, seq int64) {
 		"sequence":  seq,
 		"version":   seq, // legacy for sequence
 	})
+	f.lastNotifiedSequence = max(f.lastNotifiedSequence, seq)
+}
+
+// A committed intent may have survived a failed DeleteKV or notification.
+// Do not emit another index wakeup for a sequence already published by
+// this runner. After a restart the watermark is deliberately lost:
+// replaying a wakeup is safe, rewriting the file version is not.
+func (f *folder) notifyRecoveredIndex(local protocol.FileInfo) error {
+	f.indexNotificationMut.Lock()
+	defer f.indexNotificationMut.Unlock()
+	if err := f.retryIndexNotificationLocked(); err != nil {
+		return err
+	}
+	if local.Sequence > 0 && local.Sequence <= f.lastNotifiedSequence {
+		return nil
+	}
+	seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+	if err != nil {
+		return err
+	}
+	f.publishIndexNotification([]string{local.Name}, seq)
+	return nil
 }
 
 func (f *folder) emitDiskChangeEvents(fs []protocol.FileInfo, typeOfEvent events.EventType) {

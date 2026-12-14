@@ -2449,7 +2449,10 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 					}
 				}
 			}
-			if committed && receipt != nil && receipt.journalKey != "" {
+			// Keep the durable intent until the committed index has also
+			// been announced. A restart can then replay the wakeup even
+			// if GetDeviceSequence failed in the original process.
+			if committed && status == "committed" && receipt != nil && receipt.journalKey != "" {
 				if clearErr := f.db.DeleteKV(receipt.journalKey); clearErr != nil {
 					fail(clearErr)
 					err = errors.Join(err, clearErr)

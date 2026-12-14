@@ -144,11 +144,9 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 	if ok && sameInstallGeneration(local, target) {
 		// Update may have committed even though the caller saw an error.
 		// Publish the existing sequence, never write the version a second time.
-		seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
-		if err != nil {
+		if err := f.notifyRecoveredIndex(local); err != nil {
 			return err
 		}
-		f.publishIndexNotification([]string{target.Name}, seq)
 		return f.db.DeleteKV(key)
 	}
 	if ok != intent.HasBasis || (ok && !sameInstallGeneration(local, intent.Basis)) {

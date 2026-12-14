@@ -195,14 +195,15 @@ func (w *lockedWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
 func (w *lockedWriterAt) SyncClose(fsync bool) error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
+	var syncErr error
 	if fsync {
 		if err := w.fd.Sync(); err != nil {
-			// Sync() is nice if it works but not worth failing the
-			// operation over if it fails.
-			l.Debugf("fsync failed: %v", err)
+			syncErr = fmt.Errorf("sync temporary file: %w", err)
 		}
 	}
-	return w.fd.Close()
+	// Always close the descriptor, including after a failed Sync.
+	// Preserve both errors when the requested durability barrier fails.
+	return errors.Join(syncErr, w.fd.Close())
 }
 
 // tempFile returns the fd for the temporary file, reusing an open fd

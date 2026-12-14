@@ -102,14 +102,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          go test -race -count=1 -timeout=5m -v ./lib/protocol -run '^TestRequestCancellationRetiresAwaiting        if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          go test -race -count=10 -timeout=5m -v ./lib/model -run '^TestRollingFinder(CancelsOnFileFailure|AlreadyFailed)$' | tee /tmp/rolling-cancel.txt
-          test "$(grep -c '^--- PASS: TestRollingFinderCancelsOnFileFailure ' /tmp/rolling-cancel.txt)" -eq 10
-          test "$(grep -c '^--- PASS: TestRollingFinderAlreadyFailed ' /tmp/rolling-cancel.txt)" -eq 10
- | tee /tmp/rolling-protocol-race.txt
+          go test -race -count=1 -timeout=5m -v ./lib/protocol -run '^TestRequestCancellationRetiresAwaiting$' | tee /tmp/rolling-protocol-race.txt
           grep -q '^--- PASS: TestRequestCancellationRetiresAwaiting ' /tmp/rolling-protocol-race.txt
       - name: Regression - cancel rolling scan on file failure
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}

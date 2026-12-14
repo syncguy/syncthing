@@ -509,30 +509,38 @@ nextFile:
 			continue
 		}
 
+		// A matching deleted source is a potential block supplier, not
+		// permission to move unverified bytes or commit two paths without
+		// a journal. Keep it through this iteration; if the target fails,
+		// the next iteration will protect it again. Once the ordinary
+		// installation is committed, the target is no longer needed and
+		// the remaining deletion can proceed independently.
+		if len(fi.BlocksHash) > 0 {
+			for _, candidate := range buckets[string(fi.BlocksHash)] {
+				if _, ok := fileDeletions[candidate.Name]; !ok {
+					continue
+				}
+				desired := fileDeletions[candidate.Name]
+				delete(fileDeletions, candidate.Name)
+				// Keep the existing case-only handling temporarily, only
+				// when both spellings refer to the same physical name.
+				// This branch requires its own journal qualification.
+				if strings.EqualFold(candidate.Name, fi.Name) {
+					var caseErr *fs.CaseConflictError
+					if _, err := f.mtimefs.Lstat(fi.Name); errors.As(err, &caseErr) && caseErr.Real == candidate.Name {
+						if err := f.renameFile(candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
+							f.newPullError(fileName, err)
+						}
+						f.queue.Done(fileName)
+						continue nextFile
+					}
+				}
+			}
+		}
+
 		if !f.checkParent(fi.Name, scanChan) {
 			f.queue.Done(fileName)
 			continue
-		}
-
-		// Check our list of files to be removed for a match, in which case
-		// we can just do a rename instead.
-		key := string(fi.BlocksHash)
-		for candidate, ok := popCandidate(buckets, key); ok; candidate, ok = popCandidate(buckets, key) {
-			// candidate is our current state of the file, where as the
-			// desired state with the delete bit set is in the deletion
-			// map.
-			desired := fileDeletions[candidate.Name]
-			if err := f.renameFile(candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
-				f.sl.DebugContext(ctx, "Rename shortcut failed", slogutil.FilePath(fi.Name), slogutil.Error(err))
-				// Failed to rename, try next one.
-				continue
-			}
-
-			// Remove the pending deletion (as we performed it by renaming)
-			delete(fileDeletions, candidate.Name)
-
-			f.queue.Done(fileName)
-			continue nextFile
 		}
 
 		// Verify there is some availability for the file before we start
@@ -559,16 +567,6 @@ nextFile:
 	}
 
 	return fileDeletions, dirDeletions, nil
-}
-
-func popCandidate(buckets map[string][]protocol.FileInfo, key string) (protocol.FileInfo, bool) {
-	cands := buckets[key]
-	if len(cands) == 0 {
-		return protocol.FileInfo{}, false
-	}
-
-	buckets[key] = cands[1:]
-	return cands[0], true
 }
 
 func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions map[string]protocol.FileInfo, dirDeletions []protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {

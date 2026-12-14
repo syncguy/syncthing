@@ -11,6 +11,7 @@ on:
       - 'lib/model/install_type_transition_test.go'
       - 'lib/model/rollingfinder*.go'
       - 'lib/model/deletion_io_test.go'
+      - 'lib/model/rename_verified_fallback_test.go'
       - 'lib/model/temporary_sync_close_test.go'
       - 'lib/fs/install_identity*.go'
       - 'lib/versioner/*.go'
@@ -133,9 +134,9 @@ jobs:
           New-Item -ItemType Directory -Path $reports -Force | Out-Null
           git rev-parse HEAD | Set-Content "$reports/source.txt"
           go version | Set-Content "$reports/go-version.txt"
-          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier|TestInstallRecoveryRescanNewTicket|TestInstallRecoveryRescanRetryTimer|TestRollingFinderSourceCloseFailure|TestPullDeletionIOFailure|TestTemporarySyncCloseErrors|TestNativeVerifiedWriteAfterSourceMutation)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
+          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier|TestInstallRecoveryRescanNewTicket|TestInstallRecoveryRescanRetryTimer|TestRollingFinderSourceCloseFailure|TestPullDeletionIOFailure|TestTemporarySyncCloseErrors|TestNativeVerifiedWriteAfterSourceMutation|TestPullRenameVerifiedFallback)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
           if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
-          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer', 'TestRollingFinderSourceCloseFailure', 'TestPullDeletionIOFailure', 'TestTemporarySyncCloseErrors', 'TestNativeVerifiedWriteAfterSourceMutation')) {
+          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer', 'TestRollingFinderSourceCloseFailure', 'TestPullDeletionIOFailure', 'TestTemporarySyncCloseErrors', 'TestNativeVerifiedWriteAfterSourceMutation', 'TestPullRenameVerifiedFallback')) {
             if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
           }
           go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchive(SameSecond|Rollback|CopyReserve)$' ./lib/versioner 2>&1 | Tee-Object "$reports/archive.log"

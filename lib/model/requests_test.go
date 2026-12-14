@@ -751,7 +751,7 @@ func TestRequestRemoteRenameConflict(t *testing.T) {
 	tfs := fcfg.Filesystem()
 	defer cleanupModel(m)
 
-	recv := make(chan int)
+	recv := make(chan int, 16)
 	fc.setIndexFn(func(_ context.Context, folder string, fs []protocol.FileInfo) error {
 		recv <- len(fs)
 		return nil
@@ -811,6 +811,24 @@ func TestRequestRemoteRenameConflict(t *testing.T) {
 	case <-recv:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out")
+	}
+
+	// Ordinary verified installation and source deletion can now be
+	// published in separate iterations. Wait for both disk outcomes.
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, err := tfs.Lstat(a); fs.IsNotExist(err) {
+			break
+		}
+		select {
+		case <-recv:
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatal("rename source deletion did not converge")
+		}
 	}
 
 	// Check outcome

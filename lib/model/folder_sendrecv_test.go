@@ -91,11 +91,17 @@ func setupFile(filename string, blockNumbers []int) protocol.FileInfo {
 	existingBlocks := make([]protocol.BlockInfo, len(blockNumbers))
 	for i := range blockNumbers {
 		existingBlocks[i] = blocks[blockNumbers[i]]
+		// Each fixture entry represents a full block, including the
+		// zero-filled block at index zero in the hash table.
+		existingBlocks[i].Size = protocol.MinBlockSize
+		existingBlocks[i].Offset = int64(i) * protocol.MinBlockSize
 	}
 
 	return protocol.FileInfo{
-		Name:   filename,
-		Blocks: existingBlocks,
+		Name:         filename,
+		Size:         int64(len(existingBlocks)) * protocol.MinBlockSize,
+		RawBlockSize: protocol.MinBlockSize,
+		Blocks:       existingBlocks,
 	}
 }
 
@@ -143,12 +149,15 @@ func TestHandleFile(t *testing.T) {
 	existingFile := setupFile("filex", existingBlocks)
 	requiredFile := existingFile
 	requiredFile.Blocks = blocks[1:]
+	requiredFile.Size = int64(len(requiredFile.Blocks)) * protocol.MinBlockSize
 
 	_, f := setupSendReceiveFolder(t, existingFile)
 
 	copyChan := make(chan copyBlocksState, 1)
 
-	f.handleFile(t.Context(), requiredFile, copyChan)
+	if err := f.handleFile(t.Context(), requiredFile, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	// Receive the results
 	toCopy := <-copyChan
@@ -171,6 +180,22 @@ func TestHandleFile(t *testing.T) {
 	}
 }
 
+// An inconsistent target must be rejected before work reaches the copier.
+func TestHandleFileRejectsInvalidGeometry(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	file := setupFile("invalid", []int{1, 2})
+	file.Size = 0
+	copyChan := make(chan copyBlocksState, 1)
+	if err := f.handleFile(t.Context(), file, copyChan); err == nil {
+		t.Fatal("accepted inconsistent file size")
+	}
+	select {
+	case <-copyChan:
+		t.Fatal("invalid file was published to copier")
+	default:
+	}
+}
+
 func TestHandleFileWithTemp(t *testing.T) {
 	// After diff between required and existing we should:
 	// Copy: 2, 5, 8
@@ -184,6 +209,7 @@ func TestHandleFileWithTemp(t *testing.T) {
 	existingFile := setupFile("file", existingBlocks)
 	requiredFile := existingFile
 	requiredFile.Blocks = blocks[1:]
+	requiredFile.Size = int64(len(requiredFile.Blocks)) * protocol.MinBlockSize
 
 	_, f := setupSendReceiveFolder(t, existingFile)
 
@@ -193,7 +219,9 @@ func TestHandleFileWithTemp(t *testing.T) {
 
 	copyChan := make(chan copyBlocksState, 1)
 
-	f.handleFile(t.Context(), requiredFile, copyChan)
+	if err := f.handleFile(t.Context(), requiredFile, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	// Receive the results
 	toCopy := <-copyChan
@@ -232,6 +260,7 @@ func TestCopierFinder(t *testing.T) {
 	existingFile.Size = 1
 	requiredFile := existingFile
 	requiredFile.Blocks = blocks[1:]
+	requiredFile.Size = int64(len(requiredFile.Blocks)) * protocol.MinBlockSize
 	requiredFile.Name = "file2"
 
 	_, f := setupSendReceiveFolder(t, existingFile)
@@ -248,7 +277,9 @@ func TestCopierFinder(t *testing.T) {
 	closeCopy := sync.OnceFunc(func() { close(copyChan) })
 	defer closeCopy()
 
-	f.handleFile(t.Context(), requiredFile, copyChan)
+	if err := f.handleFile(t.Context(), requiredFile, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	timeout := time.After(10 * time.Second)
 	pulls := make([]pullBlockState, 4)
@@ -394,7 +425,9 @@ func TestDeregisterOnFailInCopy(t *testing.T) {
 		close(finisherChan)
 	}()
 
-	f.handleFile(t.Context(), file, copyChan)
+	if err := f.handleFile(t.Context(), file, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	// Receive a block at puller, to indicate that at least a single copier
 	// loop has been performed.
@@ -502,7 +535,9 @@ func TestDeregisterOnFailInPull(t *testing.T) {
 		close(finisherChan)
 	}()
 
-	f.handleFile(t.Context(), file, copyChan)
+	if err := f.handleFile(t.Context(), file, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	// Receive at finisher, we should error out as puller has nowhere to pull
 	// from.
@@ -760,7 +795,9 @@ func TestCopyOwner(t *testing.T) {
 		close(finisherChan)
 	}()
 
-	f.handleFile(t.Context(), file, copierChan)
+	if err := f.handleFile(t.Context(), file, copierChan); err != nil {
+		t.Fatal(err)
+	}
 	<-dbUpdateChan
 
 	info, err = f.mtimefs.Lstat("foo/bar/baz")
@@ -1226,7 +1263,9 @@ func TestPullTempFileCaseConflict(t *testing.T) {
 		fd.Close()
 	}
 
-	f.handleFile(t.Context(), file, copyChan)
+	if err := f.handleFile(t.Context(), file, copyChan); err != nil {
+		t.Fatal(err)
+	}
 
 	cs := <-copyChan
 	if _, err := cs.tempFile(); err != nil {

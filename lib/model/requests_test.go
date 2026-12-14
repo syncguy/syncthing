@@ -1327,6 +1327,17 @@ func TestRequestReceiveEncrypted(t *testing.T) {
 	data := make([]byte, 2000)
 	rand.Read(data)
 	fc.addFile(name, 0o664, protocol.FileInfoTypeFile, data)
+	// The fake peer supplies opaque ciphertext, not plaintext. Match the
+	// receive-encrypted wire geometry: 40 bytes of block overhead and
+	// a 48-byte AES-SIV hash token. Real encryption is exercised by
+	// protocol.TestEncryptedPullBlockDescriptors.
+	fc.mut.Lock()
+	fi := &fc.files[len(fc.files)-1]
+	fi.RawBlockSize += 40
+	fi.Blocks[0].Hash = append(fi.Blocks[0].Hash, make([]byte, 16)...)
+	err := protocol.ValidatePullBlockDescriptors(*fi, true)
+	fc.mut.Unlock()
+	must(t, err)
 	fc.sendIndexUpdate()
 
 	select {
@@ -1342,7 +1353,7 @@ func TestRequestReceiveEncrypted(t *testing.T) {
 	}
 
 	// Simulate request from device that is untrusted too, i.e. with non-empty, but garbage hash
-	_, err := m.Request(fc, &protocol.Request{Folder: fcfg.ID, Name: name, Size: 1064, Hash: []byte("garbage")})
+	_, err = m.Request(fc, &protocol.Request{Folder: fcfg.ID, Name: name, Size: 1064, Hash: []byte("garbage")})
 	must(t, err)
 
 	changed, err := m.LocalChangedFolderFiles(fcfg.ID, 1, 10)

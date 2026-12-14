@@ -12,6 +12,19 @@ import (
 )
 
 var (
+	metricRollingDecisions = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "syncthing", Subsystem: "model", Name: "rolling_decisions_total",
+		Help: "Rolling Finder admission and outcome counts by bounded reason",
+	}, []string{"reason"})
+	metricRollingSearchStops = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "syncthing", Subsystem: "model", Name: "rolling_search_stops_total",
+		Help: "Rolling Finder search outcomes by bounded reason",
+	}, []string{"reason"})
+	metricRollingSearchBytes = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "syncthing", Subsystem: "model", Name: "rolling_search_bytes_total",
+		Help: "Rolling Finder scanned, read and SHA-verified bytes",
+	}, []string{"phase"})
+
 	metricFolderState = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "syncthing",
 		Subsystem: "model",
@@ -55,7 +68,7 @@ var (
 		Namespace: "syncthing",
 		Subsystem: "model",
 		Name:      "folder_processed_bytes_total",
-		Help:      "Total amount of data processed during folder syncing, per folder ID and data source (network/local_origin/local_other/skipped)",
+		Help:      "Accepted block bytes during folder syncing, per folder ID and data source, not confirmed index bytes or physical I/O",
 	}, []string{"folder", "source"})
 
 	metricFolderConflictsTotal = promauto.NewCounterVec(prometheus.CounterOpts{

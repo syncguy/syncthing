@@ -147,6 +147,12 @@ func TestRollingCoordinatorTimeout(t *testing.T) {
 	elapsed.Store(int64(rollingDrainTimeout))
 	c.changed()
 	assertRollingMode(t, c, p, rollingDirect)
+	c.mu.Lock()
+	reason := p.reason
+	c.mu.Unlock()
+	if reason != "drain_timeout" {
+		t.Fatalf("reason=%q", reason)
+	}
 	o.drained(c)
 	assertRollingMode(t, c, p, rollingDirect)
 	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
@@ -166,6 +172,12 @@ func TestRollingCoordinatorReadyCompetitor(t *testing.T) {
 	c.publish(q)
 	waitRollingTestGrant(t, b, 0)
 	assertRollingMode(t, c, p, rollingDirect)
+	c.mu.Lock()
+	reason := p.reason
+	c.mu.Unlock()
+	if reason != "ready_competitor" {
+		t.Fatalf("reason=%q", reason)
+	}
 	o.drained(c)
 	assertRollingMode(t, c, p, rollingDirect)
 	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
@@ -239,5 +251,32 @@ func TestRollingCoordinatorDeadlineAtClaim(t *testing.T) {
 	case <-o.start:
 		t.Fatal("expired producer received grant")
 	default:
+	}
+}
+
+func TestRollingCoordinatorAdmissionReasons(t *testing.T) {
+	for _, tc := range []struct {
+		count  int
+		target int64
+		want   string
+	}{
+		{4097, 128 << 20, "too_many_targets"},
+		{1, 128 << 30, "below_policy"},
+	} {
+		c := newRollingCoordinator(time.Now)
+		i := &rollingIteration{coord: c}
+		p, _ := newRollingTestProducer(t, i, "A", 0)
+		p.count = tc.count
+		p.policy.targetBytes = tc.target
+		p.policy.scanBytes = tc.target
+		c.publish(p)
+		assertRollingMode(t, c, p, rollingDirect)
+		c.mu.Lock()
+		reason := p.reason
+		c.mu.Unlock()
+		if reason != tc.want {
+			t.Fatalf("reason=%q want=%q", reason, tc.want)
+		}
+		i.sealAndWait()
 	}
 }

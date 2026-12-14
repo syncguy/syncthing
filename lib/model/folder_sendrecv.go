@@ -1630,6 +1630,11 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 			}
 		}
 
+		if !rolling {
+			metricRollingDecisions.WithLabelValues("disabled_or_ineligible").Inc()
+		} else if len(pending) == 0 {
+			metricRollingDecisions.WithLabelValues("no_targets").Inc()
+		}
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
 			if f.offerRolling(ctx, iter, state, pending, pullChan, out) {
 				// The detached worker now owns the file and the suffix.

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -115,7 +116,11 @@ func candidateIndex(rank, preferred int) int {
 
 // copyShiftedBlocks runs under the coordinator grant (or in an isolated
 // scanner test). Return unmatched blocks for the ordinary pull queue.
-func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, grantedAt ...time.Time) (result []protocol.BlockInfo) {
+func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, grantedAt ...time.Time) []protocol.BlockInfo {
+	return f.copyShiftedBlocksWithRelease(ctx, state, blocks, ffs, nil, grantedAt...)
+}
+
+func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, release func(), grantedAt ...time.Time) (result []protocol.BlockInfo) {
 	if len(blocks) == 0 || !f.WeakHashEnabled(state.file.Size) || !state.hasCurFile || state.failed() != nil {
 		return blocks
 	}
@@ -133,6 +138,11 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	matched, shifted, same, mismatches, verified, processed, noOffsets := 0, 0, 0, 0, 0, 0, 0
 	predicted, predictedHits, predictedRankSavings := 0, 0, 0
 	defer func() {
+		// The source-close defer runs first. Do not retain the unique
+		// Finder grant while log sinks or formatting are slow.
+		if release != nil {
+			release()
+		}
 		if finder != nil {
 			stats = finder.Stats()
 		}
@@ -144,17 +154,24 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		if processed < len(targets) && targets[processed].outcome == "partial" {
 			partial = 1
 		}
-		f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", start.UnixNano(),
+		f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", state.attemptID,
 			"reason", reason, "phase", phase, "error", stopErr, "pending", len(blocks),
 			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
-			"processed", processed, "returned", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
+			"processed", processed, "unmatched", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
 			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets,
 			"predicted", predicted, "predictedHits", predictedHits, "predictedRankSavings", predictedRankSavings,
 			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
 			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
-			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "hits", stats.Hits, "capDropped", stats.DiscardedHits,
+			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "retainedHits", stats.Hits, "weakHits", stats.Hits+stats.DiscardedHits, "capDropped", stats.DiscardedHits,
 			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
 			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
+		metricRollingSearchStops.WithLabelValues(reason).Inc()
+		metricRollingSearchBytes.WithLabelValues("scan").Add(float64(stats.ScanBytes))
+		metricRollingSearchBytes.WithLabelValues("read").Add(float64(stats.ActualReadBytes))
+		metricRollingSearchBytes.WithLabelValues("verified").Add(float64(int64(verified) * int64(state.file.BlockSize())))
+		if !f.sl.Enabled(ctx, slog.LevelDebug) {
+			return
+		}
 		// Emit bounded chunks only after search ends. Each entry is
 		// target byte offset : weak (hex) : retained candidates : attempted reads : outcome : source offset.
 		for i := 0; i < len(targets); i += 64 {
@@ -163,7 +180,7 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			for _, target := range targets[i:end] {
 				entries = append(entries, fmt.Sprintf("%d:%08x:%d:%d:%s:%d", target.offset, target.weak, target.candidates, target.tried, target.outcome, target.source))
 			}
-			f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic order", "file", state.file.Name, "attempt", start.UnixNano(), "first", i, "targets", entries)
+			f.sl.DebugContext(ctx, "Rolling Adler-32 diagnostic order", "file", state.file.Name, "attempt", state.attemptID, "first", i, "targets", entries)
 		}
 	}()
 	if len(blocks) > rollingMaxHashes {
@@ -283,12 +300,6 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 		return blocks
 	}
 	scanComplete = stats.ScanBytes == before.Size()
-	defer func() {
-		stats := finder.Stats()
-		f.sl.DebugContext(ctx, "Rolling Adler-32 search", "file", name, "matched", matched, "mismatches", mismatches,
-			"scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "shaBudgetBytes", stats.SHABytes,
-			"windows", stats.Windows, "hits", stats.Hits)
-	}()
 	phase = "after_scan"
 	if !stable() {
 		return blocks
@@ -331,9 +342,13 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 			}
 			for rank := range offsets {
 				offset := offsets[candidateIndex(rank, preferred)]
-				target.tried++
 				phase = "candidate_read"
-				if err := finder.ReadCandidate(searchCtx, offset, buf); err != nil {
+				readsBefore := finder.Stats().CandidateReads
+				err := finder.ReadCandidate(searchCtx, offset, buf)
+				if finder.Stats().CandidateReads > readsBefore {
+					target.tried++
+				}
+				if err != nil {
 					reason, stopErr = rollingDiagnosticReason(err, "candidate_read_error"), err
 					if errors.Is(err, weakhash.ErrBudget) {
 						if budgetReason := finder.Stats().BudgetReason; budgetReason != "" {

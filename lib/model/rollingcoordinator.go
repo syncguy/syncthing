@@ -46,6 +46,7 @@ type rollingProducer struct {
 	width       int64
 	count, next int
 	mode        rollingProducerMode
+	reason      string // terminal admission decision under coordinator lock
 	wake        chan struct{}
 	register    func() bool
 	unregister  func()
@@ -108,6 +109,15 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 	c.mu.Lock()
 	p.wake = make(chan struct{}, 1)
 	p.mode = rollingDirect
+	p.reason = "below_policy"
+	switch {
+	case p.iter.sealed || p.ctx.Err() != nil:
+		p.reason = "cancelled"
+	case p.count > 4096:
+		p.reason = "too_many_targets"
+	case p.count <= 0 || p.width <= 0 || p.width > 16<<20 || p.policy.scanBytes < p.width:
+		p.reason = "invalid_geometry"
+	}
 	if !p.iter.sealed && p.ctx.Err() == nil && p.count > 0 && p.count <= 4096 &&
 		p.width > 0 && p.width <= 16<<20 && p.policy.scanBytes >= p.width {
 		p.policy.eligibleBytes = int64(p.count) * p.width
@@ -116,6 +126,7 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 			p.policy.serial = c.serial
 			p.policy.offeredAt = c.now()
 			p.mode = rollingLive
+			p.reason = ""
 			c.offers[p] = struct{}{}
 		}
 	}
@@ -134,17 +145,23 @@ func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode)
 	switch {
 	case p.mode == rollingTaken || p.mode == rollingGone:
 	case p.ctx.Err() != nil:
+		p.reason = "cancelled"
 		actions = c.withdrawLocked(p, rollingGone, actions)
 	case p.mode == rollingFrozen:
 	case p.next == p.count:
+		p.reason = "busy_exhausted"
 		actions = c.withdrawLocked(p, rollingGone, actions)
 	case !p.reserve(p.next):
+		p.reason = "reserve_failed"
 		actions = c.withdrawLocked(p, rollingGone, actions)
 	default:
 		index = p.next
 		p.next++
 		p.policy.eligibleBytes = int64(p.count-p.next) * p.width
 		if p.next == p.count {
+			if p.reason == "" {
+				p.reason = "busy_exhausted"
+			}
 			actions = c.withdrawLocked(p, rollingDirect, actions)
 		}
 	}
@@ -225,6 +242,10 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 		for p := range c.offers {
 			_, valid, eligible := c.eligibleLocked(p)
 			if !valid {
+				p.reason = "below_policy"
+				if p.ctx.Err() != nil || p.iter.sealed {
+					p.reason = "cancelled"
+				}
 				actions = c.withdrawLocked(p, rollingDirect, actions)
 			} else if !eligible {
 				p.policy.missedTurns = 0
@@ -235,6 +256,10 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 			net, valid, eligible := c.eligibleLocked(d.p)
 			switch {
 			case !valid || !eligible || !c.now().Before(d.deadline):
+				d.p.reason = "drain_timeout"
+				if !valid || !eligible {
+					d.p.reason = "drain_invalid"
+				}
 				actions = c.withdrawLocked(d.p, rollingDirect, actions)
 				continue
 			case net == 0:
@@ -253,6 +278,7 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 		}
 		net, valid, eligible := c.eligibleLocked(p)
 		if !valid || !eligible {
+			p.reason = "not_eligible"
 			actions = c.withdrawLocked(p, rollingDirect, actions)
 			continue
 		}
@@ -273,6 +299,10 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 			deadline = d.deadline
 		}
 		if !p.claim(deadline) {
+			p.reason = "claim_failed"
+			if !deadline.IsZero() && !c.now().Before(deadline) {
+				p.reason = "drain_timeout"
+			}
 			actions = c.withdrawLocked(p, rollingDirect, actions)
 			continue
 		}
@@ -280,12 +310,14 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 		if d := c.draining; d != nil {
 			if d.p != p {
 				// Only displace the frozen producer after a successful claim.
+				d.p.reason = "ready_competitor"
 				actions = c.withdrawLocked(d.p, rollingDirect, actions)
 			} else {
 				actions = c.clearIntentLocked(actions)
 			}
 		}
 		p.mode = rollingTaken
+		p.reason = "granted"
 		g := &rollingGrant{p: p, first: p.next, grantedAt: c.now()}
 		c.active = g
 		c.lastFolder = p.policy.folder

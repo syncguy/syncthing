@@ -8,6 +8,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -20,12 +21,23 @@ var processFinder = newRollingCoordinator(time.Now)
 // A true result means the caller no longer owns the producer reference.
 func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingIteration, state copyBlocksState, pending []protocol.BlockInfo, pulls chan<- pullBlockState, out chan<- *sharedPullerState) bool {
 	s := state.sharedPullerState
+	started := time.Now()
+	outcome := func(reason string, prefix, searched, unmatched, sent int) {
+		metricRollingDecisions.WithLabelValues(reason).Inc()
+		f.sl.InfoContext(ctx, "Rolling Adler-32 outcome", "file", s.file.Name, "attempt", s.attemptID,
+			"reason", reason, "targets", len(pending), "prefix", prefix, "searched", searched,
+			"unmatched", unmatched, "dispatched", sent, "discarded", unmatched-sent,
+			"targetBytes", s.file.Size, "basisBytes", s.curFile.Size, "elapsedMs", time.Since(started).Milliseconds())
+	}
 	if !s.hasCurFile || s.curFile.IsInvalid() || s.curFile.IsDeleted() || s.curFile.Type != protocol.FileInfoTypeFile {
+		sent := 0
 		for _, block := range pending {
 			if !dispatchPull(ctx, s, block, pulls) {
 				break
 			}
+			sent++
 		}
+		outcome("invalid_basis", 0, 0, len(pending), sent)
 		return false
 	}
 	p := &rollingProducer{
@@ -96,23 +108,40 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			release()
 		}
 		defer retireGrant()
+		failedReason := func(err error) string {
+			if errors.Is(err, errPullGenerationChanged) {
+				return "stale"
+			}
+			if errors.Is(err, errRollingBasisModified) {
+				return "basis_changed"
+			}
+			return rollingDiagnosticReason(err, "file_failed")
+		}
 		if err := f.revalidateRolling(ctx, s); err != nil {
 			s.fail(err)
+			retireGrant()
+			outcome(failedReason(err), first, 0, len(pending)-first, 0)
 			return
 		}
-		remaining := f.copyShiftedBlocks(ctx, state, pending[first:], f.Filesystem(), grantedAt)
-		if err := f.revalidateRolling(ctx, s); err != nil {
-			s.fail(err)
-			return
-		}
-		// The scan, candidate buffers and old handle are gone. Return the
-		// sole slot before sending any unmatched block to a full channel.
+		remaining := f.copyShiftedBlocksWithRelease(ctx, state, pending[first:], f.Filesystem(), retireGrant, grantedAt)
 		retireGrant()
+		if err := f.revalidateRolling(ctx, s); err != nil {
+			s.fail(err)
+			outcome(failedReason(err), first, len(pending)-first, len(remaining), 0)
+			return
+		}
+		sent := 0
 		for _, block := range remaining {
 			if !dispatchPull(ctx, s, block, pulls) {
 				break
 			}
+			sent++
 		}
+		reason := "granted"
+		if err := s.failed(); err != nil {
+			reason = failedReason(err)
+		}
+		outcome(reason, first, len(pending)-first, len(remaining), sent)
 	}
 	c := iter.coord
 	c.publish(p)
@@ -134,15 +163,19 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			return true
 		case rollingGone:
 			s.fail(ctx.Err())
+			outcome(p.reason, p.next, 0, len(pending)-p.next, 0)
 			return false
 		case rollingDirect:
 			// An unregistered Direct producer owns its entire suffix;
 			// no further coordinator lock is needed.
+			sent := 0
 			for _, block := range pending[p.next:] {
 				if !dispatchPull(ctx, s, block, pulls) {
 					break
 				}
+				sent++
 			}
+			outcome(p.reason, p.next, 0, len(pending)-p.next, sent)
 			return false
 		case rollingFrozen:
 			select {

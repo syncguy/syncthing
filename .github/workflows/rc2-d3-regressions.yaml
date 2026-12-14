@@ -13,6 +13,8 @@ on:
       - 'lib/model/deletion_io_test.go'
       - 'lib/model/rename_verified_fallback_test.go'
       - 'lib/model/temporary_sync_close_test.go'
+      - 'lib/model/native_verified_write_test.go'
+      - 'lib/model/pullgeneration*.go'
       - 'lib/fs/install_identity*.go'
       - 'lib/versioner/*.go'
       - 'lib/osutil/osutil.go'

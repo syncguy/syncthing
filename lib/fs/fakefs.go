@@ -977,8 +977,8 @@ func (*fakeFile) Sync() error {
 
 // fakeFileInfo is the stat result.
 type fakeFileInfo struct {
-	fakeEntry // intentionally a copy of the struct
-	identity *fakeEntry // stable object identity, not its mutable metadata
+	fakeEntry            // intentionally a copy of the struct
+	identity  *fakeEntry // stable object identity, not its mutable metadata
 }
 
 func (f *fakeFileInfo) Name() string {

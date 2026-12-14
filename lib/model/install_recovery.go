@@ -51,6 +51,16 @@ func (f *folder) recordInstallIntent(target, basis protocol.FileInfo, hasBasis b
 	return key, nil
 }
 
+func (f *folder) hasInstallIntents() (bool, error) {
+	it, errFn := f.db.PrefixKV(f.installIntentPrefix())
+	found := false
+	for range it {
+		found = true
+		break
+	}
+	return found, errFn()
+}
+
 // Read one record at a time, releasing the SQLite iterator before writing.
 // Ordinary scans and pulls only do an empty prefix lookup in the common case.
 func (f *folder) recoverInstallIntents(ctx context.Context) error {
@@ -124,7 +134,7 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 	// The verified target must match both the strong blocks and the
 	// applicable metadata. Encrypted data has opaque tokens, not SHA-256;
 	// fail closed rather than try to hash it as plaintext.
-	if len(target.Encrypted) > 0 || !target.IsFile() {
+	if len(target.Encrypted) > 0 || target.Type != protocol.FileInfoTypeFile {
 		return errors.New("unconfirmed non-plaintext installation; manual reconciliation required")
 	}
 	matches, err := f.matchesInstallFile(ctx, target)
@@ -142,7 +152,7 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 	// A verified old file (e.g. successful D2 rollback) can safely be
 	// retried. For an originally absent destination, require retained temp
 	// before treating absence as an aborted installation.
-	if intent.HasBasis && !intent.Basis.IsDeleted() && intent.Basis.IsFile() {
+	if intent.HasBasis && !intent.Basis.IsDeleted() && intent.Basis.Type == protocol.FileInfoTypeFile {
 		matches, err := f.matchesInstallFile(ctx, intent.Basis)
 		if err != nil {
 			return err

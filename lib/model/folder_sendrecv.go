@@ -124,8 +124,8 @@ type dbUpdateJob struct {
 // fileIndexReceipt contains only scalar accounting data, never the pull state
 // or its buffers. An installed file is not a confirmed index update.
 type fileIndexReceipt struct {
-	attemptID uint64
-	installed time.Time
+	attemptID  uint64
+	installed  time.Time
 	journalKey string
 
 	reused, copied, pulled, origin, shifted, minBlocks int
@@ -331,6 +331,15 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 
 	if dbErr != nil {
 		return changed, dbErr
+	}
+	// A failed installation may have produced no DB job. Do not start a
+	// second iteration over a path whose durable intent is unresolved.
+	if err == nil {
+		if pending, checkErr := f.hasInstallIntents(); checkErr != nil {
+			err = checkErr
+		} else if pending {
+			err = errors.New("installation reconciliation pending")
+		}
 	}
 	return changed, err
 }

@@ -184,10 +184,26 @@ func (f *caseRenameCrashFS) Rename(from, to string) error {
 // Use native paths and a reopened SQLite database. Linux exercises the
 // same two-spelling state machine, Windows additionally exercises aliasing.
 func TestPullCaseOnlyRenameRecovery(t *testing.T) {
-	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive", "versioned-before-journal", "versioned-copy-id-journal", "versioned-copy-ready-journal"} {
+	modes := []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes"}
+	for _, prefix := range []string{"versioned-", "staggered-", "trashcan-"} {
+		for _, mode := range []string{"temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "missing-archive", "before-journal", "copy-id-journal", "copy-ready-journal", "copy-created-no-id", "copy-created-with-id", "copy-source-missing", "copy-foreign-object"} {
+			modes = append(modes, prefix+mode)
+		}
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
-			versioned := strings.HasPrefix(mode, "versioned-")
-			mode := strings.TrimPrefix(mode, "versioned-")
+			versionerType := ""
+			for _, prefix := range []string{"versioned-", "staggered-", "trashcan-"} {
+				if strings.HasPrefix(mode, prefix) {
+					versionerType = strings.TrimSuffix(prefix, "-")
+					mode = strings.TrimPrefix(mode, prefix)
+					break
+				}
+			}
+			if versionerType == "versioned" {
+				versionerType = "simple"
+			}
+			versioned := versionerType != ""
 			m, f := setupSendReceiveFolder(t)
 			t.Cleanup(m.evCancel)
 			cfg := f.FolderConfiguration
@@ -196,7 +212,7 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			cfg.IgnorePerms = true
 			cfg.WeakHashMinSizeMiB = 0
 			if versioned {
-				cfg.Versioning.Type = "simple"
+				cfg.Versioning.Type = versionerType
 				cfg.Versioning.Params = map[string]string{"keep": "5"}
 				v, err := versioner.New(cfg)
 				must(t, err)
@@ -261,6 +277,85 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: temp, to: destination, fault: fault}
 			case "mtime":
 				f.mtimefs = &recoveryMtimeFault{Filesystem: f.mtimefs, name: destination, err: fault}
+			}
+			if slices.Contains([]string{"copy-created-no-id", "copy-created-with-id", "copy-source-missing", "copy-foreign-object"}, mode) {
+				// Materialize the durable state at a precise interruption
+				// boundary. No deferred Go cleanup runs in this simulation.
+				now := time.Now()
+				archiveFS, archiveName, err := versioner.ReplacementArchiveLocation(f.versioner, source, now)
+				must(t, err)
+				sourceID, err := fs.InstallObjectIdentity(f.mtimefs, source, info)
+				must(t, err)
+				intent := installIntent{
+					Target: target, Temp: temp,
+					Rename: &installCaseRename{SourceBasis: basis, SourceDeleted: deleted,
+						Archive: &installRenameArchive{SourceID: sourceID, Path: archiveName, URI: archiveFS.URI(), Type: archiveFS.Type(), At: now, CopyPending: true}},
+				}
+				_, err = f.persistInstallIntent(intent)
+				must(t, err)
+				writeFile(t, f.mtimefs, temp, []byte("partial"))
+				if mode != "copy-created-no-id" {
+					tmpInfo, err := f.mtimefs.Lstat(temp)
+					must(t, err)
+					intent.PreparedID, err = fs.InstallObjectIdentity(f.mtimefs, temp, tmpInfo)
+					must(t, err)
+					_, err = f.persistInstallIntent(intent)
+					must(t, err)
+				}
+				if mode == "copy-source-missing" {
+					must(t, f.mtimefs.Rename(source, "retained-source"))
+				}
+				if mode == "copy-foreign-object" {
+					must(t, f.mtimefs.Rename(temp, "retained-copy"))
+					writeFile(t, f.mtimefs, temp, []byte("foreign"))
+				}
+				before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				must(t, database.Close())
+				database, err = sqlite.Open(dbPath)
+				must(t, err)
+				attach()
+				err = f.reconcileBeforeMutation(t.Context())
+				retryable := mode == "copy-created-with-id"
+				if (err == nil) != retryable {
+					t.Fatalf("copy boundary: recovery=%v retryable=%t", err, retryable)
+				}
+				pending, err := f.hasInstallIntents()
+				must(t, err)
+				if pending == retryable {
+					t.Fatal("wrong intent retention at copy boundary")
+				}
+				after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				if after != before {
+					t.Fatal("incomplete copy changed index")
+				}
+				local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+				must(t, err)
+				if !ok || !sameInstallGeneration(local, basis) {
+					t.Fatal("source generation lost")
+				}
+				if mode == "copy-source-missing" {
+					must(t, equalContents(f.mtimefs, "retained-source", payload))
+				} else {
+					must(t, equalContents(f.mtimefs, source, payload))
+				}
+				if retryable {
+					if _, err := f.mtimefs.Lstat(temp); !fs.IsNotExist(err) {
+						t.Fatalf("known incomplete copy not removed: %v", err)
+					}
+					must(t, f.renameFile(t.Context(), basis, deleted, target, jobs, scans))
+					close(jobs)
+					_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
+					must(t, err)
+					must(t, equalContents(f.mtimefs, destination, payload))
+				} else if mode == "copy-foreign-object" {
+					must(t, equalContents(f.mtimefs, temp, []byte("foreign")))
+					must(t, equalContents(f.mtimefs, "retained-copy", []byte("partial")))
+				} else {
+					must(t, equalContents(f.mtimefs, temp, []byte("partial")))
+				}
+				return
 			}
 			err = f.renameFile(t.Context(), basis, deleted, target, jobs, scans)
 			if journalFault.failAt != 0 {

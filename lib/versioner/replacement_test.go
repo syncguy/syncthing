@@ -8,8 +8,10 @@ package versioner
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
 )
@@ -66,5 +68,169 @@ func TestReplacementArchiveRollback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Use native files with distinct reported FS types so renameOrCopy takes
+// its production copy fallback; no physical second volume is implied.
+type archiveIOFaultFS struct {
+	*archiveCapacityFS
+	phase string
+	fault error
+}
+
+type archiveIOFaultFile struct {
+	fs.File
+	phase string
+	fault error
+}
+
+func (f *archiveIOFaultFS) Open(name string) (fs.File, error) {
+	fd, err := f.Filesystem.Open(name)
+	if err == nil && (f.phase == "read" || f.phase == "source-close") {
+		fd = &archiveIOFaultFile{File: fd, phase: f.phase, fault: f.fault}
+	}
+	return fd, err
+}
+
+func (f *archiveIOFaultFS) OpenFile(name string, flags int, mode fs.FileMode) (fs.File, error) {
+	fd, err := f.archiveCapacityFS.OpenFile(name, flags, mode)
+	if err == nil && flags&fs.OptCreate != 0 && f.phase != "" {
+		fd = &archiveIOFaultFile{File: fd, phase: f.phase, fault: f.fault}
+	}
+	return fd, err
+}
+
+func (f *archiveIOFaultFS) Remove(name string) error {
+	if f.phase == "remove" {
+		return f.fault
+	}
+	return f.Filesystem.Remove(name)
+}
+
+func (f *archiveIOFaultFile) Read(p []byte) (int, error) {
+	if f.phase == "read" {
+		return 0, f.fault
+	}
+	return f.File.Read(p)
+}
+
+func (f *archiveIOFaultFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.phase == "read" {
+		return 0, f.fault
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func (f *archiveIOFaultFile) Write(p []byte) (int, error) {
+	if f.phase == "write" {
+		return 0, f.fault
+	}
+	return f.File.Write(p)
+}
+
+func (f *archiveIOFaultFile) WriteAt(p []byte, off int64) (int, error) {
+	if f.phase == "write" {
+		return 0, f.fault
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f *archiveIOFaultFile) Sync() error {
+	if f.phase == "sync" {
+		return f.fault
+	}
+	return f.File.Sync()
+}
+
+func (f *archiveIOFaultFile) Close() error {
+	err := f.File.Close()
+	if f.phase == "source-close" || f.phase == "destination-close" {
+		return errors.Join(err, f.fault)
+	}
+	return err
+}
+
+func TestReplacementArchiveCopyFaults(t *testing.T) {
+	for _, direction := range []string{"archive", "rollback"} {
+		for _, phase := range []string{"read", "write", "sync", "source-close", "destination-close", "remove"} {
+			t.Run(direction+"/"+phase, func(t *testing.T) {
+				fault := errors.New("injected archive I/O failure")
+				root := &archiveIOFaultFS{archiveCapacityFS: &archiveCapacityFS{Filesystem: fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()), typ: fs.FilesystemTypeBasic}, fault: fault}
+				archive := &archiveIOFaultFS{archiveCapacityFS: &archiveCapacityFS{Filesystem: fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir()), typ: fs.FilesystemTypeFake}, fault: fault}
+				payload := bytes.Repeat([]byte("image"), 1024)
+				const name = "image"
+				now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.Local)
+				tag := TagFilename(name, now.Format(TimeFormat))
+				if err := fs.WriteFile(root, name, payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				prepare := func() (func(bool) error, error) {
+					return prepareReplacementArchiveAt(fs.CopyRangeMethodStandard, root, archive, name, TagFilename, nil, now)
+				}
+				check := func(ffs fs.Filesystem, path string) {
+					t.Helper()
+					fd, err := ffs.Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := io.ReadAll(fd)
+					if err := errors.Join(err, fd.Close()); err != nil || !bytes.Equal(got, payload) {
+						t.Fatalf("wrong bytes at %s: %v", path, err)
+					}
+				}
+				absent := func(ffs fs.Filesystem, path string) {
+					t.Helper()
+					if _, err := ffs.Lstat(path); !fs.IsNotExist(err) {
+						t.Fatalf("failed copy stranded destination %s: %v", path, err)
+					}
+				}
+				src, dst := root, archive
+				srcName, dstName := name, tag
+				var finish func(bool) error
+				var err error
+				if direction == "rollback" {
+					finish, err = prepare()
+					if err != nil {
+						t.Fatal(err)
+					}
+					src, dst = archive, root
+					srcName, dstName = tag, name
+				}
+				switch phase {
+				case "read", "source-close", "remove":
+					src.phase = phase
+				default:
+					dst.phase = phase
+				}
+				if direction == "rollback" {
+					err = finish(false)
+				} else {
+					finish, err = prepare()
+				}
+				if !errors.Is(err, fault) {
+					t.Fatalf("wrong I/O fault: %v", err)
+				}
+				src.phase, dst.phase = "", ""
+				check(src, srcName)
+				if phase == "remove" {
+					// Both copies are complete. Never discard the archive
+					// just because removing the old pathname failed.
+					check(dst, dstName)
+					return
+				}
+				absent(dst, dstName)
+				if direction == "rollback" {
+					err = finish(false)
+				} else {
+					finish, err = prepare()
+				}
+				if err != nil {
+					t.Fatalf("retry failed: %v", err)
+				}
+				check(dst, dstName)
+				absent(src, srcName)
+			})
+		}
 	}
 }

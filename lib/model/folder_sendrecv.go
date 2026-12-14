@@ -130,6 +130,18 @@ type fileIndexReceipt struct {
 	verifyGeneration bool
 
 	reused, copied, pulled, origin, shifted, minBlocks int
+	sources                                            PullerSourcesV1
+	rename                                             *renameIndexReceipt
+}
+
+// Both rename jobs share this receipt. Only the database worker mutates
+// its outcome fields, including when the jobs span two batches.
+type renameIndexReceipt struct {
+	attemptID      uint64
+	source, target string
+	blocks         int
+	bytes          int64
+	outcomes       map[string]string
 }
 
 var nextFileIndexAttempt atomic.Uint64
@@ -1020,18 +1032,20 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 // renameFile attempts to rename an existing file to a destination
 // and set the right attributes on it.
 func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
-
-	f.evLogger.Log(events.ItemStarted, map[string]string{
-		"folder": f.folderID,
-		"item":   source.Name,
-		"type":   "file",
-		"action": "delete",
+	attemptID := nextFileIndexAttempt.Add(1)
+	f.evLogger.Log(events.ItemStarted, map[string]any{
+		"attemptID": attemptID,
+		"folder":    f.folderID,
+		"item":      source.Name,
+		"type":      "file",
+		"action":    "delete",
 	})
-	f.evLogger.Log(events.ItemStarted, map[string]string{
-		"folder": f.folderID,
-		"item":   target.Name,
-		"type":   "file",
-		"action": "update",
+	f.evLogger.Log(events.ItemStarted, map[string]any{
+		"attemptID": attemptID,
+		"folder":    f.folderID,
+		"item":      target.Name,
+		"type":      "file",
+		"action":    "update",
 	})
 
 	defer func() {
@@ -1041,18 +1055,20 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 			slog.Info("Renamed file", f.LogAttr(), target.LogAttr(), slog.String("from", source.Name))
 		}
 		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"folder": f.folderID,
-			"item":   source.Name,
-			"error":  events.Error(err),
-			"type":   "file",
-			"action": "delete",
+			"attemptID": attemptID,
+			"folder":    f.folderID,
+			"item":      source.Name,
+			"error":     events.Error(err),
+			"type":      "file",
+			"action":    "delete",
 		})
 		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"folder": f.folderID,
-			"item":   target.Name,
-			"error":  events.Error(err),
-			"type":   "file",
-			"action": "update",
+			"attemptID": attemptID,
+			"folder":    f.folderID,
+			"item":      target.Name,
+			"error":     events.Error(err),
+			"type":      "file",
+			"action":    "update",
 		})
 	}()
 
@@ -1168,17 +1184,17 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	if f.ComputeWeakHashes() {
 		target = inheritWeakHints(target, cur)
 	}
-	if err = f.performFinish(target, curTarget, true, tempName, dbUpdateChan, scanChan); err != nil {
+	pair := &renameIndexReceipt{
+		attemptID: attemptID, source: source.Name, target: target.Name,
+		blocks: len(target.Blocks) * (target.BlockSize() / protocol.MinBlockSize),
+		bytes:  target.Size, outcomes: make(map[string]string, 2),
+	}
+	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
+	if err = f.performFinishWithReceipt(target, curTarget, true, tempName, dbUpdateChan, scanChan, receipt, nil); err != nil {
 		return err
 	}
 
-	blockStatsMut.Lock()
-	minBlocksPerBlock := target.BlockSize() / protocol.MinBlockSize
-	blockStats["total"] += len(target.Blocks) * minBlocksPerBlock
-	blockStats["renamed"] += len(target.Blocks) * minBlocksPerBlock
-	blockStatsMut.Unlock()
-
-	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile}
+	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile, receipt: receipt}
 
 	return nil
 }
@@ -1223,7 +1239,19 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	return f.handleFileWithGenerationCheck(ctx, file, copyChan, false)
 }
 
-func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) error {
+func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) (retErr error) {
+	attemptID := nextFileIndexAttempt.Add(1)
+	f.evLogger.Log(events.ItemStarted, map[string]any{
+		"folder": f.folderID, "item": file.Name, "type": "file", "action": "update", "attemptID": attemptID,
+	})
+	defer func() {
+		if retErr != nil {
+			f.evLogger.Log(events.ItemFinished, map[string]any{
+				"folder": f.folderID, "item": file.Name, "type": "file", "action": "update",
+				"attemptID": attemptID, "indexStatus": "not_installed", "error": events.Error(retErr),
+			})
+		}
+	}()
 	curFile, hasCurFile, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 	if err != nil {
 		return err
@@ -1293,13 +1321,6 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	s.checkTempObject = true
 	s.tempInitial = tempInfo
-	f.evLogger.Log(events.ItemStarted, map[string]string{
-		"folder": f.folderID,
-		"item":   file.Name,
-		"type":   "file",
-		"action": "update",
-	})
-
 	if collectWeak && hasMissingWeakHashes(file.Blocks) {
 		s.collectWeak = true
 		s.weakHashes = make([]uint32, len(file.Blocks))
@@ -1316,7 +1337,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	s.verifyGeneration = verifyGeneration
 	s.rollingBumped = len(bumped) > 0 && bumped[0]
-	s.bindFileContext(ctx, nextFileIndexAttempt.Add(1))
+	s.bindFileContext(ctx, attemptID)
 	s.startProducer()
 	select {
 	case copyChan <- cs:
@@ -1327,13 +1348,6 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		s.fail(ctx.Err())
 		s.releaseProducer()
 		s.stopFileContext()
-		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"folder": f.folderID,
-			"item":   file.Name,
-			"error":  events.Error(ctx.Err()),
-			"type":   "file",
-			"action": "update",
-		})
 		return ctx.Err()
 	}
 }
@@ -2022,7 +2036,8 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	// Persist the intent before the first mutation of the final path.
 	// The record survives a failed Update or process restart.
 	recordIntent := func() error {
-		if receipt == nil {
+		if receipt == nil || receipt.rename != nil {
+			// The existing rename shortcut has no durable two-path journal.
 			return nil
 		}
 		key, err := f.recordInstallIntent(file, curFile, hasCurFile, tempName)
@@ -2224,6 +2239,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				receipt.pulled = state.pullTotal
 				receipt.origin = state.copyOrigin
 				receipt.shifted = state.copyOriginShifted
+				receipt.sources = state.sources
 				receipt.minBlocks = state.file.BlockSize() / protocol.MinBlockSize
 				state.mut.RUnlock()
 				beforeInstall := func() error {
@@ -2263,8 +2279,9 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				"type":   "file",
 				"action": "update",
 			}
+			event["attemptID"] = state.attemptID
+			event["indexStatus"] = "not_installed"
 			if err == nil && receipt != nil {
-				event["attemptID"] = receipt.attemptID
 				event["indexStatus"] = "pending"
 			}
 			f.evLogger.Log(events.ItemFinished, event)
@@ -2418,8 +2435,16 @@ func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt 
 	if receipt == nil {
 		return
 	}
-	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), slogutil.Error(err))
-	if status == "committed" {
+	if receipt.rename != nil {
+		f.resolveRenameIndexReceipt(file, receipt.rename, status)
+		return
+	}
+	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), "sourcesV1", receipt.sources, slogutil.Error(err))
+	f.evLogger.Log(events.ItemIndexResult, map[string]any{
+		"folder": f.folderID, "item": file.Name, "attemptID": receipt.attemptID,
+		"indexStatus": status, "error": events.Error(err), "sourcesV1": receipt.sources,
+	})
+	if status == "committed" || status == "committed_notify_failed" {
 		slog.Info("Synced file", f.LogAttr(), file.LogAttr(), slog.Group("blocks", slog.Int("local", receipt.reused+receipt.copied), slog.Int("download", receipt.pulled)))
 	}
 	if status != "committed" && status != "committed_notify_failed" {
@@ -2433,6 +2458,40 @@ func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt 
 	blockStats["copyOrigin"] += receipt.origin * n
 	blockStats["copyElsewhere"] += (receipt.copied - receipt.origin) * n
 	blockStatsMut.Unlock()
+}
+
+// A rename is counted only when both index jobs are confirmed, even if
+// the database flushes them separately. No network or native-copy tally
+// is fabricated for this shortcut.
+func (f *sendReceiveFolder) resolveRenameIndexReceipt(file protocol.FileInfo, pair *renameIndexReceipt, status string) {
+	if _, exists := pair.outcomes[file.Name]; exists {
+		return
+	}
+	pair.outcomes[file.Name] = status
+	if len(pair.outcomes) != 2 {
+		return
+	}
+	confirmed := func(s string) bool { return s == "committed" || s == "committed_notify_failed" }
+	source, target := pair.outcomes[pair.source], pair.outcomes[pair.target]
+	result := "commit_unconfirmed"
+	if confirmed(source) && confirmed(target) {
+		result = "committed"
+		if source != "committed" || target != "committed" {
+			result = "committed_notify_failed"
+		}
+		blockStatsMut.Lock()
+		blockStats["total"] += pair.blocks
+		blockStats["renamed"] += pair.blocks
+		blockStatsMut.Unlock()
+	} else if confirmed(source) || confirmed(target) {
+		result = "partial_commit"
+	}
+	f.sl.Info("Rename index result", "from", pair.source, "to", pair.target, "attemptID", pair.attemptID,
+		"indexStatus", result, "sourceStatus", source, "targetStatus", target)
+	f.evLogger.Log(events.ItemIndexResult, map[string]any{
+		"folder": f.folderID, "item": pair.target, "from": pair.source, "attemptID": pair.attemptID,
+		"indexStatus": result, "sourceStatus": source, "targetStatus": target, "renamedBytes": pair.bytes,
+	})
 }
 
 func (f *sendReceiveFolder) fsyncDirs(changedDirs map[string]struct{}) {

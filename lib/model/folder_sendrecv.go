@@ -1573,12 +1573,24 @@ func dispatchPull(ctx context.Context, s *sharedPullerState, block protocol.Bloc
 
 // Returns true when the block was successfully copied.
 func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockInfo, state copyBlocksState, otherFolderFilesystems map[string]fs.Filesystem) bool {
-	buf := protocol.BufferPool.Get(block.Size)
-	defer protocol.BufferPool.Put(buf)
+	// Most native misses never open a source. Do not acquire (and clear)
+	// a potentially large pooled buffer until a candidate is readable.
+	var buf []byte
+	getBuffer := func() []byte {
+		if buf == nil {
+			buf = protocol.BufferPool.Get(block.Size)
+		}
+		return buf
+	}
+	defer func() {
+		if buf != nil {
+			protocol.BufferPool.Put(buf)
+		}
+	}()
 
 	// Check for the block in the current version of the file
 	if idx, ok := state.curFileBlocks[string(block.Hash)]; ok {
-		if f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, buf) {
+		if f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, getBuffer) {
 			return state.acceptCopy(block, pullerNativeOrigin)
 		}
 		if state.failed() != nil {
@@ -1589,7 +1601,7 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 	if f.folder.BlockIndexing {
 		// Hope that it's usually in the same folder, so start with that
 		// one. Also possibly more efficient copy (same filesystem).
-		if f.copyBlockFromFolder(ctx, f.ID, block, state, f.mtimefs, buf) {
+		if f.copyBlockFromFolder(ctx, f.ID, block, state, f.mtimefs, getBuffer) {
 			return true
 		}
 		if state.failed() != nil {
@@ -1598,7 +1610,7 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 	}
 
 	for folderID, ffs := range otherFolderFilesystems {
-		if f.copyBlockFromFolder(ctx, folderID, block, state, ffs, buf) {
+		if f.copyBlockFromFolder(ctx, folderID, block, state, ffs, getBuffer) {
 			return true
 		}
 		if state.failed() != nil {
@@ -1610,8 +1622,8 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 }
 
 // Returns true when the block was successfully copied.
-// The passed buffer must be large enough to accommodate the block.
-func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID string, block protocol.BlockInfo, state copyBlocksState, ffs fs.Filesystem, buf []byte) bool {
+// getBuffer returns a reusable buffer sized for this block.
+func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID string, block protocol.BlockInfo, state copyBlocksState, ffs fs.Filesystem, getBuffer func() []byte) bool {
 	candidates, err := itererr.Collect(f.model.sdb.AllLocalBlocksWithHash(folderID, block.Hash))
 	if err != nil {
 		// We just ignore this and continue pulling instead (though there's
@@ -1621,7 +1633,7 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 	}
 
 	for _, e := range candidates {
-		if !f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, buf) {
+		if !f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, getBuffer) {
 			if state.failed() != nil {
 				return false
 			}
@@ -1638,8 +1650,8 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 }
 
 // Returns true when the block was successfully copied.
-// The passed buffer must be large enough to accommodate the block.
-func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, buf []byte) bool {
+// getBuffer returns a reusable buffer sized for this block.
+func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, getBuffer func() []byte) bool {
 	fd, err := ffs.Open(srcName)
 	if err != nil {
 		f.sl.DebugContext(ctx, "Failed to open source file for block copy", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
@@ -1647,6 +1659,7 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	}
 	defer fd.Close()
 
+	buf := getBuffer()
 	if err := readExactAt(fd, buf, srcOffset); err != nil {
 		f.sl.DebugContext(ctx, "Failed to read block from file", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
 		return false

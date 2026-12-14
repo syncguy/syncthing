@@ -8,11 +8,17 @@ package model
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/syncthing/syncthing/internal/db/sqlite"
+	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/ignore"
 	"github.com/syncthing/syncthing/lib/protocol"
+	"github.com/syncthing/syncthing/lib/scanner"
 )
 
 // A and B have the same indexed BlocksHash but the actual A was changed
@@ -138,5 +144,184 @@ func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {
 	}
 	if len(jobs) != 0 {
 		t.Fatal("rejected rename submitted index jobs")
+	}
+}
+
+type caseRenameCrashFS struct {
+	fs.Filesystem
+	from, to string
+	fault    error
+}
+
+func (f *caseRenameCrashFS) Rename(from, to string) error {
+	if from == f.from && to == f.to {
+		return f.fault
+	}
+	return f.Filesystem.Rename(from, to)
+}
+
+// Use native paths and a reopened SQLite database. Linux exercises the
+// same two-spelling state machine, Windows additionally exercises aliasing.
+func TestPullCaseOnlyRenameRecovery(t *testing.T) {
+	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes"} {
+		t.Run(mode, func(t *testing.T) {
+			m, f := setupSendReceiveFolder(t)
+			t.Cleanup(m.evCancel)
+			cfg := f.FolderConfiguration
+			cfg.FilesystemType = config.FilesystemTypeBasic
+			cfg.Path = t.TempDir()
+			cfg.IgnorePerms = true
+			cfg.WeakHashMinSizeMiB = 0
+			f.FolderConfiguration = cfg
+			f.ignores = ignore.New(cfg.Filesystem())
+			dbPath := t.TempDir()
+			database, err := sqlite.Open(dbPath)
+			must(t, err)
+			defer func() { must(t, database.Close()) }()
+			attach := func() {
+				f.db = database
+				m.sdb = database
+				f.mtimefs = cfg.Filesystem(fs.NewMtimeOption(database, cfg.ID))
+			}
+			attach()
+			const source, destination = "old-image", "OLD-IMAGE"
+			temp := fs.TempName(destination)
+			payload := []byte("data")
+			writeFile(t, f.mtimefs, source, payload)
+			info, err := f.mtimefs.Lstat(source)
+			must(t, err)
+			basis, err := scanner.CreateFileInfo(info, source, f.mtimefs, false, false, f.XattrFilter)
+			must(t, err)
+			hash := sha256.Sum256(payload)
+			basis.RawBlockSize = protocol.MinBlockSize
+			basis.Blocks = []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}}
+			basis.Version = protocol.Vector{}.Update(myID.Short())
+			must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis}))
+			basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+			must(t, err)
+			if !ok {
+				t.Fatal("missing source")
+			}
+			deleted := basis
+			deleted.Version = basis.Version.Copy()
+			deleted.SetDeleted(device1.Short())
+			target := basis
+			target.Name = destination
+			target.Version = basis.Version.Copy().Update(device1.Short())
+			target.ModifiedS -= 3600
+			jobs := make(chan dbUpdateJob, 4)
+			scans := make(chan string, 32)
+			fault := errors.New("injected case rename interruption")
+			switch mode {
+			case "before-move":
+				f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: source, to: temp, fault: fault}
+			case "temporary":
+				f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: temp, to: destination, fault: fault}
+			case "mtime":
+				f.mtimefs = &recoveryMtimeFault{Filesystem: f.mtimefs, name: destination, err: fault}
+			}
+			err = f.renameFile(t.Context(), basis, deleted, target, jobs, scans)
+			switch mode {
+			case "before-move", "temporary", "mtime":
+				if !errors.Is(err, fault) || len(jobs) != 0 {
+					t.Fatalf("wrong mutation boundary: %v jobs=%d", err, len(jobs))
+				}
+			default:
+				must(t, err)
+				if len(jobs) != 2 {
+					t.Fatal("missing rename jobs")
+				}
+			}
+			attach()
+			if mode == "before-update" || mode == "after-update" {
+				close(jobs)
+				f.db = &installCommitFaultDB{DB: database, mode: mode, fault: fault}
+				_, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				_, err = f.dbUpdaterRoutine(jobs, scans, cancel)
+				if !errors.Is(err, fault) {
+					t.Fatalf("wrong DB fault: %v", err)
+				}
+			}
+			if mode == "partial-index" {
+				must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{target}))
+			}
+			if mode == "wrong-bytes" {
+				writeFile(t, f.mtimefs, destination, []byte("bad!"))
+			}
+			pending, err := f.hasInstallIntents()
+			must(t, err)
+			if !pending {
+				t.Fatal("lost case rename intent")
+			}
+			before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
+			must(t, database.Close())
+			database, err = sqlite.Open(dbPath)
+			must(t, err)
+			attach()
+			f.pendingIndexNotification = nil
+			f.lastNotifiedSequence = 0
+			err = f.reconcileBeforeMutation(t.Context())
+			bad := mode == "wrong-bytes"
+			if (err != nil) != bad {
+				t.Fatalf("recovery error=%v, ambiguous=%t", err, bad)
+			}
+			pending, err = f.hasInstallIntents()
+			must(t, err)
+			if pending != bad {
+				t.Fatal("wrong intent retention")
+			}
+			if bad {
+				must(t, equalContents(f.mtimefs, destination, []byte("bad!")))
+				return
+			}
+			if mode == "before-move" {
+				must(t, equalContents(f.mtimefs, source, payload))
+				must(t, f.renameFile(t.Context(), basis, deleted, target, jobs, scans))
+				close(jobs)
+				_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
+				must(t, err)
+				before, err = database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+			}
+			must(t, equalContents(f.mtimefs, destination, payload))
+			if _, err := f.mtimefs.Lstat(source); !fs.IsNotExist(err) && !fs.IsErrCaseConflict(err) {
+				t.Fatalf("original spelling remains: %v", err)
+			}
+			local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, destination)
+			must(t, err)
+			if !ok || !sameInstallGeneration(local, target) {
+				t.Fatal("target not committed")
+			}
+			local, ok, err = database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+			must(t, err)
+			if !ok || !sameInstallGeneration(local, deleted) {
+				t.Fatal("source tombstone not committed")
+			}
+			info, err = f.mtimefs.Lstat(destination)
+			must(t, err)
+			if !protocol.ModTimeEqual(info.ModTime(), target.ModTime(), time.Second) {
+				t.Fatal("target timestamp not repaired")
+			}
+			after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
+			want := before
+			switch mode {
+			case "temporary", "mtime", "before-update":
+				want += 2
+			case "partial-index":
+				want++
+			}
+			if after != want {
+				t.Fatalf("sequence=%d want=%d", after, want)
+			}
+			must(t, f.reconcileBeforeMutation(t.Context()))
+			again, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
+			if again != after {
+				t.Fatal("recovery repeated index update")
+			}
+		})
 	}
 }

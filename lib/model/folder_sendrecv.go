@@ -143,6 +143,7 @@ type renameIndexReceipt struct {
 	blocks         int
 	bytes          int64
 	outcomes       map[string]string
+	journalKey     string
 }
 
 var nextFileIndexAttempt atomic.Uint64
@@ -1138,6 +1139,10 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		}
 		return err
 	}
+	var journalKey string
+	if f.ComputeWeakHashes() {
+		target = inheritWeakHints(target, cur)
+	}
 	var finishSource func(bool) error
 	defer func() {
 		if finishSource != nil {
@@ -1176,25 +1181,34 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 			}
 		}
 	} else {
-		original := verified
-		err = checkTempSnapshot(f.mtimefs, source.Name, original)
+		// A single physical object moves through source, temporary and
+		// target. Retain a durable record before the first move.
+		if !strings.EqualFold(source.Name, target.Name) || source.Name == target.Name ||
+			filepath.Dir(source.Name) != filepath.Dir(target.Name) || (ok && !curTarget.IsDeleted()) {
+			return errors.New("unsupported case-only rename basis")
+		}
+		if err = checkTempSnapshot(f.mtimefs, source.Name, verified); err != nil {
+			return err
+		}
+		id, idErr := fs.InstallObjectIdentity(f.mtimefs, source.Name, verified)
+		if idErr != nil {
+			return idErr
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		journalKey, err = f.persistInstallIntent(installIntent{
+			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName, PreparedID: id,
+			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source},
+		})
 		if err == nil {
-			err = ctx.Err()
+			err = checkTempSnapshot(f.mtimefs, source.Name, verified)
 		}
 		if err == nil {
 			err = f.renameForInstallation(source.Name, tempName, nil)
 		}
-		if err == nil {
-			finishSource = func(installed bool) error {
-				if installed {
-					return nil
-				}
-				if err := checkTempSnapshot(f.mtimefs, tempName, original); err != nil {
-					return fmt.Errorf("rename shortcut recovery: %w", err)
-				}
-				return f.renameForInstallation(tempName, source.Name, nil)
-			}
-		}
+		// Do not guess a rollback after a partial install. The folder
+		// recovery barrier reconciles the recorded object on the next pass.
 	}
 	if err != nil {
 		return err
@@ -1204,13 +1218,10 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 	// of the source and the creation of the target temp file. Fix-up the metadata,
 	// update the local index of the target file and rename from temp to real name.
 
-	if f.ComputeWeakHashes() {
-		target = inheritWeakHints(target, cur)
-	}
 	pair := &renameIndexReceipt{
 		attemptID: attemptID, source: source.Name, target: target.Name,
 		blocks: len(target.Blocks) * (target.BlockSize() / protocol.MinBlockSize),
-		bytes:  target.Size, outcomes: make(map[string]string, 2),
+		bytes:  target.Size, outcomes: make(map[string]string, 2), journalKey: journalKey,
 	}
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
 	if err = f.performFinishWithReceipt(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
@@ -2107,7 +2118,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	// The record survives a failed Update or process restart.
 	recordIntent := func() error {
 		if receipt == nil || receipt.rename != nil {
-			// The existing rename shortcut has no durable two-path journal.
+			// Case-only rename records its pair before moving the source.
 			return nil
 		}
 		intent := installIntent{Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition}
@@ -2508,6 +2519,17 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 			// Keep the durable intent until the committed index has also
 			// been announced. A restart can then replay the wakeup even
 			// if GetDeviceSequence failed in the original process.
+			if receipt != nil && receipt.rename != nil {
+				pair := receipt.rename
+				if pair.journalKey != "" && pair.outcomes[pair.source] == "committed" && pair.outcomes[pair.target] == "committed" {
+					if clearErr := f.db.DeleteKV(pair.journalKey); clearErr != nil {
+						fail(clearErr)
+						err = errors.Join(err, clearErr)
+					} else {
+						pair.journalKey = ""
+					}
+				}
+			}
 			if committed && status == "committed" && receipt != nil && receipt.journalKey != "" {
 				if clearErr := f.db.DeleteKV(receipt.journalKey); clearErr != nil {
 					fail(clearErr)

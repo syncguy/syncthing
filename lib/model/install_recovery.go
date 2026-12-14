@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -33,12 +34,20 @@ type installIntent struct {
 	Temp       string
 	Transition *installTypeTransition `json:",omitempty"`
 	PreparedID string                 `json:",omitempty"`
+	Rename     *installCaseRename     `json:",omitempty"`
 }
 
 // Recorded before removing a non-regular basis. The identities distinguish
 // the original directory/link, a prepared temporary, and an unrelated item.
 // The durable phase is inferred from their observed locations; neither a
 // pathname nor an absent destination alone is evidence of a completed move.
+// installCaseRename records both index generations for a move of one
+// plaintext physical object, without a versioner.
+type installCaseRename struct {
+	SourceBasis   protocol.FileInfo
+	SourceDeleted protocol.FileInfo
+}
+
 type installTypeTransition struct {
 	BasisID string
 	TempID  string
@@ -136,6 +145,9 @@ func sameInstallGeneration(a, b protocol.FileInfo) bool {
 }
 
 func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent installIntent) error {
+	if intent.Rename != nil {
+		return f.recoverCaseRename(ctx, key, intent)
+	}
 	target := intent.Target
 	local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, target.Name)
 	if err != nil {
@@ -194,6 +206,125 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		}
 	}
 	return errors.New("installation state ambiguous; retained intent blocks scan and pull")
+}
+
+// Recovery must see the exact spelling, not merely the same path on a
+// case-insensitive filesystem. Only the other recorded spelling is allowed
+// as a case conflict; all other lookup errors are ambiguous.
+func (f *folder) caseRenameStat(name, other string) (fs.FileInfo, error) {
+	info, err := f.mtimefs.Lstat(name)
+	var conflict *fs.CaseConflictError
+	if fs.IsNotExist(err) || (other != "" && errors.As(err, &conflict) && conflict.Real == other) {
+		return nil, nil
+	}
+	return info, err
+}
+
+func (f *folder) recoverCaseRename(ctx context.Context, key string, intent installIntent) error {
+	r := intent.Rename
+	source, target := r.SourceBasis.Name, intent.Target.Name
+	if source == "" || source == target || !strings.EqualFold(source, target) ||
+		filepath.Dir(source) != filepath.Dir(target) || r.SourceDeleted.Name != source ||
+		!r.SourceDeleted.IsDeleted() || r.SourceBasis.IsDeleted() || r.SourceBasis.IsInvalid() ||
+		r.SourceBasis.Type != protocol.FileInfoTypeFile || intent.Target.Type != protocol.FileInfoTypeFile ||
+		intent.Target.IsDeleted() || intent.Target.IsInvalid() || len(intent.Target.Encrypted) != 0 ||
+		intent.PreparedID == "" || intent.Transition != nil || (intent.HasBasis && !intent.Basis.IsDeleted()) {
+		return errors.New("invalid case-only rename intent")
+	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(source)); err != nil {
+		return err
+	}
+	src, srcOK, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+	if err != nil {
+		return err
+	}
+	dst, dstOK, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, target)
+	if err != nil {
+		return err
+	}
+	srcDone := srcOK && sameInstallGeneration(src, r.SourceDeleted)
+	dstDone := dstOK && sameInstallGeneration(dst, intent.Target)
+	if (!srcDone && (!srcOK || !sameInstallGeneration(src, r.SourceBasis))) ||
+		(!dstDone && (dstOK != intent.HasBasis || (dstOK && !sameInstallGeneration(dst, intent.Basis)))) {
+		return errors.New("case-only rename index generation changed")
+	}
+	old, err := f.caseRenameStat(source, target)
+	if err != nil {
+		return err
+	}
+	final, err := f.caseRenameStat(target, source)
+	if err != nil {
+		return err
+	}
+	tmp, err := f.caseRenameStat(intent.Temp, "")
+	if err != nil {
+		return err
+	}
+	if old != nil {
+		if final != nil || tmp != nil || srcDone || dstDone {
+			return errors.New("ambiguous original case-only rename object")
+		}
+		if err := f.checkInstallObject(source, intent.PreparedID); err != nil {
+			return err
+		}
+		matches, err := f.matchesInstallFile(ctx, r.SourceBasis)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return errors.New("case-only rename original content changed")
+		}
+		return f.db.DeleteKV(key)
+	}
+	if tmp != nil {
+		if final != nil || srcDone || dstDone {
+			return errors.New("ambiguous temporary case-only rename object")
+		}
+		if err := f.checkInstallObject(intent.Temp, intent.PreparedID); err != nil {
+			return err
+		}
+		// Use the normal metadata and install path, but keep publication
+		// private until both recorded index generations are reconciled.
+		receiver := &sendReceiveFolder{folder: f}
+		snapshot, err := receiver.verifyRenameContent(ctx, intent.Temp, intent.Target)
+		if err != nil {
+			return err
+		}
+		jobs := make(chan dbUpdateJob, 1)
+		scans := make(chan string, 1)
+		if err := receiver.performFinishWithReceipt(intent.Target, intent.Basis, intent.HasBasis, intent.Temp, jobs, scans, nil, nil, snapshot); err != nil {
+			return err
+		}
+	}
+	matches, err := f.matchesInstalledTarget(ctx, intent)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New("case-only rename target identity or contents unconfirmed")
+	}
+	var pending []protocol.FileInfo
+	if !dstDone {
+		pending = append(pending, intent.Target)
+	}
+	if !srcDone {
+		pending = append(pending, r.SourceDeleted)
+	}
+	if len(pending) > 0 {
+		committed, err := f.updateLocalsFromPullingResult(pending)
+		if !committed || err != nil {
+			return err
+		}
+	} else {
+		// The higher sequence covers both committed names.
+		if src.Sequence > dst.Sequence {
+			dst = src
+		}
+		if err := f.notifyRecoveredIndex(dst); err != nil {
+			return err
+		}
+	}
+	return f.db.DeleteKV(key)
 }
 
 func (f *folder) checkInstallObject(name, expected string) error {

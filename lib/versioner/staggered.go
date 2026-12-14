@@ -32,6 +32,7 @@ type staggered struct {
 	versionsFs      fs.Filesystem
 	interval        [4]interval
 	copyRangeMethod fs.CopyRangeMethod
+	minDiskFree     config.Size
 }
 
 func newStaggered(cfg config.FolderConfiguration) Versioner {
@@ -53,6 +54,7 @@ func newStaggered(cfg config.FolderConfiguration) Versioner {
 			{7 * 24 * 60 * 60, maxAge},        // next year -> 1 week between versions
 		},
 		copyRangeMethod: cfg.CopyRangeMethod.ToFS(),
+		minDiskFree:     cfg.MinDiskFree,
 	}
 
 	l.Debugf("instantiated %#v", s)
@@ -116,7 +118,7 @@ func (v *staggered) toRemove(versions []string, now time.Time) []string {
 // Archive moves the named file away to a version archive. If this function
 // returns nil, the named file does not exist any more (has been archived).
 func (v *staggered) Archive(filePath string) error {
-	if err := archiveFile(v.copyRangeMethod, v.folderFs, v.versionsFs, filePath, TagFilename); err != nil {
+	if err := archiveFile(v.copyRangeMethod, v.folderFs, v.versionsFs, filePath, TagFilename, v.minDiskFree); err != nil {
 		return err
 	}
 

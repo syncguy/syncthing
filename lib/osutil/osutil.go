@@ -34,11 +34,11 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 // process-wide rename lock as RenameOrCopy. Cross-filesystem copies use
 // exclusive creation. Native rename still requires the ordinary Syncthing
 // single-writer assumption (a foreign writer can race the pathname check).
-func RenameOrCopyNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) error {
-	return renameOrCopy(method, src, dst, from, to, true)
+func RenameOrCopyNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, beforeCopy ...func(int64) error) error {
+	return renameOrCopy(method, src, dst, from, to, true, beforeCopy...)
 }
 
-func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, noReplace bool) error {
+func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, noReplace bool, beforeCopy ...func(int64) error) error {
 	renameLock.Lock()
 	defer renameLock.Unlock()
 
@@ -76,7 +76,7 @@ func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 
 		// Everything is sad, do a copy and delete.
 		if noReplace {
-			if err := copyFileNoReplace(method, src, dst, from, to); err != nil {
+			if err := copyFileNoReplace(method, src, dst, from, to, beforeCopy...); err != nil {
 				return err
 			}
 			// Retain the complete archive if removing the source fails.
@@ -151,7 +151,7 @@ func requireAbsent(filesystem fs.Filesystem, name string) error {
 
 // Exclusive creation protects pre-existing archives even on the copy
 // fallback. Close both handles before permitting removal of the source.
-func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) (retErr error) {
+func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, beforeCopy ...func(int64) error) (retErr error) {
 	in, err := src.Open(from)
 	if err != nil {
 		return err
@@ -163,6 +163,13 @@ func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, 
 	}
 	if !info.IsRegular() {
 		return errors.New("non-regular archive source")
+	}
+	// Consult the actual opened source size, not a deleted index entry,
+	// immediately before creating a destination on a different filesystem.
+	for _, check := range beforeCopy {
+		if err := check(info.Size()); err != nil {
+			return err
+		}
 	}
 	out, err := dst.OpenFile(to, fs.OptWriteOnly|fs.OptCreate|fs.OptExclusive, info.Mode()&fs.ModePerm)
 	if err != nil {

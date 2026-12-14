@@ -1140,7 +1140,15 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	}()
 
 	if f.versioner != nil {
-		err = f.CheckAvailableSpace(uint64(source.Size)) //nolint:gosec
+		var actual fs.FileInfo
+		actual, err = f.mtimefs.Lstat(source.Name)
+		if err == nil {
+			if !actual.IsRegular() || actual.Size() < 0 || actual.Size() != cur.Size {
+				err = errModified
+			} else {
+				err = f.CheckAvailableSpace(uint64(actual.Size())) //nolint:gosec
+			}
+		}
 		if err == nil {
 			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
 			if err == nil {

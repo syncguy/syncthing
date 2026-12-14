@@ -139,17 +139,17 @@ func retrieveVersions(fileSystem fs.Filesystem) (map[string][]FileVersion, error
 
 type fileTagger func(string, string) string
 
-func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger) error {
-	_, err := archiveFileWithPath(method, srcFs, dstFs, filePath, tagger)
+func archiveFile(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger, reserve ...config.Size) error {
+	_, err := archiveFileWithPath(method, srcFs, dstFs, filePath, tagger, reserve...)
 	return err
 }
 
 // Return the exact archive name on success; recovery must not guess by time.
-func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger) (string, error) {
-	return archiveFileWithPathAt(method, srcFs, dstFs, filePath, tagger, time.Now())
+func archiveFileWithPath(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger, reserve ...config.Size) (string, error) {
+	return archiveFileWithPathAt(method, srcFs, dstFs, filePath, tagger, time.Now(), reserve...)
 }
 
-func archiveFileWithPathAt(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger, now time.Time) (string, error) {
+func archiveFileWithPathAt(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, filePath string, tagger fileTagger, now time.Time, reserve ...config.Size) (string, error) {
 	filePath = osutil.NativeFilename(filePath)
 	info, err := srcFs.Lstat(filePath)
 	if fs.IsNotExist(err) {
@@ -191,7 +191,7 @@ func archiveFileWithPathAt(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem
 		// Trashcan intentionally retains only the last version.
 		err = osutil.RenameOrCopy(method, srcFs, dstFs, filePath, dst)
 	} else {
-		err = osutil.RenameOrCopyNoReplace(method, srcFs, dstFs, filePath, dst)
+		err = osutil.RenameOrCopyNoReplace(method, srcFs, dstFs, filePath, dst, archiveCopySpaceCheck(dstFs, dst, reserve...))
 	}
 	if err != nil {
 		return "", err
@@ -206,6 +206,35 @@ func archiveFileWithPathAt(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem
 
 	_ = dstFs.Chtimes(dst, mtime, mtime)
 	return dst, nil
+}
+
+// The check is evaluated only for a real copy fallback, not a cheap
+// same-volume rename. Use the destination parent, which can be on a
+// different volume from the source or the folder root.
+func archiveCopySpaceCheck(dst fs.Filesystem, name string, reserve ...config.Size) func(int64) error {
+	return func(size int64) error {
+		if size < 0 {
+			return errors.New("invalid archive source size")
+		}
+		if len(reserve) == 0 || reserve[0].BaseValue() <= 0 {
+			return nil
+		}
+		usage, err := dst.Usage(filepath.Dir(name))
+		if err != nil {
+			return fmt.Errorf("checking archive destination space: %w", err)
+		}
+		if uint64(size) > usage.Free {
+			return errors.New("insufficient space for archive copy")
+		}
+		usage.Free -= uint64(size)
+		if reserve[0].Percentage() && usage.Total == 0 {
+			return errors.New("unknown archive volume capacity")
+		}
+		if err := config.CheckFreeSpace(reserve[0], usage); err != nil {
+			return fmt.Errorf("insufficient archive destination reserve: %w", err)
+		}
+		return nil
+	}
 }
 
 // dupDirTree ensures folderPath exists in dstFs, copying permissions mostly

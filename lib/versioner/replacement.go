@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/osutil"
 )
@@ -33,11 +34,11 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 	case simple:
 		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
 			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
-		})
+		}, v.minDiskFree)
 	case *staggered:
 		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
 			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
-		})
+		}, v.minDiskFree)
 	case *trashcan:
 		return prepareReplacementArchive(v.copyRangeMethod, v.folderFs, v.versionsFs, path, func(name, _ string) string {
 			return name
@@ -55,17 +56,17 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 	}
 }
 
-func prepareReplacementArchive(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func()) (func(bool) error, error) {
-	return prepareReplacementArchiveAt(method, src, dst, path, tagger, cleanup, time.Now())
+func prepareReplacementArchive(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func(), reserve ...config.Size) (func(bool) error, error) {
+	return prepareReplacementArchiveAt(method, src, dst, path, tagger, cleanup, time.Now(), reserve...)
 }
 
-func prepareReplacementArchiveAt(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func(), now time.Time) (func(bool) error, error) {
+func prepareReplacementArchiveAt(method fs.CopyRangeMethod, src, dst fs.Filesystem, path string, tagger fileTagger, cleanup func(), now time.Time, reserve ...config.Size) (func(bool) error, error) {
 	path = osutil.NativeFilename(path)
 	original, err := src.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	archived, err := archiveFileWithPathAt(method, src, dst, path, tagger, now)
+	archived, err := archiveFileWithPathAt(method, src, dst, path, tagger, now, reserve...)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +100,7 @@ func prepareReplacementArchiveAt(method fs.CopyRangeMethod, src, dst fs.Filesyst
 		}
 		// Restore from the exact archive. This is best effort; another
 		// process can still race the path check and the move.
-		if err := osutil.RenameOrCopyNoReplace(method, dst, src, archived, path); err != nil {
+		if err := osutil.RenameOrCopyNoReplace(method, dst, src, archived, path, archiveCopySpaceCheck(src, path, reserve...)); err != nil {
 			return fmt.Errorf("restoring archive %s: %w", archived, err)
 		}
 		return src.Chtimes(path, original.ModTime(), original.ModTime())

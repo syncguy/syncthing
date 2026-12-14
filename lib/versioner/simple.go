@@ -28,6 +28,7 @@ type simple struct {
 	folderFs        fs.Filesystem
 	versionsFs      fs.Filesystem
 	copyRangeMethod fs.CopyRangeMethod
+	minDiskFree     config.Size
 }
 
 func newSimple(cfg config.FolderConfiguration) Versioner {
@@ -48,6 +49,7 @@ func newSimple(cfg config.FolderConfiguration) Versioner {
 		folderFs:        cfg.Filesystem(),
 		versionsFs:      versionerFsFromFolderCfg(cfg),
 		copyRangeMethod: cfg.CopyRangeMethod.ToFS(),
+		minDiskFree:     cfg.MinDiskFree,
 	}
 
 	l.Debugf("instantiated %#v", s)
@@ -57,7 +59,7 @@ func newSimple(cfg config.FolderConfiguration) Versioner {
 // Archive moves the named file away to a version archive. If this function
 // returns nil, the named file does not exist any more (has been archived).
 func (v simple) Archive(filePath string) error {
-	err := archiveFile(v.copyRangeMethod, v.folderFs, v.versionsFs, filePath, TagFilename)
+	err := archiveFile(v.copyRangeMethod, v.folderFs, v.versionsFs, filePath, TagFilename, v.minDiskFree)
 	if err != nil {
 		return err
 	}

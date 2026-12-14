@@ -128,9 +128,9 @@ jobs:
           New-Item -ItemType Directory -Path $reports -Force | Out-Null
           git rev-parse HEAD | Set-Content "$reports/source.txt"
           go version | Set-Content "$reports/go-version.txt"
-          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
+          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier|TestInstallRecoveryRescanNewTicket|TestInstallRecoveryRescanRetryTimer)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
           if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
-          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier')) {
+          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer')) {
             if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
           }
           go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"

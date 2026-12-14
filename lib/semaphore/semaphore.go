@@ -14,6 +14,7 @@ import (
 type Semaphore struct {
 	max       int
 	available int
+	used      int // actual granted amount, including debt after a capacity decrease
 	mut       sync.Mutex
 	cond      *sync.Cond
 }
@@ -30,7 +31,28 @@ func New(max int) *Semaphore {
 	return &s
 }
 
+// TakeWithContext and Give are the fixed-capacity compatibility API.
+// Callers whose capacity may change must use AcquireWithContext.
 func (s *Semaphore) TakeWithContext(ctx context.Context, size int) error {
+	_, err := s.takeCancelable(ctx, size)
+	return err
+}
+
+func (s *Semaphore) Take(size int) {
+	_, _ = s.takeInner(context.Background(), size)
+}
+
+// AcquireWithContext returns a release function for the actual grant.
+// Call it exactly once, even if the capacity changes before release.
+func (s *Semaphore) AcquireWithContext(ctx context.Context, size int) (func(), error) {
+	granted, err := s.takeCancelable(ctx, size)
+	if err != nil {
+		return nil, err
+	}
+	return func() { s.Give(granted) }, nil
+}
+
+func (s *Semaphore) takeCancelable(ctx context.Context, size int) (int, error) {
 	// Synchronize the cancellation notification with the condition check and
 	// Wait so a broadcast cannot be lost just before the waiter registers.
 	stop := context.AfterFunc(ctx, func() {
@@ -42,56 +64,36 @@ func (s *Semaphore) TakeWithContext(ctx context.Context, size int) error {
 	return s.takeInner(ctx, size)
 }
 
-func (s *Semaphore) Take(size int) {
-	_ = s.takeInner(context.Background(), size)
-}
-
-func (s *Semaphore) takeInner(ctx context.Context, size int) error {
+func (s *Semaphore) takeInner(ctx context.Context, size int) (int, error) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
-		if size > s.max {
-			size = s.max
-		}
-		if size <= s.available {
-			break
+		// Recompute from the original request after every capacity change.
+		granted := min(max(size, 0), s.max)
+		if granted <= s.available {
+			s.used += granted
+			s.available = max(0, s.max-s.used)
+			return granted, nil
 		}
 		s.cond.Wait()
 	}
-	s.available -= size
-	return nil
 }
 
 func (s *Semaphore) Give(size int) {
 	s.mut.Lock()
-	if size > s.max {
-		size = s.max
-	}
-	if s.available+size > s.max {
-		s.available = s.max
-	} else {
-		s.available += size
-	}
+	s.used -= min(max(size, 0), s.used)
+	s.available = max(0, s.max-s.used)
 	s.cond.Broadcast()
 	s.mut.Unlock()
 }
 
 func (s *Semaphore) SetCapacity(capacity int) {
-	if capacity < 0 {
-		capacity = 0
-	}
 	s.mut.Lock()
-	diff := capacity - s.max
-	s.max = capacity
-	s.available += diff
-	if s.available < 0 {
-		s.available = 0
-	} else if s.available > s.max {
-		s.available = s.max
-	}
+	s.max = max(0, capacity)
+	s.available = max(0, s.max-s.used)
 	s.cond.Broadcast()
 	s.mut.Unlock()
 }
@@ -108,14 +110,30 @@ func (s *Semaphore) Available() int {
 type MultiSemaphore []*Semaphore
 
 func (s MultiSemaphore) TakeWithContext(ctx context.Context, size int) error {
-	for _, limiter := range s {
-		if limiter != nil {
-			if err := limiter.TakeWithContext(ctx, size); err != nil {
-				return err
-			}
+	_, err := s.AcquireWithContext(ctx, size)
+	return err
+}
+
+// AcquireWithContext retains exact grants and rolls back a partially
+// acquired prefix on cancellation, in reverse acquisition order.
+func (s MultiSemaphore) AcquireWithContext(ctx context.Context, size int) (func(), error) {
+	releases := make([]func(), 0, len(s))
+	release := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
 		}
 	}
-	return nil
+	for _, limiter := range s {
+		if limiter != nil {
+			give, err := limiter.AcquireWithContext(ctx, size)
+			if err != nil {
+				release()
+				return nil, err
+			}
+			releases = append(releases, give)
+		}
+	}
+	return release, nil
 }
 
 func (s MultiSemaphore) Take(size int) {

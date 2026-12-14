@@ -124,7 +124,7 @@ jobs:
           PY
       - name: Test protocol, scanner, SQLite, model and configuration
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
-        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs
+        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore
       - name: Check concurrent puller state
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
@@ -135,6 +135,15 @@ jobs:
           grep -q '^--- PASS: TestRollingFinderCopier' /tmp/rolling-race.txt
           for testname in TestRollingCoordinatorAdmissionReasons TestRollingCoordinatorTimeout TestRollingCoordinatorReadyCompetitor TestIndexReceiptRenamePair TestIndexReceiptSources TestIndexReceiptReusedAndZeroThroughCommit TestRollingFinderGenerationAfterScan TestPullGenerationMissingDestination TestPullGenerationAfterCommit TestSamePullGeneration TestCheckPullGeneration TestPerformFinishGuardPreservesDestination TestNativeVerifiedWriteAfterSourceMutation TestEncryptedRevertFailedRemoveKeepsIndex TestTempLifecycleDurabilityFailurePreventsInstall TestInstallRecoverySQLiteRestart TestDBUpdaterCancelsBeforeScanNotification TestInstallReplacementRollback TestTempLifecycleIdentityBeforeWriteAndInstall TestTempLifecyclePreserveOnHashFailure TestHandleFileRejectsDescriptorsPreservesTemp TestReusedPositionsBeforePublication TestWeakHashLocalAcceptance TestWeakHashLocalZeroAcceptance TestRollingCoordinatorReservedPrefix TestRollingCoordinatorAlreadyReadyCompetitor TestRollingCoordinatorFailedCompetitorClaim TestRollingCoordinatorDeadlineAtClaim TestRollingPolicyP1 TestRollingPolicyFairness TestAcceptedSourceProgress TestValidateAcceptedBlocks TestFinalCloseRejectsDuplicateAcceptedBlock TestNetworkTicketAtomicCompletion TestNetworkTicketRejectsDescriptorAndForeignOwner TestNetworkTicketDuplicateDelivery TestProgressEmitter TestProgressEmitterServe TestProgressEmitterDisableReplay TestProgressEmitterInterruptedForget TestProgressEmitterBlockedSendDisable TestProgressEmitterIncomingPromotion TestProgressEmitterOutgoingPromotionGate TestDeviceDownloadStateReplayAndReset TestSendDownloadProgressMessages TestPullOwnershipFailureWaitsForLastOwner TestFileContextCancellationRetiresReservedTicket TestPullCtxCancel TestPullEmptyBlock TestTempLifecycleConcurrentOpen; do
             grep -q "^--- PASS: ${testname} " /tmp/rolling-race.txt
+          done
+      - name: Check dynamic I/O capacity and cancellation under race detector
+        if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=3 -v ./lib/semaphore | tee /tmp/rolling-semaphore.txt
+          for testname in TestCapacityDebtExactGrant TestMultiSemaphoreCancellationRollback; do
+            test "$(grep -c "^--- PASS: ${testname} " /tmp/rolling-semaphore.txt)" -eq 3
           done
       - name: Check fake filesystem identity under race detector
         shell: bash

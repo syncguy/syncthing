@@ -457,10 +457,11 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 	if f.Type != config.FolderTypeSendOnly {
 		f.setState(FolderSyncWaiting)
 
-		if err := f.ioLimiter.TakeWithContext(ctx, 1); err != nil {
+		release, err := f.ioLimiter.AcquireWithContext(ctx, 1)
+		if err != nil {
 			return true, err
 		}
-		defer f.ioLimiter.Give(1)
+		defer release()
 	}
 
 	startTime := time.Now()
@@ -527,10 +528,11 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 
 	f.setState(FolderScanWaiting)
 
-	if err := f.ioLimiter.TakeWithContext(ctx, 1); err != nil {
+	release, err := f.ioLimiter.AcquireWithContext(ctx, 1)
+	if err != nil {
 		return err
 	}
-	defer f.ioLimiter.Give(1)
+	defer release()
 
 	metricFolderScans.WithLabelValues(f.ID).Inc()
 	scanCtx, cancel := context.WithCancel(ctx)
@@ -1066,10 +1068,11 @@ func (f *folder) scanTimerFired(ctx context.Context) error {
 func (f *folder) versionCleanupTimerFired(ctx context.Context) {
 	f.setState(FolderCleanWaiting)
 
-	if err := f.ioLimiter.TakeWithContext(ctx, 1); err != nil {
+	release, err := f.ioLimiter.AcquireWithContext(ctx, 1)
+	if err != nil {
 		return
 	}
-	defer f.ioLimiter.Give(1)
+	defer release()
 
 	f.setState(FolderCleaning)
 

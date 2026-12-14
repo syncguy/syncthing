@@ -2124,13 +2124,16 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 // in reverse order.
 func newLimitedRequestResponse(size int, limiters ...*semaphore.Semaphore) *requestResponse {
 	multi := semaphore.MultiSemaphore(limiters)
-	multi.Take(size)
+	release, err := multi.AcquireWithContext(context.Background(), size)
+	if err != nil {
+		panic(err) // a background context cannot be cancelled
+	}
 
 	res := newRequestResponse(size)
 
 	go func() {
 		res.Wait()
-		multi.Give(size)
+		release()
 	}()
 
 	return res

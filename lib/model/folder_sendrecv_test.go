@@ -266,14 +266,15 @@ func TestNativeCopyBufferOnCandidate(t *testing.T) {
 	if f.copyBlockFromFolder(t.Context(), f.ID, block, state, f.Filesystem(), getBuffer) || calls != 0 {
 		t.Fatalf("empty candidate list obtained buffer: %d", calls)
 	}
-	if f.copyBlockFromFile(t.Context(), "missing", 0, state, f.Filesystem(), block, getBuffer) || calls != 0 {
+	if f.copyBlockFromFile(t.Context(), "missing", 0, state, f.Filesystem(), block, getBuffer).ok || calls != 0 {
 		t.Fatalf("missing source obtained buffer: %d", calls)
 	}
 	writeFile(t, f.Filesystem(), "candidate", payload)
-	if !f.copyBlockFromFile(t.Context(), "candidate", 0, state, f.Filesystem(), block, getBuffer) || calls != 1 {
+	result := f.copyBlockFromFile(t.Context(), "candidate", 0, state, f.Filesystem(), block, getBuffer)
+	if !result.ok || calls != 1 {
 		t.Fatalf("valid source was not copied: calls=%d error=%v", calls, s.failed())
 	}
-	if !s.acceptCopy(block, pullerNativeOther) || !s.releaseProducer() {
+	if !s.acceptCopyResult(block, result) || !s.releaseProducer() {
 		t.Fatal("failed to accept candidate")
 	}
 	if ok, err := s.finalClose(); !ok || err != nil {

@@ -412,36 +412,6 @@ func hasMissingWeakHashes(blocks []protocol.BlockInfo) bool {
 	return false
 }
 
-// rememberWeak is called only after SHA verification and successful writing of buf.
-// A received nonzero signature is a hint, not something to rehash.
-func (s *sharedPullerState) rememberWeak(block protocol.BlockInfo, buf []byte) {
-	if s.collectWeak && block.WeakHash == 0 && block.Size > 0 && len(buf) == block.Size {
-		s.rememberWeakValue(block, adler32.Checksum(buf))
-	}
-}
-
-func (s *sharedPullerState) rememberWeakZero(block protocol.BlockInfo) {
-	if s.collectWeak && block.WeakHash == 0 && block.IsEmpty() {
-		s.rememberWeakValue(block, uint32(block.Size%65521)<<16|1)
-	}
-}
-
-// The completion counters are decremented only after recording the value.
-func (s *sharedPullerState) rememberWeakValue(block protocol.BlockInfo, value uint32) {
-	idx := int(block.Offset / int64(s.file.BlockSize()))
-	if idx < 0 || idx >= len(s.weakHashes) {
-		return
-	}
-	target := s.file.Blocks[idx]
-	if target.WeakHash != 0 || target.Offset != block.Offset || target.Size != block.Size || !slices.Equal(target.Hash, block.Hash) {
-		return
-	}
-	s.mut.Lock()
-	s.weakHashes[idx] = value
-	s.weakComputed[idx] = true
-	s.mut.Unlock()
-}
-
 // finishedFile is used after successful finalClose, never to publish partial files.
 func (s *sharedPullerState) finishedFile() protocol.FileInfo {
 	s.mut.RLock()
@@ -481,8 +451,14 @@ type pullResult struct {
 }
 
 func (s *sharedPullerState) verifiedPullResult(block protocol.BlockInfo, buf []byte) pullResult {
-	result := pullResult{ok: true, source: pullerNetwork}
-	if s.collectWeak && block.WeakHash == 0 && block.Size > 0 {
+	return s.verifiedBlockResult(block, buf, pullerNetwork)
+}
+
+// The signature is only a scalar result until the corresponding position
+// is accepted under mut. The verified buffer need not be retained.
+func (s *sharedPullerState) verifiedBlockResult(block protocol.BlockInfo, buf []byte, source pullerSource) pullResult {
+	result := pullResult{ok: true, source: source}
+	if s.collectWeak && block.WeakHash == 0 && block.Size > 0 && len(buf) == block.Size {
 		result.weak = adler32.Checksum(buf)
 		result.weakComputed = true
 	}
@@ -548,6 +524,10 @@ func (s *sharedPullerState) cancelFailedWork() {
 // acceptCopy publishes a verified local write only while the producer still
 // owns a healthy file. A failed or duplicate position is never advertised.
 func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSource) bool {
+	return s.acceptCopyResult(block, pullResult{ok: true, source: source})
+}
+
+func (s *sharedPullerState) acceptCopyResult(block protocol.BlockInfo, result pullResult) bool {
 	s.mut.Lock()
 	if s.err != nil {
 		s.mut.Unlock()
@@ -559,7 +539,7 @@ func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSo
 		idx, err = s.targetIndexLocked(block)
 	}
 	if err == nil && (!s.producerHeld || s.finishQueued || s.closing || s.closed ||
-		s.copyNeeded <= 0 || s.positions[idx] != 0 || source >= pullerNetwork ||
+		s.copyNeeded <= 0 || s.positions[idx] != 0 || !result.ok || result.source >= pullerNetwork ||
 		int64(block.Size) > s.file.Size-s.acceptedBytes) {
 		err = errors.New("invalid local block acceptance")
 	}
@@ -571,7 +551,8 @@ func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSo
 		}
 		return false
 	}
-	metric := s.acceptBlockLocked(idx, block, source, false)
+	s.acceptWeakLocked(idx, result)
+	metric := s.acceptBlockLocked(idx, block, result.source, false)
 	s.mut.Unlock()
 	metricFolderProcessedBytesTotal.WithLabelValues(s.folder, metric).Add(float64(block.Size))
 	return true
@@ -579,6 +560,15 @@ func (s *sharedPullerState) acceptCopy(block protocol.BlockInfo, source pullerSo
 
 func (s *sharedPullerState) copyDone(block protocol.BlockInfo) {
 	s.acceptCopy(block, pullerNativeOther)
+}
+
+// Called under mut after validating the target and its ownership.
+func (s *sharedPullerState) acceptWeakLocked(idx int, result pullResult) {
+	if result.weakComputed && s.collectWeak && s.file.Blocks[idx].WeakHash == 0 &&
+		idx < len(s.weakHashes) && idx < len(s.weakComputed) {
+		s.weakHashes[idx] = result.weak
+		s.weakComputed[idx] = true
+	}
 }
 
 // Called only after descriptor, ownership, health and source validation.
@@ -778,11 +768,7 @@ func (s *sharedPullerState) completeTicket(ctx context.Context, ticket *networkT
 	}
 	changed := s.markFailureLocked(err)
 	if s.err == nil {
-		if result.weakComputed && s.collectWeak && ticket.block.WeakHash == 0 &&
-			ticket.index < len(s.weakHashes) && ticket.index < len(s.weakComputed) {
-			s.weakHashes[ticket.index] = result.weak
-			s.weakComputed[ticket.index] = true
-		}
+		s.acceptWeakLocked(ticket.index, result)
 		metric = s.acceptBlockLocked(ticket.index, ticket.block, result.source, true)
 	} else {
 		// Failed bytes remain unaccepted. Return them to the incomplete

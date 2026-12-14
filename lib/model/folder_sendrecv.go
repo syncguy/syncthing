@@ -1498,8 +1498,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				if _, err := state.tempFile(); err != nil {
 					break blocks
 				}
-				state.rememberWeakZero(block)
-				if !state.acceptCopy(block, pullerZero) {
+				if !state.acceptCopyResult(block, state.zeroPullResult(block)) {
 					break blocks
 				}
 				continue
@@ -1584,8 +1583,9 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 
 	// Check for the block in the current version of the file
 	if idx, ok := state.curFileBlocks[string(block.Hash)]; ok {
-		if f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, getBuffer) {
-			return state.acceptCopy(block, pullerNativeOrigin)
+		if result := f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, getBuffer); result.ok {
+			result.source = pullerNativeOrigin
+			return state.acceptCopyResult(block, result)
 		}
 		if state.failed() != nil {
 			return false
@@ -1627,7 +1627,8 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 	}
 
 	for _, e := range candidates {
-		if !f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, getBuffer) {
+		result := f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, getBuffer)
+		if !result.ok {
 			if state.failed() != nil {
 				return false
 			}
@@ -1635,28 +1636,28 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 		}
 
 		if folderID == f.ID && e.FileName == state.file.Name {
-			return state.acceptCopy(block, pullerNativeOrigin)
+			result.source = pullerNativeOrigin
 		}
-		return state.acceptCopy(block, pullerNativeOther)
+		return state.acceptCopyResult(block, result)
 	}
 
 	return false
 }
 
-// Returns true when the block was successfully copied.
+// Returns an unpublished result of the local write.
 // getBuffer returns a reusable buffer sized for this block.
-func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, getBuffer func() []byte) bool {
+func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, getBuffer func() []byte) pullResult {
 	fd, err := ffs.Open(srcName)
 	if err != nil {
 		f.sl.DebugContext(ctx, "Failed to open source file for block copy", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
-		return false
+		return pullResult{}
 	}
 	defer fd.Close()
 
 	buf := getBuffer()
 	if err := readExactAt(fd, buf, srcOffset); err != nil {
 		f.sl.DebugContext(ctx, "Failed to read block from file", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
-		return false
+		return pullResult{}
 	}
 
 	// Hash is not SHA256 as it's an encrypted hash token. In that
@@ -1665,14 +1666,14 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	if f.Type != config.FolderTypeReceiveEncrypted {
 		if err := f.verifyBuffer(buf, block); err != nil {
 			f.sl.DebugContext(ctx, "Failed to verify block buffer", slogutil.Error(err))
-			return false
+			return pullResult{}
 		}
 	}
 
 	dstFd, err := state.tempFile()
 	if err != nil {
 		// State is already marked as failed when an error is returned here.
-		return false
+		return pullResult{}
 	}
 
 	buffered := f.CopyRangeMethod == config.CopyRangeMethodStandard || (state.collectWeak && block.Size > 0 && block.WeakHash == 0)
@@ -1687,14 +1688,14 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	}
 	if err != nil {
 		state.fail(fmt.Errorf("dst write: %w", err))
-		return false
+		return pullResult{}
 	}
 	// CopyRange may read the source again; only the buffered path can attest
 	// that the same verified bytes were written.
 	if buffered {
-		state.rememberWeak(block, buf)
+		return state.verifiedBlockResult(block, buf, pullerNativeOther)
 	}
-	return true
+	return pullResult{ok: true, source: pullerNativeOther}
 }
 
 func (*sendReceiveFolder) verifyBuffer(buf []byte, block protocol.BlockInfo) error {

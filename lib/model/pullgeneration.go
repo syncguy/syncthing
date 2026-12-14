@@ -18,6 +18,7 @@ import (
 )
 
 var errPullGenerationChanged = errors.New("pull generation changed")
+var errRollingBasisModified = errors.New("rolling local basis modified")
 
 // Compare the version, ordered strong blocks and metadata, not the provider's
 // sequence or weak signatures. Offsets are derived from ordered block lengths.
@@ -76,4 +77,15 @@ func checkPullGeneration(ctx context.Context, database pullGenerationReader, fol
 		return fmt.Errorf("%w: local basis", errPullGenerationChanged)
 	}
 	return ctx.Err()
+}
+
+// installedGenerationObsolete runs after a confirmed index commit. A new
+// global target must not change the receipt's already committed outcome.
+func installedGenerationObsolete(database pullGenerationReader, folder string, installed protocol.FileInfo) (bool, error) {
+	global, ok, err := database.GetGlobalFile(folder, installed.Name)
+	if err != nil {
+		return false, err
+	}
+	return !ok || global.IsInvalid() || global.IsIgnored() || global.IsDeleted() ||
+		global.Type != protocol.FileInfoTypeFile || !sameInstallGeneration(installed, global), nil
 }

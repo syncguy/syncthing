@@ -124,9 +124,10 @@ type dbUpdateJob struct {
 // fileIndexReceipt contains only scalar accounting data, never the pull state
 // or its buffers. An installed file is not a confirmed index update.
 type fileIndexReceipt struct {
-	attemptID  uint64
-	installed  time.Time
-	journalKey string
+	attemptID        uint64
+	installed        time.Time
+	journalKey       string
+	verifyGeneration bool
 
 	reused, copied, pulled, origin, shifted, minBlocks int
 }
@@ -2090,6 +2091,10 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 				return err
 			}
 		}
+		if receipt != nil && receipt.verifyGeneration && hasCurFile && !curFile.IsDeleted() &&
+			!curFile.IsInvalid() && curFile.Type == protocol.FileInfoTypeFile {
+			return fmt.Errorf("%w: indexed destination disappeared", errRollingBasisModified)
+		}
 		if err := recordIntent(); err != nil {
 			return err
 		}
@@ -2212,7 +2217,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				err = ctx.Err()
 			}
 			if err == nil {
-				receipt = &fileIndexReceipt{attemptID: state.attemptID}
+				receipt = &fileIndexReceipt{attemptID: state.attemptID, verifyGeneration: state.verifyGeneration}
 				state.mut.RLock()
 				receipt.reused = state.reused
 				receipt.copied = state.copyTotal
@@ -2234,11 +2239,15 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				} else {
 					err = f.performFinishWithReceipt(state.finishedFile(), state.curFile, state.hasCurFile, state.tempName, dbUpdateChan, scanChan, receipt, beforeInstall)
 				}
-				if errors.Is(err, errPullGenerationChanged) {
-					f.SchedulePull()
-				}
 			}
 
+			// An obsolete attempt can fail before finalClose, e.g. inside Finder.
+			if errors.Is(err, errPullGenerationChanged) {
+				f.SchedulePull()
+			}
+			if errors.Is(err, errRollingBasisModified) && scanChan != nil {
+				scanChan <- state.file.Name
+			}
 			if err != nil {
 				f.newPullError(state.file.Name, fmt.Errorf("finishing: %w", err))
 			}
@@ -2317,6 +2326,16 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 		}
 		for i, receipt := range receipts {
 			f.resolveIndexReceipt(files[i], receipt, status, err)
+			if committed && receipt != nil && receipt.verifyGeneration {
+				// Keep the confirmed installed version and arrange another
+				// pull if the global target has moved during installation.
+				if stale, checkErr := installedGenerationObsolete(f.db, f.folderID, files[i]); stale || checkErr != nil {
+					f.SchedulePull()
+					if checkErr != nil {
+						f.sl.Warn("Checking installed generation", slogutil.FilePath(files[i].Name), slogutil.Error(checkErr))
+					}
+				}
+			}
 			if committed && receipt != nil && receipt.journalKey != "" {
 				if clearErr := f.db.DeleteKV(receipt.journalKey); clearErr != nil {
 					fail(clearErr)

@@ -409,3 +409,135 @@ func TestRollingCandidateOrder(t *testing.T) {
 		t.Fatal("Finder offsets mutated")
 	}
 }
+
+func TestRollingFinderGenerationAfterScan(t *testing.T) {
+	const size = protocol.MinBlockSize
+	for _, mode := range []string{"global-version", "global-delete", "global-type", "local-version", "weak-only", "source-growth", "source-shrink", "source-missing"} {
+		t.Run(mode, func(t *testing.T) {
+			payload := make([]byte, 8*size)
+			rand.New(rand.NewSource(44)).Read(payload)
+			oldData := append([]byte("shift"), payload...)
+			oldBlocks, err := scanner.Blocks(t.Context(), bytes.NewReader(oldData), size, int64(len(oldData)), nil)
+			must(t, err)
+			old := protocol.FileInfo{Name: "generation.bin", Size: int64(len(oldData)), RawBlockSize: size, Blocks: oldBlocks, Version: protocol.Vector{}.Update(myID.Short())}
+			old.BlocksHash = protocol.BlocksHash(old.Blocks)
+			_, f := setupSendReceiveFolder(t, old)
+			f.WeakHashMinSizeMiB = 1
+			f.blockPullReorderer = inOrderBlockPullReorderer{}
+			writeFile(t, f.Filesystem(), old.Name, oldData)
+			target := old
+			target.Version = old.Version.Update(device1.Short())
+			target.Size = int64(len(payload))
+			target.Blocks, err = scanner.Blocks(t.Context(), bytes.NewReader(payload), size, target.Size, nil)
+			must(t, err)
+			for i := range target.Blocks {
+				b := &target.Blocks[i]
+				b.WeakHash = adler32.Checksum(payload[b.Offset : b.Offset+int64(b.Size)])
+			}
+			target.BlocksHash = protocol.BlocksHash(target.Blocks)
+			must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{target}))
+			target, ok, err := f.db.GetGlobalFile(f.folderID, target.Name)
+			must(t, err)
+			if !ok {
+				t.Fatal("missing global fixture")
+			}
+			in := make(chan copyBlocksState, 1)
+			must(t, f.handleFileWithGenerationCheck(t.Context(), target, in, true))
+			state := <-in
+			defer cleanupSharedPullerState(state.sharedPullerState)
+			must(t, f.revalidateRolling(t.Context(), state.sharedPullerState))
+			physical := true
+			switch mode {
+			case "source-growth":
+				writeFile(t, f.Filesystem(), old.Name, append(oldData, 1))
+			case "source-shrink":
+				writeFile(t, f.Filesystem(), old.Name, oldData[:len(oldData)-1])
+			case "source-missing":
+				must(t, f.Filesystem().Remove(old.Name))
+			default:
+				physical = false
+			}
+			reads := 0
+			scanReads := (len(oldData) + 65535) / 65536
+			ffs := rollingFailFilesystem{
+				Filesystem: f.Filesystem(),
+				name:       old.Name,
+				onRead: func() {
+					reads++
+					if reads != scanReads {
+						return
+					}
+					changed := target
+					device := device1
+					switch mode {
+					case "global-version":
+						changed.Version = changed.Version.Update(device1.Short())
+					case "global-delete", "global-type":
+						changed.Version = changed.Version.Update(device1.Short())
+						changed.Deleted = mode == "global-delete"
+						if mode == "global-type" {
+							changed.Type = protocol.FileInfoTypeDirectory
+						}
+						changed.Size = 0
+						changed.Blocks = nil
+						changed.BlocksHash = nil
+					case "local-version":
+						changed = state.curFile
+						changed.Version = changed.Version.Update(myID.Short())
+						device = protocol.LocalDeviceID
+					case "weak-only":
+						changed.Blocks = slices.Clone(changed.Blocks)
+						changed.Blocks[0].WeakHash++
+					default:
+						t.Fatal("unexpected scan of modified physical source")
+					}
+					must(t, f.db.Update(f.folderID, device, []protocol.FileInfo{changed}))
+				},
+			}
+			remaining := f.copyShiftedBlocks(t.Context(), state, state.blocks, ffs)
+			if mode == "weak-only" {
+				if state.failed() != nil || len(remaining) != 0 || state.Progress().BytesDone != target.Size {
+					t.Fatalf("weak-only update blocked valid search: remaining=%d err=%v", len(remaining), state.failed())
+				}
+				return
+			}
+			want := errPullGenerationChanged
+			wantReads := scanReads
+			if physical {
+				want = errRollingBasisModified
+				wantReads = 0
+			}
+			if !errors.Is(state.failed(), want) || reads != wantReads || len(remaining) != len(target.Blocks) || state.Progress().BytesDone != 0 {
+				t.Fatalf("reads=%d want=%d remaining=%d progress=%+v err=%v", reads, wantReads, len(remaining), state.Progress(), state.failed())
+			}
+			if !state.releaseProducer() {
+				t.Fatal("failed search retained ownership")
+			}
+			finish := make(chan *sharedPullerState, 1)
+			finish <- state.sharedPullerState
+			close(finish)
+			updates := make(chan dbUpdateJob, 1)
+			scans := make(chan string, 1)
+			f.finisherRoutine(t.Context(), finish, updates, scans)
+			if len(updates) != 0 {
+				t.Fatal("obsolete attempt published local index")
+			}
+			if physical {
+				select {
+				case name := <-scans:
+					if name != old.Name {
+						t.Fatal("wrong scan path")
+					}
+				default:
+					t.Fatal("modified physical basis did not schedule a scan")
+				}
+			} else {
+				select {
+				case <-f.pullScheduled:
+				default:
+					t.Fatal("obsolete attempt did not schedule a pull")
+				}
+			}
+		})
+	}
+}

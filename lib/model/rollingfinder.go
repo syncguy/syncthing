@@ -201,9 +201,18 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	before, err := ffs.Lstat(name)
 	if err != nil {
 		reason, stopErr = "lstat_error", err
+		if state.verifyGeneration && fs.IsNotExist(err) {
+			state.fail(fmt.Errorf("%w: indexed source disappeared", errRollingBasisModified))
+		}
 		return blocks
 	}
 	oldSize = before.Size()
+	if state.verifyGeneration && (!before.IsRegular() || oldSize != state.curFile.Size) {
+		reason = "indexed_source_changed"
+		stopErr = fmt.Errorf("%w: indexed size %d, actual size %d", errRollingBasisModified, state.curFile.Size, oldSize)
+		state.fail(stopErr)
+		return blocks
+	}
 	if !before.IsRegular() || oldSize < int64(state.file.BlockSize()) {
 		reason = "invalid_source"
 		return blocks
@@ -211,6 +220,9 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	fd, err := ffs.Open(name)
 	if err != nil {
 		reason, stopErr = "open_error", err
+		if state.verifyGeneration && fs.IsNotExist(err) {
+			state.fail(fmt.Errorf("%w: indexed source disappeared", errRollingBasisModified))
+		}
 		return blocks
 	}
 	defer func() {
@@ -248,6 +260,10 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 				return true
 			}
 		}
+		if state.verifyGeneration && (stopErr == nil || fs.IsNotExist(stopErr)) {
+			stopErr = fmt.Errorf("%w: %s", errRollingBasisModified, reason)
+			state.fail(stopErr)
+		}
 		return false
 	}
 	phase = "before_scan"
@@ -275,6 +291,14 @@ func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlo
 	}()
 	phase = "after_scan"
 	if !stable() {
+		return blocks
+	}
+
+	// Revalidate after the scan, before any candidate read or write.
+	// Use the file context, not the optional search deadline.
+	if err := f.revalidateRolling(ctx, state.sharedPullerState); err != nil {
+		reason, stopErr = "generation_check", err
+		state.fail(err)
 		return blocks
 	}
 

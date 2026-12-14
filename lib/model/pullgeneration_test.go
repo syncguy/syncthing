@@ -148,3 +148,66 @@ func TestPerformFinishGuardPreservesDestination(t *testing.T) {
 		}
 	}
 }
+
+func TestPullGenerationMissingDestination(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	const name = "image"
+	basis := protocol.FileInfo{Name: name, Size: 3}
+	target := basis
+	target.Version = protocol.Vector{}.Update(1)
+	writeFile(t, f.mtimefs, fs.TempName(name), []byte("new"))
+	updates := make(chan dbUpdateJob, 1)
+	scans := make(chan string, 1)
+	receipt := &fileIndexReceipt{verifyGeneration: true}
+	err := f.performFinishWithReceipt(target, basis, true, fs.TempName(name), updates, scans, receipt, func() error { return nil })
+	if !errors.Is(err, errRollingBasisModified) || len(updates) != 0 || receipt.journalKey != "" {
+		t.Fatalf("missing indexed destination: err=%v updates=%d journal=%q", err, len(updates), receipt.journalKey)
+	}
+	if _, err := f.mtimefs.Lstat(fs.TempName(name)); err != nil {
+		t.Fatal("temporary file lost:", err)
+	}
+	if _, err := f.mtimefs.Lstat(name); !fs.IsNotExist(err) {
+		t.Fatal("local deletion overwritten:", err)
+	}
+}
+
+func TestPullGenerationAfterCommit(t *testing.T) {
+	for _, newer := range []bool{false, true} {
+		_, f := setupSendReceiveFolder(t)
+		f.DisableFsync = true
+		const name = "image"
+		installed := protocol.FileInfo{Name: name, Size: 0, Version: protocol.Vector{}.Update(device1.Short())}
+		global := installed
+		if newer {
+			global.Version = global.Version.Update(device1.Short())
+		}
+		must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{global}))
+		select {
+		case <-f.pullScheduled:
+		default:
+		}
+		writeFile(t, f.mtimefs, name, nil)
+		jobs := make(chan dbUpdateJob, 1)
+		jobs <- dbUpdateJob{file: installed, jobType: dbUpdateHandleFile, receipt: &fileIndexReceipt{verifyGeneration: true}}
+		close(jobs)
+		count, err := f.dbUpdaterRoutine(jobs, make(chan string, 1), func() {})
+		must(t, err)
+		if count != 1 {
+			t.Fatal("installed version not committed")
+		}
+		local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+		must(t, err)
+		if !ok || !local.Version.Equal(installed.Version) {
+			t.Fatal("committed the wrong version")
+		}
+		scheduled := false
+		select {
+		case <-f.pullScheduled:
+			scheduled = true
+		default:
+		}
+		if scheduled != newer {
+			t.Fatalf("post-commit pull=%t want=%t", scheduled, newer)
+		}
+	}
+}

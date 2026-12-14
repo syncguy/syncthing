@@ -7,7 +7,11 @@
 package model
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -263,6 +267,101 @@ func TestTempSyncCloseErrors(t *testing.T) {
 			}
 			if fd.syncs != wantSyncs || fd.closes != 1 {
 				t.Fatalf("syncs=%d closes=%d", fd.syncs, fd.closes)
+			}
+		})
+	}
+}
+
+// Inject a failure after reading the beginning of a real temporary image.
+// Even an ErrNotExist from Read must not be confused with absence at Open.
+type tempReadFaultFS struct {
+	fs.Filesystem
+	path  string
+	fault error
+	stop  context.CancelFunc
+	reads int
+}
+
+func (f *tempReadFaultFS) Open(name string) (fs.File, error) {
+	fd, err := f.Filesystem.Open(name)
+	if err != nil || name != f.path {
+		return fd, err
+	}
+	return &tempReadFaultFile{File: fd, owner: f}, nil
+}
+
+type tempReadFaultFile struct {
+	fs.File
+	owner *tempReadFaultFS
+}
+
+func (f *tempReadFaultFile) Read(buf []byte) (int, error) {
+	f.owner.reads++
+	if f.owner.reads == 2 {
+		if f.owner.stop != nil {
+			f.owner.stop()
+		}
+		return 0, f.owner.fault
+	}
+	return f.File.Read(buf)
+}
+
+func TestTempLifecyclePreserveOnHashFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault error
+		stop  bool
+	}{
+		{"read-error", io.ErrUnexpectedEOF, false},
+		{"read-not-exist", fs.ErrNotExist, false},
+		{"cancelled", context.Canceled, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, f := setupSendReceiveFolder(t)
+			const w = protocol.MinBlockSize
+			data := bytes.Repeat([]byte{7}, w+17)
+			first := sha256.Sum256(data[:w])
+			tail := sha256.Sum256(data[w:])
+			file := protocol.FileInfo{
+				Name: "image", Size: w + 17, RawBlockSize: w,
+				Blocks: []protocol.BlockInfo{
+					{Size: w, Hash: first[:]}, {Offset: w, Size: 17, Hash: tail[:]},
+				},
+			}
+			temp := fs.TempName(file.Name)
+			original := f.mtimefs
+			writeFile(t, original, temp, data)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			faultFS := &tempReadFaultFS{Filesystem: original, path: temp, fault: tc.fault}
+			if tc.stop {
+				faultFS.stop = cancel
+			}
+			f.mtimefs = faultFS
+			defer func() { f.mtimefs = original }()
+			in := make(chan copyBlocksState, 1)
+			if err := f.handleFile(ctx, file, in); !errors.Is(err, tc.fault) {
+				t.Fatalf("hash failure: got %v, want %v", err, tc.fault)
+			}
+			if faultFS.reads != 2 || len(in) != 0 {
+				t.Fatal("failed inspection published a pull state or did not read")
+			}
+			fd, err := original.Open(temp)
+			must(t, err)
+			got, err := io.ReadAll(fd)
+			must(t, errors.Join(err, fd.Close()))
+			if !bytes.Equal(got, data) {
+				t.Fatal("temporary data changed after failed hash")
+			}
+			f.mtimefs = original
+			must(t, f.handleFile(t.Context(), file, in))
+			state := <-in
+			defer state.stopFileContext()
+			if state.reused != 2 || len(state.blocks) != 0 || !state.releaseProducer() {
+				t.Fatal("retry did not reuse the entire preserved image")
+			}
+			if ok, err := state.finalClose(); !ok || err != nil {
+				t.Fatalf("retry close=%t error=%v", ok, err)
 			}
 		})
 	}

@@ -41,7 +41,38 @@ func hashFile(ctx context.Context, folderID string, fs fs.Filesystem, path strin
 		return nil, err
 	}
 	defer fd.Close()
+	return hashOpenedFile(ctx, folderID, fd, blockSize, counter, minSizeMiB, want)
+}
 
+// HashTemporaryFile distinguishes an absent path from a failed read of an
+// existing file. Only an open-time not-exist error is treated as absence.
+// The caller must preserve the temporary data on any other failure.
+func HashTemporaryFile(ctx context.Context, folderID string, ffs fs.Filesystem, path string, blockSize int, target []protocol.BlockInfo) ([]protocol.BlockInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	fd, err := ffs.Open(path)
+	if fs.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var want func(int) bool
+	if target != nil {
+		want = func(i int) bool {
+			return i < len(target) && target[i].WeakHash == 0
+		}
+	}
+	blocks, err := hashOpenedFile(ctx, folderID, fd, blockSize, nil, 0, want)
+	err = errors.Join(err, fd.Close(), ctx.Err())
+	if err != nil {
+		return nil, true, err
+	}
+	return blocks, true, nil
+}
+
+func hashOpenedFile(ctx context.Context, folderID string, fd fs.File, blockSize int, counter Counter, minSizeMiB int64, want func(int) bool) ([]protocol.BlockInfo, error) {
 	// Get the size and modtime of the file before we start hashing it.
 
 	fi, err := fd.Stat()

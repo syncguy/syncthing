@@ -1201,11 +1201,30 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
 	reused := make([]int, 0, len(file.Blocks))
+	var tempExists bool
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
-		blocks, reused = f.reuseBlocks(ctx, blocks, reused, file, tempName)
+		blocks, reused, tempExists, err = f.reuseBlocks(ctx, blocks, reused, file, tempName)
+		if err != nil {
+			return fmt.Errorf("checking temporary file: %w", err)
+		}
+	} else {
+		// Encrypted blocks cannot be verified locally. Retain the existing
+		// no-reuse policy, but do not discard anything on a stat failure.
+		info, statErr := f.mtimefs.Lstat(tempName)
+		if statErr == nil {
+			if !info.IsRegular() {
+				return errors.New("temporary path is not a regular file")
+			}
+			tempExists = true
+		} else if !fs.IsNotExist(statErr) {
+			return fmt.Errorf("checking encrypted temporary file: %w", statErr)
+		}
 	}
 
 	// Reorder and validate reusable ownership before deleting or publishing
@@ -1218,11 +1237,16 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	// The sharedpullerstate will know which flags to use when opening the
 	// temp file depending if we are reusing any blocks or not.
-	if len(reused) == 0 {
-		// Otherwise, discard the file ourselves in order for the
-		// sharedpuller not to panic when it fails to exclusively create a
-		// file which already exists
-		f.inWritableDir(f.mtimefs.Remove, tempName)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if tempExists && len(reused) == 0 {
+		// Only discard a known existing, successfully inspected temp
+		// without usable blocks. An interrupted or failed inspection
+		// returns above, preserving all previously downloaded data.
+		if err := f.inWritableDir(f.mtimefs.Remove, tempName); err != nil && !fs.IsNotExist(err) {
+			return fmt.Errorf("removing unused temporary file: %w", err)
+		}
 	}
 
 	f.evLogger.Log(events.ItemStarted, map[string]string{
@@ -1270,27 +1294,35 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	}
 }
 
-func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int) {
+func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int, bool, error) {
 	// Check for an old temporary file which might have some blocks we could
-	// reuse.
+	// reuse. An absent file is not the same as a failed hash.
 	collectMissing := f.ComputeWeakHashes() && hasMissingWeakHashes(file.Blocks)
-	hashTemp := func() ([]protocol.BlockInfo, error) {
-		if collectMissing {
-			return scanner.HashFileWithMissingWeakHashes(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), file.Blocks)
-		}
-		return scanner.HashFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), nil)
+	var target []protocol.BlockInfo
+	if collectMissing {
+		target = file.Blocks
 	}
-	tempBlocks, err := hashTemp()
-	if err != nil {
+	hashTemp := func() ([]protocol.BlockInfo, bool, error) {
+		return scanner.HashTemporaryFile(ctx, f.ID, f.mtimefs, tempName, file.BlockSize(), target)
+	}
+	tempBlocks, exists, err := hashTemp()
+	if err != nil && !exists {
 		var caseErr *fs.CaseConflictError
 		if errors.As(err, &caseErr) {
-			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr == nil {
-				tempBlocks, err = hashTemp()
+			if err := ctx.Err(); err != nil {
+				return nil, nil, false, err
 			}
+			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr != nil {
+				return nil, nil, false, rerr
+			}
+			tempBlocks, exists, err = hashTemp()
 		}
 	}
 	if err != nil {
-		return blocks, reused
+		return nil, nil, exists, err
+	}
+	if !exists {
+		return blocks, reused, false, nil
 	}
 
 	// A reusable position must have the same geometry and strong hash.
@@ -1312,7 +1344,7 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 		}
 	}
 
-	return blocks, reused
+	return blocks, reused, true, nil
 }
 
 // blockDiff returns lists of common and missing (to transform src into tgt)

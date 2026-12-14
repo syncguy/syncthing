@@ -461,3 +461,106 @@ func TestTempLifecycleIdentityBeforeWriteAndInstall(t *testing.T) {
 		}
 	}
 }
+
+// Wrap a real descriptor and inject failures at the durability barrier.
+// Close still closes the underlying descriptor exactly once.
+type tempDurabilityFaultFS struct {
+	fs.Filesystem
+	syncErr, closeErr error
+	syncs, closes     int
+}
+
+func (f *tempDurabilityFaultFS) OpenFile(name string, flags int, mode fs.FileMode) (fs.File, error) {
+	fd, err := f.Filesystem.OpenFile(name, flags, mode)
+	if err != nil {
+		return nil, err
+	}
+	return &tempDurabilityFaultFile{File: fd, owner: f}, nil
+}
+
+type tempDurabilityFaultFile struct {
+	fs.File
+	owner *tempDurabilityFaultFS
+}
+
+func (f *tempDurabilityFaultFile) Sync() error {
+	f.owner.syncs++
+	if f.owner.syncErr != nil {
+		return f.owner.syncErr
+	}
+	return f.File.Sync()
+}
+
+func (f *tempDurabilityFaultFile) Close() error {
+	f.owner.closes++
+	return errors.Join(f.File.Close(), f.owner.closeErr)
+}
+
+func TestTempLifecycleDurabilityFailurePreventsInstall(t *testing.T) {
+	injectedSync := errors.New("injected file sync error")
+	injectedClose := errors.New("injected file close error")
+	for _, tc := range []struct {
+		name              string
+		syncErr, closeErr error
+		fsync             bool
+	}{
+		{"sync", injectedSync, nil, true},
+		{"close", nil, injectedClose, true},
+		{"both", injectedSync, injectedClose, true},
+		{"close-without-sync", injectedSync, injectedClose, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, f := setupSendReceiveFolder(t)
+			realFS := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			faultFS := &tempDurabilityFaultFS{Filesystem: realFS, syncErr: tc.syncErr, closeErr: tc.closeErr}
+			oldData, newData := []byte("old image"), []byte("new image")
+			hash := sha256.Sum256(newData)
+			file := protocol.FileInfo{
+				Name: "image", Size: int64(len(newData)), RawBlockSize: protocol.MinBlockSize,
+				Blocks: []protocol.BlockInfo{{Size: len(newData), Hash: hash[:]}},
+			}
+			writeFile(t, realFS, file.Name, oldData)
+			original := f.mtimefs
+			f.mtimefs = faultFS
+			defer func() { f.mtimefs = original }()
+			s := newSharedPullerState(file, faultFS, f.ID, fs.TempName(file.Name), file.Blocks, nil, true, true, protocol.FileInfo{Name: file.Name}, false, tc.fsync)
+			s.checkTempObject = true
+			s.startProducer()
+			writer, err := s.tempFile()
+			must(t, err)
+			must(t, writeExactAt(writer, newData, 0))
+			if !s.acceptCopy(file.Blocks[0], pullerNativeOther) || !s.releaseProducer() {
+				t.Fatal("block acceptance or finisher election failed")
+			}
+			in := make(chan *sharedPullerState, 1)
+			in <- s
+			close(in)
+			updates := make(chan dbUpdateJob, 1)
+			scans := make(chan string, 1)
+			f.finisherRoutine(t.Context(), in, updates, scans)
+			if len(updates) != 0 || s.failed() == nil || !s.closed {
+				t.Fatal("durability failure reached installation or index")
+			}
+			if errors.Is(s.failed(), injectedSync) != (tc.fsync && tc.syncErr != nil) ||
+				errors.Is(s.failed(), injectedClose) != (tc.closeErr != nil) {
+				t.Fatalf("unexpected close error: %v", s.failed())
+			}
+			wantSyncs := 0
+			if tc.fsync {
+				wantSyncs = 1
+			}
+			if faultFS.syncs != wantSyncs || faultFS.closes != 1 {
+				t.Fatalf("syncs=%d closes=%d", faultFS.syncs, faultFS.closes)
+			}
+			for path, want := range map[string][]byte{file.Name: oldData, s.tempName: newData} {
+				fd, err := realFS.Open(path)
+				must(t, err)
+				got, err := io.ReadAll(fd)
+				must(t, errors.Join(err, fd.Close()))
+				if !bytes.Equal(got, want) {
+					t.Fatalf("data changed: %s", path)
+				}
+			}
+		})
+	}
+}

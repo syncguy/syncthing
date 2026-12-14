@@ -1769,7 +1769,14 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 		return pullResult{}
 	}
 
-	buffered := f.CopyRangeMethod == config.CopyRangeMethodStandard || (state.collectWeak && block.Size > 0 && block.WeakHash == 0)
+	// For plaintext, always write the exact bytes already verified above.
+	// A system CopyRange may reread a changed source (or operate on a
+	// broader extent); verifying the original buffer does not attest to
+	// that write. Standard already uses the verified buffer, so there is
+	// no extra I/O on the default path. Retain the encrypted policy.
+	buffered := f.Type != config.FolderTypeReceiveEncrypted ||
+		f.CopyRangeMethod == config.CopyRangeMethodStandard ||
+		(state.collectWeak && block.Size > 0 && block.WeakHash == 0)
 	if !buffered {
 		err = f.withLimiter(ctx, func() error {
 			dstFd.mut.Lock()

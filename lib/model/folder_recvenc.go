@@ -84,6 +84,9 @@ func (f *receiveEncryptedFolder) revert(ctx context.Context) (retErr error) {
 
 		if err := f.inWritableDir(f.mtimefs.Remove, fi.Name); err != nil && !fs.IsNotExist(err) {
 			f.newScanError(fi.Name, fmt.Errorf("deleting unexpected item: %w", err))
+			scanChan <- fi.Name
+			// Never publish a tombstone for a failed removal.
+			continue
 		}
 
 		pendingDeletes = append(pendingDeletes, fi.Name)

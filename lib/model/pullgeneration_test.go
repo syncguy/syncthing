@@ -8,6 +8,7 @@ package model
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"slices"
@@ -215,5 +216,96 @@ func TestPullGenerationAfterCommit(t *testing.T) {
 		if scheduled != newer {
 			t.Fatalf("post-commit pull=%t want=%t", scheduled, newer)
 		}
+	}
+}
+
+// Exercise the real install and DB publication path. A new global generation
+// after the final guard must not replace the receipt of the bytes installed.
+type generationAfterRenameFS struct {
+	fs.Filesystem
+	from, to string
+	after    func() error
+}
+
+func (f *generationAfterRenameFS) Rename(from, to string) error {
+	if err := f.Filesystem.Rename(from, to); err != nil {
+		return err
+	}
+	if from == f.from && to == f.to {
+		return f.after()
+	}
+	return nil
+}
+
+func TestPullGenerationDuringRename(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	f.DisableFsync = true
+	const name = "image"
+	temp := fs.TempName(name)
+	payload := []byte("first")
+	hash := sha256.Sum256(payload)
+	target := protocol.FileInfo{
+		Name: name, Size: int64(len(payload)), RawBlockSize: protocol.MinBlockSize,
+		Version: protocol.Vector{}.Update(device1.Short()),
+		Blocks: []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
+	}
+	must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{target}))
+	target, ok, err := f.db.GetGlobalFile(f.folderID, name)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing global target")
+	}
+	newer := target
+	newer.Version = target.Version.Copy().Update(device1.Short())
+	writeFile(t, f.mtimefs, temp, payload)
+	snapshot, err := f.mtimefs.Lstat(temp)
+	must(t, err)
+	select {
+	case <-f.pullScheduled:
+	default:
+	}
+	calls := 0
+	original := f.mtimefs
+	f.mtimefs = &generationAfterRenameFS{Filesystem: original, from: temp, to: name, after: func() error {
+		calls++
+		return f.db.Update(f.folderID, device1, []protocol.FileInfo{newer})
+	}}
+	defer func() { f.mtimefs = original }()
+	jobs := make(chan dbUpdateJob, 1)
+	scans := make(chan string, 8)
+	receipt := &fileIndexReceipt{verifyGeneration: true}
+	must(t, f.performFinishWithReceipt(target, protocol.FileInfo{}, false, temp, jobs, scans, receipt, func() error {
+		return checkPullGeneration(t.Context(), f.db, f.folderID, target, protocol.FileInfo{}, false)
+	}, snapshot))
+	if calls != 1 || len(jobs) != 1 || receipt.journalKey == "" {
+		t.Fatalf("wrong installation boundary: calls=%d jobs=%d journal=%q", calls, len(jobs), receipt.journalKey)
+	}
+	close(jobs)
+	count, err := f.dbUpdaterRoutine(jobs, scans, func() {})
+	must(t, err)
+	if count != 1 {
+		t.Fatal("installed generation not committed")
+	}
+	local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok || !sameInstallGeneration(local, target) {
+		t.Fatal("wrong installed generation")
+	}
+	must(t, equalContents(f.mtimefs, name, payload))
+	select {
+	case <-f.pullScheduled:
+	default:
+		t.Fatal("new generation did not schedule another pull")
+	}
+	global, ok, err := f.db.GetGlobalFile(f.folderID, name)
+	must(t, err)
+	if !ok || !global.Version.Equal(newer.Version) {
+		t.Fatal("newer global generation lost")
+	}
+	pending, err := f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("committed intent not cleared")
 	}
 }

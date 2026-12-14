@@ -140,3 +140,52 @@ func TestEncryptedRevertFailedRemoveKeepsIndex(t *testing.T) {
 		t.Fatalf("failed removal corrupted index: %v", local)
 	}
 }
+
+// A successful snapshot check is not an exclusion guarantee. Characterize
+// the external writer boundary on the actual native filesystem without
+// requiring a full reread of every production backup. The unsupported
+// profile is reported explicitly, never as protection against such writes.
+func TestNativeVerifiedWriteExternalMutationBoundary(t *testing.T) {
+	ffs := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+	payload, changed := []byte("accepted block"), []byte("modified block")
+	hash := sha256.Sum256(payload)
+	file := protocol.FileInfo{
+		Name: "target", Size: int64(len(payload)), RawBlockSize: protocol.MinBlockSize,
+		Blocks: []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
+	}
+	s := newSharedPullerState(file, ffs, "test", fs.TempName(file.Name), file.Blocks, nil, true, false, protocol.FileInfo{}, false, true)
+	s.checkTempObject = true
+	s.startProducer()
+	defer cleanupSharedPullerState(s)
+	writer, err := s.tempFile()
+	must(t, err)
+	must(t, writeExactAt(writer, payload, 0))
+	if !s.acceptCopy(file.Blocks[0], pullerNativeOther) || !s.releaseProducer() {
+		t.Fatal("could not accept verified block")
+	}
+	if closed, err := s.finalClose(); !closed || err != nil {
+		t.Fatalf("finalClose: %t, %v", closed, err)
+	}
+	if s.tempFinal == nil {
+		t.Fatal("missing final snapshot")
+	}
+	before := s.tempFinal
+	fd, err := ffs.OpenFile(s.tempName, fs.OptReadWrite, 0)
+	must(t, err)
+	must(t, writeExactAt(fd, changed, 0))
+	must(t, fd.Sync())
+	must(t, fd.Close())
+	must(t, ffs.Chtimes(s.tempName, before.ModTime(), before.ModTime()))
+	after, err := ffs.Lstat(s.tempName)
+	must(t, err)
+	if !ffs.SameFile(fs.PhysicalFileInfo(before), fs.PhysicalFileInfo(after)) ||
+		before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("fixture did not preserve physical identity, size and mtime")
+	}
+	must(t, equalContents(ffs, s.tempName, changed))
+	if err := checkTempSnapshot(ffs, s.tempName, before); err == nil {
+		t.Log("K3_EXTERNAL_WRITE_NOT_DETECTED: snapshot is not a content or exclusive ownership proof")
+	} else {
+		t.Logf("K3_EXTERNAL_WRITE_DETECTED: %v (not a proof of exclusion)", err)
+	}
+}

@@ -528,7 +528,7 @@ nextFile:
 				if strings.EqualFold(candidate.Name, fi.Name) {
 					var caseErr *fs.CaseConflictError
 					if _, err := f.mtimefs.Lstat(fi.Name); errors.As(err, &caseErr) && caseErr.Real == candidate.Name {
-						if err := f.renameFile(candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
+						if err := f.renameFile(ctx, candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
 							f.newPullError(fileName, err)
 						}
 						f.queue.Done(fileName)
@@ -1025,7 +1025,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 
 // renameFile attempts to rename an existing file to a destination
 // and set the right attributes on it.
-func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
+func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
 	attemptID := nextFileIndexAttempt.Add(1)
 	f.evLogger.Log(events.ItemStarted, map[string]any{
 		"attemptID": attemptID,
@@ -1123,6 +1123,14 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		return err
 	}
 
+	// A matching indexed BlocksHash is only a hint. Check the actual
+	// source against the requested strong block vector before any move.
+	verified, err := f.verifyRenameContent(ctx, source.Name, target)
+	if err != nil {
+		scanChan <- source.Name
+		return err
+	}
+
 	tempName := fs.TempName(target.Name)
 	if _, err = f.mtimefs.Lstat(tempName); !fs.IsNotExist(err) {
 		if err == nil {
@@ -1138,8 +1146,8 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	}()
 
 	if f.versioner != nil {
-		var actual fs.FileInfo
-		actual, err = f.mtimefs.Lstat(source.Name)
+		actual := verified
+		err = checkTempSnapshot(f.mtimefs, source.Name, verified)
 		if err == nil {
 			if !actual.IsRegular() || actual.Size() < 0 || actual.Size() != cur.Size {
 				err = errModified
@@ -1150,6 +1158,16 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		if err == nil {
 			err = osutil.Copy(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName)
 			if err == nil {
+				var copied fs.FileInfo
+				copied, err = f.verifyRenameContent(ctx, tempName, target)
+				if err == nil {
+					err = checkTempSnapshot(f.mtimefs, source.Name, verified)
+				}
+				if err == nil {
+					verified = copied
+				}
+			}
+			if err == nil {
 				err = f.inWritableDir(func(name string) error {
 					var archiveErr error
 					finishSource, archiveErr = versioner.ArchiveForReplacement(f.versioner, name)
@@ -1158,8 +1176,11 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 			}
 		}
 	} else {
-		var original fs.FileInfo
-		original, err = f.mtimefs.Lstat(source.Name)
+		original := verified
+		err = checkTempSnapshot(f.mtimefs, source.Name, original)
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err == nil {
 			err = f.renameForInstallation(source.Name, tempName, nil)
 		}
@@ -1192,7 +1213,7 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 		bytes:  target.Size, outcomes: make(map[string]string, 2),
 	}
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
-	if err = f.performFinishWithReceipt(target, curTarget, true, tempName, dbUpdateChan, scanChan, receipt, nil); err != nil {
+	if err = f.performFinishWithReceipt(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
 		if !receipt.installed.IsZero() {
 			// The target job was submitted before deferred replacement
 			// cleanup failed. Resolve the other part without a tombstone.
@@ -1204,6 +1225,40 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile, receipt: receipt}
 
 	return nil
+}
+
+// verifyRenameContent checks the complete strong block vector and returns
+// the actual object snapshot. The caller must recheck it before moving it.
+// This does not provide exclusion against concurrent external writers.
+func (f *sendReceiveFolder) verifyRenameContent(ctx context.Context, name string, target protocol.FileInfo) (fs.FileInfo, error) {
+	if len(target.Encrypted) != 0 {
+		return nil, errors.New("cannot verify encrypted rename shortcut as plaintext")
+	}
+	blocks, info, err := scanner.HashTemporaryFile(ctx, f.ID, f.mtimefs, name, target.BlockSize(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if info == nil || !info.IsRegular() || info.Size() != target.Size {
+		return nil, fmt.Errorf("%w: rename source size or type changed", errModified)
+	}
+	if target.Size != 0 || len(target.Blocks) != 0 {
+		if len(blocks) != len(target.Blocks) {
+			return nil, fmt.Errorf("%w: rename source block count changed", errModified)
+		}
+		for i, block := range blocks {
+			want := target.Blocks[i]
+			if block.Offset != want.Offset || block.Size != want.Size || !bytes.Equal(block.Hash, want.Hash) {
+				return nil, fmt.Errorf("%w: rename source SHA-256 mismatch at block %d", errModified, i)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := checkTempSnapshot(f.mtimefs, name, info); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // This is the flow of data and events here, I think...

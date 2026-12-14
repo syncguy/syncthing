@@ -128,9 +128,9 @@ func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {
 	target.Version = basis.Version.Copy().Update(device1.Short())
 	jobs := make(chan dbUpdateJob, 4)
 	scans := make(chan string, 32)
-	err = f.renameFile(basis, deleted, target, jobs, scans)
-	if err == nil {
-		t.Fatal("case-only rename accepted source bytes that do not match SHA-256")
+	err = f.renameFile(t.Context(), basis, deleted, target, jobs, scans)
+	if !errors.Is(err, errModified) {
+		t.Fatalf("case-only rename accepted source bytes that do not match SHA-256 or returned unrelated error: %v", err)
 	}
 	must(t, equalContents(f.mtimefs, source, modified))
 	if _, err := f.mtimefs.Lstat(destination); !fs.IsNotExist(err) && !fs.IsErrCaseConflict(err) {

@@ -1451,7 +1451,7 @@ func TestPullCaseOnlyRename(t *testing.T) {
 
 	dbUpdateChan := make(chan dbUpdateJob, 2)
 	scanChan := make(chan string, 2)
-	if err := f.renameFile(cur, deleted, confl, dbUpdateChan, scanChan); err != nil {
+	if err := f.renameFile(t.Context(), cur, deleted, confl, dbUpdateChan, scanChan); err != nil {
 		t.Error(err)
 	}
 }

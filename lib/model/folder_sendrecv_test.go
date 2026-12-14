@@ -245,6 +245,50 @@ func TestHandleFileWithTemp(t *testing.T) {
 	}
 }
 
+// A native miss must not obtain or clear a large block buffer.
+func TestNativeCopyBufferOnCandidate(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	payload := []byte("native copy candidate")
+	hash := sha256.Sum256(payload)
+	block := protocol.BlockInfo{Size: len(payload), Hash: hash[:]}
+	file := protocol.FileInfo{Name: "target", Size: int64(len(payload)), Blocks: []protocol.BlockInfo{block}}
+	s := newSharedPullerState(file, f.Filesystem(), f.ID, fs.TempName(file.Name), file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	defer cleanupSharedPullerState(s)
+	state := copyBlocksState{sharedPullerState: s, blocks: file.Blocks}
+
+	calls := 0
+	buf := make([]byte, len(payload))
+	getBuffer := func() []byte {
+		calls++
+		return buf
+	}
+	if f.copyBlockFromFolder(t.Context(), f.ID, block, state, f.Filesystem(), getBuffer) || calls != 0 {
+		t.Fatalf("empty candidate list obtained buffer: %d", calls)
+	}
+	if f.copyBlockFromFile(t.Context(), "missing", 0, state, f.Filesystem(), block, getBuffer) || calls != 0 {
+		t.Fatalf("missing source obtained buffer: %d", calls)
+	}
+	writeFile(t, f.Filesystem(), "candidate", payload)
+	if !f.copyBlockFromFile(t.Context(), "candidate", 0, state, f.Filesystem(), block, getBuffer) || calls != 1 {
+		t.Fatalf("valid source was not copied: calls=%d error=%v", calls, s.failed())
+	}
+	if !s.acceptCopy(block, pullerNativeOther) || !s.releaseProducer() {
+		t.Fatal("failed to accept candidate")
+	}
+	if ok, err := s.finalClose(); !ok || err != nil {
+		t.Fatalf("close=%t error=%v", ok, err)
+	}
+	fd, err := f.Filesystem().Open(s.tempName)
+	must(t, err)
+	defer fd.Close()
+	got, err := io.ReadAll(fd)
+	must(t, err)
+	if !bytes.Equal(got, payload) {
+		t.Fatal("copied contents differ")
+	}
+}
+
 func TestCopierFinder(t *testing.T) {
 	// After diff between required and existing we should:
 	// Copy: 1, 2, 3, 4, 6, 7, 8

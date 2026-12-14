@@ -684,3 +684,111 @@ func TestProgressEmitterInterruptedForget(t *testing.T) {
 		t.Fatal("interrupted Forget was lost during promotion")
 	}
 }
+
+type blockedProgressConnection struct {
+	protocol.Connection
+	receiver *deviceDownloadState
+	entered  chan struct{}
+	messages chan protocol.FileDownloadProgressUpdateType
+	blocked  bool
+}
+
+func (c *blockedProgressConnection) DownloadProgress(ctx context.Context, p *protocol.DownloadProgress) {
+	if !c.blocked {
+		c.blocked = true
+		close(c.entered)
+		<-ctx.Done()
+		// Simulate uncertain delivery: the peer may have received the
+		// Append even though our send was cancelled.
+	}
+	c.receiver.Update(p.Folder, p.Updates)
+	for _, update := range p.Updates {
+		c.messages <- update.UpdateType
+	}
+}
+
+func TestProgressEmitterBlockedSendDisable(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	logger := events.NewLogger()
+	go logger.Serve(ctx)
+	c, cfgCancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+	defer os.Remove(c.ConfigPath())
+	defer cfgCancel()
+	w, err := c.Modify(func(cfg *config.Configuration) {
+		cfg.Options.ProgressUpdateIntervalS = 60
+		cfg.Options.TempIndexMinBlocks = 0
+	})
+	must(t, err)
+	w.Wait()
+	cfg := c.RawCopy()
+	p := NewProgressEmitter(c, logger)
+	fc := &blockedProgressConnection{
+		Connection: newFakeConnection(protocol.DeviceID{}, nil),
+		receiver:   newDeviceDownloadState(),
+		entered:    make(chan struct{}),
+		messages:   make(chan protocol.FileDownloadProgressUpdateType, 8),
+	}
+	file := protocol.FileInfo{Name: "target", Size: protocol.MinBlockSize, Blocks: []protocol.BlockInfo{{Size: protocol.MinBlockSize, Hash: []byte{1}}}}
+	s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	s.startProducer()
+	if !s.acceptCopy(file.Blocks[0], pullerNativeOther) {
+		t.Fatal(s.failed())
+	}
+	p.Register(s)
+	p.temporaryIndexSubscribe(fc, []string{"folder"})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.Serve(ctx)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Serve did not stop")
+		}
+	}()
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for progress transition")
+		}
+	}
+	expect := func(want protocol.FileDownloadProgressUpdateType) {
+		t.Helper()
+		select {
+		case got := <-fc.messages:
+			if got != want {
+				t.Fatalf("update=%v want=%v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for progress message")
+		}
+	}
+	wait(fc.entered)
+	off := cfg
+	off.Options.ProgressUpdateIntervalS = 0
+	committed := make(chan struct{})
+	go func() {
+		p.CommitConfiguration(cfg, off)
+		close(committed)
+	}()
+	wait(committed)
+	if p.BytesCompleted("folder") != 0 {
+		t.Fatal("disabled registry must report zero")
+	}
+	expect(protocol.FileDownloadProgressUpdateTypeAppend)
+	expect(protocol.FileDownloadProgressUpdateTypeForget)
+	if fc.receiver.GetBlockCounts("folder")["target"] != 0 {
+		t.Fatal("uncertain Append survived disabling Forget")
+	}
+	p.CommitConfiguration(off, cfg)
+	expect(protocol.FileDownloadProgressUpdateTypeAppend)
+	if fc.receiver.GetBlockCounts("folder")["target"] != 1 {
+		t.Fatal("active download was not replayed")
+	}
+}

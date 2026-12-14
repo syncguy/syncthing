@@ -33,19 +33,25 @@ func TestWeakHashPullerStateConcurrent(t *testing.T) {
 			file.Blocks[i].WeakHash = 42
 		}
 	}
-	state := &sharedPullerState{
-		file: file, collectWeak: true, pullNeeded: count,
-		weakHashes: make([]uint32, count), weakComputed: make([]bool, count),
-	}
+	state := newSharedPullerState(file, nil, "test", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+	state.collectWeak = true
+	state.weakHashes = make([]uint32, count)
+	state.weakComputed = make([]bool, count)
+	state.startProducer()
 	var wg sync.WaitGroup
 	for i, block := range file.Blocks {
+		ticket, err := state.reserveTicket(t.Context(), block)
+		if err != nil {
+			t.Fatal(err)
+		}
 		wg.Go(func() {
+			result := state.verifiedPullResult(block, buffers[i])
 			if i == 0 {
-				state.rememberWeakZero(block)
-			} else {
-				state.rememberWeak(block, buffers[i])
+				result = state.zeroPullResult(block)
 			}
-			state.pullDone(block)
+			if state.completeTicket(t.Context(), ticket, result) {
+				t.Error("finisher elected while producer is alive")
+			}
 		})
 	}
 	// Take snapshots concurrently with updates to catch unsafe mutation.
@@ -53,6 +59,9 @@ func TestWeakHashPullerStateConcurrent(t *testing.T) {
 		_ = state.finishedFile()
 	}
 	wg.Wait()
+	if !state.releaseProducer() || state.failed() != nil || state.netOwners != 0 || state.netBytes != 0 {
+		t.Fatal("ticket balance or final owner failure:", state.failed())
+	}
 	got := state.finishedFile()
 	if state.pullNeeded != 0 {
 		t.Fatal("pending pulls remain")

@@ -783,6 +783,56 @@ func testFakeFSRemoveInsens(t *testing.T, fs Filesystem) {
 	}
 }
 
+func TestFakeFSObjectIdentity(t *testing.T) {
+	ffs := NewFilesystem(FilesystemTypeFake, t.Name()+"?content=true")
+	fd, err := ffs.Create("temp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := ffs.Lstat("temp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ffs.Chmod("temp", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ffs.Rename("temp", "saved"); err != nil {
+		t.Fatal(err)
+	}
+	fd, err = ffs.Open("saved")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	after, err := fd.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ffs.SameFile(before, after) {
+		t.Fatal("chmod or rename changed object identity")
+	}
+	replacement, err := ffs.Create("temp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ffs.Chtimes("temp", before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	other, err := ffs.Lstat("temp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ffs.SameFile(before, other) {
+		t.Fatal("replacement has the original object's identity")
+	}
+}
+
 func testFakeFSSameFile(t *testing.T, fs Filesystem) {
 	if err := fs.Mkdir("/Foo", 0o755); err != nil {
 		t.Fatal(err)

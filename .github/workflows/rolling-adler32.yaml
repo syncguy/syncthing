@@ -97,6 +97,14 @@ jobs:
           for testname in TestTempLifecycleIdentityBeforeWriteAndInstall TestTempLifecyclePreserveOnHashFailure TestHandleFileRejectsDescriptorsPreservesTemp TestReusedPositionsBeforePublication TestWeakHashLocalAcceptance TestWeakHashLocalZeroAcceptance TestRollingCoordinatorReservedPrefix TestRollingCoordinatorAlreadyReadyCompetitor TestRollingCoordinatorFailedCompetitorClaim TestRollingCoordinatorDeadlineAtClaim TestRollingPolicyP1 TestRollingPolicyFairness TestAcceptedSourceProgress TestValidateAcceptedBlocks TestFinalCloseRejectsDuplicateAcceptedBlock TestNetworkTicketAtomicCompletion TestNetworkTicketRejectsDescriptorAndForeignOwner TestNetworkTicketDuplicateDelivery TestProgressEmitter TestProgressEmitterServe TestSendDownloadProgressMessages TestPullOwnershipFailureWaitsForLastOwner TestFileContextCancellationRetiresReservedTicket TestPullCtxCancel TestPullEmptyBlock TestTempLifecycleConcurrentOpen; do
             grep -q "^--- PASS: ${testname} " /tmp/rolling-race.txt
           done
+      - name: Check fake filesystem identity under race detector
+        shell: bash
+        if: ${{ always() && !cancelled() }}
+        run: |
+          set -o pipefail
+          go test -race -count=1 -timeout=2m -v ./lib/fs -run '^TestFakeFSObjectIdentity$' | tee /tmp/rolling-fs-race.txt
+          grep -q '^--- PASS: TestFakeFSObjectIdentity ' /tmp/rolling-fs-race.txt
+
       - name: Check protocol request cancellation under race detector
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash

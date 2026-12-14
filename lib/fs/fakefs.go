@@ -375,7 +375,7 @@ func (fs *fakeFS) Lstat(name string) (FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 
-	info := &fakeFileInfo{*entry}
+	info := &fakeFileInfo{fakeEntry: *entry, identity: entry}
 	info.content = nil
 	info.children = nil
 	if fs.insens {
@@ -706,19 +706,10 @@ func (*fakeFS) Options() []Option {
 	return nil
 }
 
-func (fs *fakeFS) SameFile(fi1, fi2 FileInfo) bool {
-	// BUG: real systems base file sameness on path, inodes, etc
-	// we try our best, but FileInfo just doesn't have enough data
-	// so there be false positives, especially on Windows
-	// where ModTime is not that precise
-	var ok bool
-	if fs.insens {
-		ok = UnicodeLowercaseNormalized(fi1.Name()) == UnicodeLowercaseNormalized(fi2.Name())
-	} else {
-		ok = fi1.Name() == fi2.Name()
-	}
-
-	return ok && fi1.ModTime().Equal(fi2.ModTime()) && fi1.Mode() == fi2.Mode() && fi1.IsDir() == fi2.IsDir() && fi1.IsRegular() == fi2.IsRegular() && fi1.IsSymlink() == fi2.IsSymlink() && fi1.Owner() == fi2.Owner() && fi1.Group() == fi2.Group()
+func (*fakeFS) SameFile(fi1, fi2 FileInfo) bool {
+	first, ok1 := PhysicalFileInfo(fi1).(*fakeFileInfo)
+	second, ok2 := PhysicalFileInfo(fi2).(*fakeFileInfo)
+	return ok1 && ok2 && first.identity != nil && first.identity == second.identity
 }
 
 func (fs *fakeFS) PlatformData(name string, scanOwnership, scanXattrs bool, xattrFilter XattrFilter) (protocol.PlatformData, error) {
@@ -969,7 +960,9 @@ func (f *fakeFile) Truncate(size int64) error {
 
 func (f *fakeFile) Stat() (FileInfo, error) {
 	f.mut.Lock()
-	info := &fakeFileInfo{*f.fakeEntry}
+	info := &fakeFileInfo{fakeEntry: *f.fakeEntry, identity: f.fakeEntry}
+	info.content = nil
+	info.children = nil
 	f.mut.Unlock()
 	if f.presentedName != "" {
 		info.name = f.presentedName
@@ -985,6 +978,7 @@ func (*fakeFile) Sync() error {
 // fakeFileInfo is the stat result.
 type fakeFileInfo struct {
 	fakeEntry // intentionally a copy of the struct
+	identity *fakeEntry // stable object identity, not its mutable metadata
 }
 
 func (f *fakeFileInfo) Name() string {

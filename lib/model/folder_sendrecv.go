@@ -116,9 +116,10 @@ const (
 )
 
 type dbUpdateJob struct {
-	file    protocol.FileInfo
-	jobType dbUpdateType
-	receipt *fileIndexReceipt
+	file        protocol.FileInfo
+	jobType     dbUpdateType
+	receipt     *fileIndexReceipt
+	receiptOnly bool // terminal rename part which must not mutate the index
 }
 
 // fileIndexReceipt contains only scalar accounting data, never the pull state
@@ -1191,6 +1192,11 @@ func (f *sendReceiveFolder) renameFile(cur, source, target protocol.FileInfo, db
 	}
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
 	if err = f.performFinishWithReceipt(target, curTarget, true, tempName, dbUpdateChan, scanChan, receipt, nil); err != nil {
+		if !receipt.installed.IsZero() {
+			// The target job was submitted before deferred replacement
+			// cleanup failed. Resolve the other part without a tombstone.
+			dbUpdateChan <- dbUpdateJob{file: source, receipt: receipt, receiptOnly: true}
+		}
 		return err
 	}
 
@@ -1634,6 +1640,8 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 			metricRollingDecisions.WithLabelValues("disabled_or_ineligible").Inc()
 		} else if len(pending) == 0 {
 			metricRollingDecisions.WithLabelValues("no_targets").Inc()
+		} else if state.failed() != nil || ctx.Err() != nil {
+			metricRollingDecisions.WithLabelValues("file_failed").Inc()
 		}
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
 			if f.offerRolling(ctx, iter, state, pending, pullChan, out) {
@@ -2231,6 +2239,12 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 			f.sl.DebugContext(ctx, "Closing temp file", slogutil.FilePath(state.file.Name))
 
 			f.queue.Done(state.file.Name)
+			// A committed file must no longer contribute completed temporary
+			// bytes to the folder's remaining-need estimate. Retire progress
+			// before publishing any index job, not after a fast flush.
+			if f.Type != config.FolderTypeReceiveEncrypted {
+				f.model.progressEmitter.Deregister(state)
+			}
 
 			var receipt *fileIndexReceipt
 			if err == nil {
@@ -2273,10 +2287,6 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				f.newPullError(state.file.Name, fmt.Errorf("finishing: %w", err))
 			}
 
-			if f.Type != config.FolderTypeReceiveEncrypted {
-				f.model.progressEmitter.Deregister(state)
-			}
-
 			event := map[string]any{
 				"folder": f.folderID,
 				"item":   state.file.Name,
@@ -2288,6 +2298,8 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 			event["indexStatus"] = "not_installed"
 			if err == nil && receipt != nil {
 				event["indexStatus"] = "pending"
+			} else if receipt != nil && receipt.journalKey != "" {
+				event["indexStatus"] = "install_unconfirmed"
 			}
 			f.evLogger.Log(events.ItemFinished, event)
 		}
@@ -2389,6 +2401,10 @@ loop:
 		case job, ok := <-dbUpdateChan:
 			if !ok {
 				break loop
+			}
+			if job.receiptOnly {
+				f.resolveIndexReceipt(job.file, job.receipt, "index_skipped", nil)
+				continue
 			}
 			if firstErr != nil {
 				// Drain producers after a failed flush. Never append to a failed batch.

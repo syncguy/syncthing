@@ -121,7 +121,10 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 	if !p.iter.sealed && p.ctx.Err() == nil && p.count > 0 && p.count <= 4096 &&
 		p.width > 0 && p.width <= 16<<20 && p.policy.scanBytes >= p.width {
 		p.policy.eligibleBytes = int64(p.count) * p.width
-		if _, ok := rollingPolicyValue(p.policy); ok && p.register() {
+		if _, ok := rollingPolicyValue(p.policy); ok {
+			p.reason = "register_failed"
+		}
+		if p.reason == "register_failed" && p.register() {
 			c.serial++
 			p.policy.serial = c.serial
 			p.policy.offeredAt = c.now()

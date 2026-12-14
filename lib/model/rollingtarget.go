@@ -25,7 +25,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	outcome := func(reason string, prefix, searched, unmatched, sent int) {
 		metricRollingDecisions.WithLabelValues(reason).Inc()
 		f.sl.InfoContext(ctx, "Rolling Adler-32 outcome", "file", s.file.Name, "attempt", s.attemptID,
-			"reason", reason, "targets", len(pending), "prefix", prefix, "searched", searched,
+			"reason", reason, "targets", len(pending), "reservedPrefix", prefix, "searchTargets", searched,
 			"unmatched", unmatched, "dispatched", sent, "discarded", unmatched-sent,
 			"targetBytes", s.file.Size, "basisBytes", s.curFile.Size, "elapsedMs", time.Since(started).Milliseconds())
 	}
@@ -123,7 +123,10 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			outcome(failedReason(err), first, 0, len(pending)-first, 0)
 			return
 		}
-		remaining := f.copyShiftedBlocksWithRelease(ctx, state, pending[first:], f.Filesystem(), retireGrant, grantedAt)
+		searchReason := "granted"
+		remaining := f.copyShiftedBlocksWithRelease(ctx, state, pending[first:], f.Filesystem(), retireGrant, func(reason string) {
+			searchReason = reason
+		}, grantedAt)
 		retireGrant()
 		if err := f.revalidateRolling(ctx, s); err != nil {
 			s.fail(err)
@@ -137,7 +140,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			}
 			sent++
 		}
-		reason := "granted"
+		reason := searchReason
 		if err := s.failed(); err != nil {
 			reason = failedReason(err)
 		}

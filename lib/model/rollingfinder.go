@@ -117,10 +117,10 @@ func candidateIndex(rank, preferred int) int {
 // copyShiftedBlocks runs under the coordinator grant (or in an isolated
 // scanner test). Return unmatched blocks for the ordinary pull queue.
 func (f *sendReceiveFolder) copyShiftedBlocks(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, grantedAt ...time.Time) []protocol.BlockInfo {
-	return f.copyShiftedBlocksWithRelease(ctx, state, blocks, ffs, nil, grantedAt...)
+	return f.copyShiftedBlocksWithRelease(ctx, state, blocks, ffs, nil, nil, grantedAt...)
 }
 
-func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, release func(), grantedAt ...time.Time) (result []protocol.BlockInfo) {
+func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, state copyBlocksState, blocks []protocol.BlockInfo, ffs fs.Filesystem, release func(), report func(string), grantedAt ...time.Time) (result []protocol.BlockInfo) {
 	if len(blocks) == 0 || !f.WeakHashEnabled(state.file.Size) || !state.hasCurFile || state.failed() != nil {
 		return blocks
 	}
@@ -136,12 +136,16 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 	var candidateStart time.Time
 	var scanComplete bool
 	matched, shifted, same, mismatches, verified, processed, noOffsets := 0, 0, 0, 0, 0, 0, 0
+	exhausted, ineligible := 0, 0
 	predicted, predictedHits, predictedRankSavings := 0, 0, 0
 	defer func() {
 		// The source-close defer runs first. Do not retain the unique
 		// Finder grant while log sinks or formatting are slow.
 		if release != nil {
 			release()
+		}
+		if report != nil {
+			report(reason)
 		}
 		if finder != nil {
 			stats = finder.Stats()
@@ -158,7 +162,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			"reason", reason, "phase", phase, "error", stopErr, "pending", len(blocks),
 			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
 			"processed", processed, "unmatched", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
-			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets,
+			"matched", matched, "shifted", shifted, "same", same, "mismatches", mismatches, "verified", verified, "noOffsets", noOffsets, "exhausted", exhausted, "ineligible", ineligible,
 			"predicted", predicted, "predictedHits", predictedHits, "predictedRankSavings", predictedRankSavings,
 			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
 			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
@@ -430,11 +434,13 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			switch {
 			case block.Size != len(buf) || block.WeakHash == 0:
 				target.outcome = "ineligible"
+				ineligible++
 			case target.candidates == 0:
 				target.outcome = "no_offsets"
 				noOffsets++
 			default:
 				target.outcome = "no_match"
+				exhausted++
 			}
 			remaining = append(remaining, block)
 		}

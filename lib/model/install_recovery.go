@@ -13,9 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
 )
@@ -25,10 +27,20 @@ import (
 // moving the old file and removed only after a confirmed index update or
 // verified rollback. A crash can leave a record, not a fabricated tombstone.
 type installIntent struct {
-	Target   protocol.FileInfo
-	Basis    protocol.FileInfo
-	HasBasis bool
-	Temp     string
+	Target     protocol.FileInfo
+	Basis      protocol.FileInfo
+	HasBasis   bool
+	Temp       string
+	Transition *installTypeTransition `json:",omitempty"`
+}
+
+// Recorded before removing a non-regular basis. The identities distinguish
+// the original directory/link, a prepared temporary, and an unrelated item.
+// The durable phase is inferred from their observed locations; neither a
+// pathname nor an absent destination alone is evidence of a completed move.
+type installTypeTransition struct {
+	BasisID string
+	TempID  string
 }
 
 func (f *folder) installIntentPrefix() string {
@@ -39,9 +51,13 @@ func (f *folder) installIntentKey(name string) string {
 	return f.installIntentPrefix() + base64.RawURLEncoding.EncodeToString([]byte(name))
 }
 
-func (f *folder) recordInstallIntent(target, basis protocol.FileInfo, hasBasis bool, temp string) (string, error) {
+func (f *folder) recordInstallIntent(target, basis protocol.FileInfo, hasBasis bool, temp string, transition ...*installTypeTransition) (string, error) {
 	key := f.installIntentKey(target.Name)
-	data, err := json.Marshal(installIntent{Target: target, Basis: basis, HasBasis: hasBasis, Temp: temp})
+	intent := installIntent{Target: target, Basis: basis, HasBasis: hasBasis, Temp: temp}
+	if len(transition) != 0 {
+		intent.Transition = transition[0]
+	}
+	data, err := json.Marshal(intent)
 	if err != nil {
 		return "", err
 	}
@@ -131,6 +147,10 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		return errors.New("local index generation changed; manual reconciliation required")
 	}
 
+	if intent.Transition != nil {
+		return f.recoverTypeTransition(ctx, key, intent)
+	}
+
 	// The verified target must match both the strong blocks and the
 	// applicable metadata. Encrypted data has opaque tokens, not SHA-256;
 	// fail closed rather than try to hash it as plaintext.
@@ -168,6 +188,125 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		}
 	}
 	return errors.New("installation state ambiguous; retained intent blocks scan and pull")
+}
+
+func (f *folder) checkInstallObject(name, expected string) error {
+	info, err := f.mtimefs.Lstat(name)
+	if err != nil {
+		return err
+	}
+	id, err := fs.InstallObjectIdentity(f.mtimefs, name, info)
+	if err != nil {
+		return err
+	}
+	if expected == "" || id != expected {
+		return errors.New("installation object identity changed")
+	}
+	return nil
+}
+
+func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent installIntent) error {
+	target, basis, transition := intent.Target, intent.Basis, intent.Transition
+	if !intent.HasBasis || basis.IsDeleted() || basis.IsInvalid() ||
+		(!basis.IsDirectory() && !basis.IsSymlink()) ||
+		transition.BasisID == "" || transition.TempID == "" || transition.BasisID == transition.TempID {
+		return errors.New("invalid type transition intent")
+	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(target.Name)); err != nil {
+		return err
+	}
+	stat, err := f.mtimefs.Lstat(target.Name)
+	if err == nil && (stat.IsDir() || stat.IsSymlink()) {
+		// A known original non-regular object is still present. Nothing
+		// was installed at its name. Retry normally, preserving the temp
+		// and all unapproved children; do not publish a new local version.
+		if err := f.checkInstallObject(target.Name, transition.BasisID); err != nil {
+			return err
+		}
+		actual, err := scanner.CreateFileInfo(stat, target.Name, f.mtimefs, f.SyncOwnership, f.SyncXattrs, f.XattrFilter)
+		if err != nil {
+			return err
+		}
+		if !basis.IsEquivalentOptional(actual, protocol.FileInfoComparison{
+			ModTimeWindow: f.modTimeWindow, IgnorePerms: f.IgnorePerms,
+			IgnoreBlocks: true, IgnoreFlags: protocol.LocalAllFlags,
+			IgnoreOwnership: !f.SyncOwnership, IgnoreXattrs: !f.SyncXattrs,
+		}) {
+			return errors.New("installation basis metadata changed")
+		}
+		if err := f.checkInstallObject(intent.Temp, transition.TempID); err != nil {
+			return err
+		}
+		return f.db.DeleteKV(key)
+	}
+	if err != nil && !fs.IsNotExist(err) {
+		return err
+	}
+	// Never guess the strong content of an encrypted file.
+	if len(target.Encrypted) > 0 || target.Type != protocol.FileInfoTypeFile {
+		return errors.New("unconfirmed non-plaintext type transition")
+	}
+	if fs.IsNotExist(err) {
+		// The directory/link was removed but the new file was not moved.
+		// Do not clear the record and expose absence to the scanner.
+		// Verify the actual temp, then finish this same installation.
+		if err := f.checkInstallObject(intent.Temp, transition.TempID); err != nil {
+			return err
+		}
+		tmp, err := f.mtimefs.Lstat(intent.Temp)
+		if err != nil {
+			return err
+		}
+		prepared := target
+		prepared.Name = intent.Temp
+		prepared.ModifiedS = tmp.ModTime().Unix()
+		prepared.ModifiedNs = int32(tmp.ModTime().Nanosecond())
+		matches, err := f.matchesInstallFile(ctx, prepared)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			return errors.New("replacement temporary does not match target")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := f.checkInstallObject(intent.Temp, transition.TempID); err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(f.mtimefs, intent.Temp, tmp); err != nil {
+			return err
+		}
+		if _, err := f.mtimefs.Lstat(target.Name); !fs.IsNotExist(err) {
+			return errors.New("installation destination is no longer absent")
+		}
+		if err := inWritableDir(func(name string) error {
+			return f.mtimefs.Rename(intent.Temp, name)
+		}, f.mtimefs, target.Name, f.IgnorePerms); err != nil {
+			return err
+		}
+		if err := f.checkInstallObject(target.Name, transition.TempID); err != nil {
+			return err
+		}
+		if err := f.mtimefs.Chtimes(target.Name, target.ModTime(), target.ModTime()); err != nil {
+			return err
+		}
+	}
+	if err := f.checkInstallObject(target.Name, transition.TempID); err != nil {
+		return err
+	}
+	matches, err := f.matchesInstallFile(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New("installed type transition does not match target")
+	}
+	committed, err := f.updateLocalsFromPullingResult([]protocol.FileInfo{target})
+	if !committed || err != nil {
+		return err
+	}
+	return f.db.DeleteKV(key)
 }
 
 func (f *folder) matchesInstallFile(ctx context.Context, expected protocol.FileInfo) (bool, error) {

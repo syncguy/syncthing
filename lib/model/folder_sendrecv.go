@@ -2046,6 +2046,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		return fmt.Errorf("setting metadata: %w", err)
 	}
 
+	var transition *installTypeTransition
 	// Persist the intent before the first mutation of the final path.
 	// The record survives a failed Update or process restart.
 	recordIntent := func() error {
@@ -2053,7 +2054,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			// The existing rename shortcut has no durable two-path journal.
 			return nil
 		}
-		key, err := f.recordInstallIntent(file, curFile, hasCurFile, tempName)
+		key, err := f.recordInstallIntent(file, curFile, hasCurFile, tempName, transition)
 		if err == nil {
 			receipt.journalKey = key
 		}
@@ -2086,6 +2087,39 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			return err
 		}
 
+		// A directory may still contain descendants queued for deletion at
+		// the end of this pull iteration. Inspect it without deleting even
+		// disposable children; a normal deferral must not leave an intent.
+		if receipt != nil && receipt.rename == nil && !stat.IsRegular() {
+			if !stat.IsDir() && !stat.IsSymlink() {
+				return errors.New("unsupported installation basis type")
+			}
+			if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(file.Name)); err != nil {
+				return err
+			}
+			if stat.IsDir() {
+				if err := f.inspectDirReplacement(file.Name, scanChan, true); err != nil {
+					return fmt.Errorf("preflighting directory replacement: %w", err)
+				}
+			}
+			basisID, err := fs.InstallObjectIdentity(f.mtimefs, file.Name, stat)
+			if err != nil {
+				return fmt.Errorf("identifying replacement basis: %w", err)
+			}
+			tmp, err := f.mtimefs.Lstat(tempName)
+			if err != nil {
+				return err
+			}
+			if !tmp.IsRegular() {
+				return errors.New("non-regular replacement temporary")
+			}
+			tempID, err := fs.InstallObjectIdentity(f.mtimefs, tempName, tmp)
+			if err != nil {
+				return err
+			}
+			transition = &installTypeTransition{BasisID: basisID, TempID: tempID}
+		}
+
 		if err := recordIntent(); err != nil {
 			return err
 		}
@@ -2103,9 +2137,28 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			// Rename over the old regular file, without removing it first.
 			// This also covers a conflict with retention disabled.
 			existing = fs.PhysicalFileInfo(stat)
+		case transition != nil:
+			// Keep the intent across any uncertain removal. The preflight
+			// above is read-only; only this branch may mutate the old item.
+			if err = f.checkInstallObject(file.Name, transition.BasisID); err == nil && stat.IsDir() {
+				err = f.inspectDirReplacement(file.Name, scanChan, false)
+			}
+			if err == nil {
+				err = f.checkInstallObject(file.Name, transition.BasisID)
+			}
+			if err == nil {
+				err = f.inWritableDir(f.mtimefs.Remove, file.Name)
+			}
+			if err == nil {
+				if _, checkErr := f.mtimefs.Lstat(file.Name); !fs.IsNotExist(checkErr) {
+					if checkErr == nil {
+						checkErr = errors.New("replacement basis still exists")
+					}
+					err = checkErr
+				}
+			}
 		default:
-			// Preserve the existing policy for non-file items. Recovery
-			// of directory/symlink transitions is handled separately.
+			// Existing shortcut and callers without a durable receipt.
 			err = f.deleteItemOnDisk(curFile, scanChan)
 		}
 		if err != nil {
@@ -2133,12 +2186,22 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	if err := checkTemp(tempName); err != nil {
 		return err
 	}
+	if transition != nil {
+		if err := f.checkInstallObject(tempName, transition.TempID); err != nil {
+			return err
+		}
+	}
 	if err := f.renameForInstallation(tempName, file.Name, existing); err != nil {
 		return fmt.Errorf("replacing file: %w", err)
 	}
 
 	if err := checkTemp(file.Name); err != nil {
 		return fmt.Errorf("file installed but identity unconfirmed: %w", err)
+	}
+	if transition != nil {
+		if err := f.checkInstallObject(file.Name, transition.TempID); err != nil {
+			return err
+		}
 	}
 	installed = true
 	// A failed metadata update is a partial installation, not a success.
@@ -2679,15 +2742,21 @@ func (f *sendReceiveFolder) deleteDirOnDisk(dir string, scanChan chan<- string) 
 }
 
 func (f *sendReceiveFolder) deleteDirOnDiskHandleChildren(dir string, scanChan chan<- string) error {
+	return f.inspectDirReplacement(dir, scanChan, false)
+}
+
+// A dry run uses the same child classification but performs no filesystem
+// mutations. Do not mistake a planned deletion for a completed deletion.
+func (f *sendReceiveFolder) inspectDirReplacement(dir string, scanChan chan<- string, dryRun bool) error {
 	var dirsToDelete []string
 	var hasIgnored, hasKnown, hasToBeScanned, hasReceiveOnlyChanged bool
 	var delErr error
 	err := f.mtimefs.Walk(dir, func(path string, info fs.FileInfo, err error) error {
-		if path == dir {
-			return nil
-		}
 		if err != nil {
 			return err
+		}
+		if path == dir {
+			return nil
 		}
 		switch match := f.ignores.Match(path); {
 		case match.IsDeletable():
@@ -2697,8 +2766,10 @@ func (f *sendReceiveFolder) deleteDirOnDiskHandleChildren(dir string, scanChan c
 			}
 			fallthrough
 		case fs.IsTemporary(path):
-			if err := f.mtimefs.Remove(path); err != nil && delErr == nil {
-				delErr = err
+			if !dryRun {
+				if err := f.mtimefs.Remove(path); err != nil && delErr == nil {
+					delErr = err
+				}
 			}
 			return nil
 		case match.IsIgnored():
@@ -2751,9 +2822,11 @@ func (f *sendReceiveFolder) deleteDirOnDiskHandleChildren(dir string, scanChan c
 		return err
 	}
 
-	for i := range dirsToDelete {
-		if err := f.mtimefs.Remove(dirsToDelete[len(dirsToDelete)-1-i]); err != nil && delErr == nil {
-			delErr = err
+	if !dryRun {
+		for i := range dirsToDelete {
+			if err := f.mtimefs.Remove(dirsToDelete[len(dirsToDelete)-1-i]); err != nil && delErr == nil {
+				delErr = err
+			}
 		}
 	}
 
@@ -2771,6 +2844,9 @@ func (f *sendReceiveFolder) deleteDirOnDiskHandleChildren(dir string, scanChan c
 		// Pretend we deleted the directory. It will be resurrected as a
 		// receive-only changed item on scan.
 		scanChan <- dir
+		if dryRun {
+			return errDirNotEmpty
+		}
 		return nil
 	}
 	if hasKnown {

@@ -39,7 +39,7 @@ def intent_keys(node):
                     "SELECT key FROM kv WHERE key LIKE ?", (prefix + "%",)))
     return sorted(keys)
 
-def TestPullDirectoryToFileIntent(root, binary, report):
+def TestPullDirectoryToFileIntent(root, binary, report, threshold):
     nodes = []
     old_child = b"known child before type transition"
     old_q, new_q = b"independent Q generation one", b"independent Q generation two"
@@ -48,7 +48,7 @@ def TestPullDirectoryToFileIntent(root, binary, report):
         for i in range(2):
             nodes.append(lab.Node(root, i, "mod", binary))
         for n in nodes:
-            n.configure(nodes, 0)
+            n.configure(nodes, threshold)
         src, dst = nodes
         (src.data / "P").mkdir()
         (src.data / "P/x").write_bytes(old_child)
@@ -64,7 +64,7 @@ def TestPullDirectoryToFileIntent(root, binary, report):
                      and n.api(f"db/status?folder={lab.FOLDER}")["needTotalItems"] == 0)
         lab.check(not intent_keys(dst), "initial installation left pending intent")
         report["initial"] = "PASS"
-        print("D3.1 initial generation synchronized, both Finder OFF", flush=True)
+        print(f"D3.1 initial generation synchronized, Finder threshold={threshold}", flush=True)
         mark = dst.mark()
         (src.data / "P/x").unlink()
         (src.data / "P").rmdir()
@@ -119,13 +119,14 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("binary", "work", "reports"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--threshold", type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
     root, reports = args.work.resolve(), args.reports.resolve()
     root.mkdir(parents=True, exist_ok=False)
     reports.mkdir(parents=True, exist_ok=True)
-    report = {"test": "TestPullDirectoryToFileIntent", "result": "FAIL"}
+    report = {"test": "TestPullDirectoryToFileIntent", "result": "FAIL", "threshold": args.threshold}
     try:
-        TestPullDirectoryToFileIntent(root, args.binary.resolve(), report)
+        TestPullDirectoryToFileIntent(root, args.binary.resolve(), report, args.threshold)
     except Exception:
         report["result"] = "FAIL"
         report["error"] = traceback.format_exc()

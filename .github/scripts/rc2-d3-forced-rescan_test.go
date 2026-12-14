@@ -186,6 +186,12 @@ func TestForcedRescanWhileInstallPending(t *testing.T) {
 			if afterSeq != beforeSeq+1 || len(logger.notifications) != 1 {
 				t.Fatalf("recovery must commit and notify once: before=%d after=%d notifications=%d", beforeSeq, afterSeq, len(logger.notifications))
 			}
+			f.forcedRescanPathsMut.Lock()
+			remaining := len(f.forcedRescanPaths)
+			f.forcedRescanPathsMut.Unlock()
+			if remaining != 0 {
+				t.Fatalf("obsolete rescan ticket survived: %d", remaining)
+			}
 			must(t, f.recoverInstallIntents(t.Context()))
 			lastSeq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 			must(t, err)

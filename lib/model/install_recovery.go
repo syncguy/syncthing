@@ -104,11 +104,14 @@ func (f *folder) recoverInstallIntents(ctx context.Context) error {
 			intent.Temp != fs.TempName(intent.Target.Name) {
 			return errors.New("invalid installation intent")
 		}
-		if err := f.ioLimiter.TakeWithContext(ctx, 1); err != nil {
+		release, err := f.ioLimiter.AcquireWithContext(ctx, 1)
+		if err != nil {
 			return err
 		}
-		err := f.recoverInstallIntent(ctx, entry.Key, intent)
-		f.ioLimiter.Give(1)
+		err = func() error {
+			defer release()
+			return f.recoverInstallIntent(ctx, entry.Key, intent)
+		}()
 		if err != nil {
 			return fmt.Errorf("reconciling installed file %q: %w", intent.Target.Name, err)
 		}

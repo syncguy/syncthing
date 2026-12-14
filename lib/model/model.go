@@ -62,7 +62,7 @@ type service interface {
 	Scan(subs []string) error
 	Errors() []FileError
 	WatchError() error
-	ScheduleForceRescan(path string)
+	ScheduleForceRescan(file protocol.FileInfo)
 	GetStatistics() (stats.FolderStatistics, error)
 
 	getState() (folderState, time.Time, error)
@@ -2181,7 +2181,7 @@ func (m *model) recheckFile(deviceID protocol.DeviceID, folder, name string, off
 		return
 	}
 
-	runner.ScheduleForceRescan(name)
+	runner.ScheduleForceRescan(cf)
 
 	l.Debugf("%v recheckFile: %s: %q / %q", m, deviceID, folder, name)
 }

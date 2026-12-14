@@ -77,7 +77,7 @@ type folder struct {
 	doInSyncChan chan syncRequest
 
 	forcedRescanRequested chan struct{}
-	forcedRescanPaths     map[string]struct{}
+	forcedRescanPaths     map[string]*forcedRescanTicket
 	forcedRescanPathsMut  sync.Mutex
 
 	indexNotificationMut     sync.Mutex
@@ -93,6 +93,14 @@ type folder struct {
 	versioner versioner.Versioner
 
 	warnedKqueue bool
+}
+
+// A local sequence identifies the indexed generation within this folder
+// runner. A distinct ticket also prevents deleting a request that arrived
+// while an earlier scan was in progress.
+type forcedRescanTicket struct {
+	sequence int64
+	version  protocol.Vector
 }
 
 type syncRequest struct {
@@ -133,7 +141,7 @@ func newFolder(model *model, ignores *ignore.Matcher, cfg config.FolderConfigura
 		doInSyncChan: make(chan syncRequest),
 
 		forcedRescanRequested: make(chan struct{}, 1),
-		forcedRescanPaths:     make(map[string]struct{}),
+		forcedRescanPaths:     make(map[string]*forcedRescanTicket),
 
 		watchCancel:      func() {},
 		restartWatchChan: make(chan struct{}, 1),
@@ -184,6 +192,18 @@ func (f *folder) Serve(ctx context.Context) error {
 	initialCompleted := f.initialScanFinished
 	pullTimer := time.NewTimer(0)
 	pullTimer.Stop()
+	rescanRetry := time.NewTimer(time.Hour)
+	rescanRetry.Stop()
+	defer rescanRetry.Stop()
+	runForcedRescans := func() error {
+		err := f.handleForcedRescans(ctx)
+		if err != nil {
+			rescanRetry.Reset(f.pullBasePause())
+		} else {
+			rescanRetry.Stop()
+		}
+		return err
+	}
 
 	f.setState(FolderIdle)
 
@@ -231,7 +251,10 @@ func (f *folder) Serve(ctx context.Context) error {
 			_, err = f.pull(ctx)
 
 		case <-f.forcedRescanRequested:
-			err = f.handleForcedRescans(ctx)
+			err = runForcedRescans()
+
+		case <-rescanRetry.C:
+			err = runForcedRescans()
 
 		case <-f.scanTimer.C:
 			f.sl.DebugContext(ctx, "Scanning due to timer")
@@ -239,7 +262,7 @@ func (f *folder) Serve(ctx context.Context) error {
 
 		case req := <-f.doInSyncChan:
 			f.sl.DebugContext(ctx, "Running something due to request")
-			if err = f.retryIndexNotification(); err == nil {
+			if err = f.reconcileBeforeMutation(ctx); err == nil {
 				err = req.fn(ctx)
 			}
 			req.err <- err
@@ -427,14 +450,8 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 		return false, err
 	}
 
-	// A committed update may still need publication even when need is empty.
-	if err := f.retryIndexNotification(); err != nil {
-		f.pullFailTimer.Reset(f.pullPause)
-		return false, err
-	}
-
-	// Reconcile durable install intents even if CountNeed is zero.
-	if err := f.recoverInstallIntents(ctx); err != nil {
+	// Reconcile pending notifications and installations even if need is empty.
+	if err := f.reconcileBeforeMutation(ctx); err != nil {
 		f.pullFailTimer.Reset(f.pullPause)
 		return false, err
 	}
@@ -505,12 +522,9 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 	}
 	f.setError(ctx, nil)
 
-	if err := f.retryIndexNotification(); err != nil {
-		return err
-	}
 	// Do not let the scanner treat a service-side missing or partially
 	// installed path as a local modification or deletion.
-	if err := f.recoverInstallIntents(ctx); err != nil {
+	if err := f.reconcileBeforeMutation(ctx); err != nil {
 		f.SchedulePull()
 		return err
 	}
@@ -1344,10 +1358,15 @@ func (f *folder) Errors() []FileError {
 	return errors
 }
 
-// ScheduleForceRescan marks the file such that it gets rehashed on next scan, and schedules a scan.
-func (f *folder) ScheduleForceRescan(path string) {
+// ScheduleForceRescan queues the indexed generation that failed an actual
+// block request. A late report about a replaced generation must not
+// invalidate its successor.
+func (f *folder) ScheduleForceRescan(file protocol.FileInfo) {
+	ticket := &forcedRescanTicket{sequence: file.Sequence, version: file.Version.Copy()}
 	f.forcedRescanPathsMut.Lock()
-	f.forcedRescanPaths[path] = struct{}{}
+	if previous := f.forcedRescanPaths[file.Name]; previous == nil || previous.sequence <= ticket.sequence {
+		f.forcedRescanPaths[file.Name] = ticket
+	}
 	f.forcedRescanPathsMut.Unlock()
 
 	select {
@@ -1400,13 +1419,11 @@ func (f *folder) updateLocalsResult(fs []protocol.FileInfo) (bool, error) {
 	}
 
 	filenames := make([]string, len(fs))
-	f.forcedRescanPathsMut.Lock()
 	for i, file := range fs {
 		filenames[i] = file.Name
-		// No need to rescan a file that was changed since anyway.
-		delete(f.forcedRescanPaths, file.Name)
 	}
-	f.forcedRescanPathsMut.Unlock()
+	// Do not erase a request that observed the newly committed generation.
+	// The forced-rescan handler discards obsolete tickets by sequence.
 
 	seq, err := f.db.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 	if err != nil {
@@ -1493,43 +1510,85 @@ func (f *folder) emitDiskChangeEvents(fs []protocol.FileInfo, typeOfEvent events
 	}
 }
 
-func (f *folder) handleForcedRescans(ctx context.Context) error {
-	f.forcedRescanPathsMut.Lock()
-	paths := make([]string, 0, len(f.forcedRescanPaths))
-	for path := range f.forcedRescanPaths {
-		paths = append(paths, path)
+// Every folder-loop entry point which can mutate local data or its index
+// must cross this barrier before taking the ordinary scan/pull I/O permit.
+// Recovery takes and releases its own permits, never recursively.
+func (f *folder) reconcileBeforeMutation(ctx context.Context) error {
+	if err := f.retryIndexNotification(); err != nil {
+		return err
 	}
-	f.forcedRescanPaths = make(map[string]struct{})
+	return f.recoverInstallIntents(ctx)
+}
+
+func (f *folder) handleForcedRescans(ctx context.Context) error {
+	if err := f.getHealthErrorWithoutIgnores(); err != nil {
+		return err
+	}
+	// Most importantly, reconcile before even snapshotting the queue.
+	// MustRescan removes the strong block list needed to identify a basis.
+	if err := f.reconcileBeforeMutation(ctx); err != nil {
+		return err
+	}
+
+	f.forcedRescanPathsMut.Lock()
+	tickets := make(map[string]*forcedRescanTicket, len(f.forcedRescanPaths))
+	for path, ticket := range f.forcedRescanPaths {
+		tickets[path] = ticket
+	}
 	f.forcedRescanPathsMut.Unlock()
-	if len(paths) == 0 {
+	if len(tickets) == 0 {
 		return nil
 	}
 
-	batch := NewFileInfoBatch(func(fs []protocol.FileInfo) error {
-		return f.db.Update(f.folderID, protocol.LocalDeviceID, fs)
+	// Keep the queue on any database/scan failure. A successfully persisted
+	// MustRescan flag also survives a retry or a process restart. No queue
+	// mutex is held during database or filesystem I/O.
+	paths := make([]string, 0, len(tickets))
+	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
+		return f.db.Update(f.folderID, protocol.LocalDeviceID, files)
 	})
-
-	for _, path := range paths {
-		if err := batch.FlushIfFull(); err != nil {
+	for path, ticket := range tickets {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-
 		fi, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, path)
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !ok || fi.IsDeleted() || !fi.Version.Equal(ticket.version) {
 			continue
+		}
+		if fi.MustRescan() {
+			// A previous attempt may already have committed invalidation.
+			paths = append(paths, path)
+			continue
+		}
+		if fi.IsInvalid() || fi.IsDirectory() || fi.IsSymlink() || fi.Sequence != ticket.sequence {
+			continue
+		}
+		if err := batch.FlushIfFull(); err != nil {
+			return err
 		}
 		fi.SetMustRescan()
 		batch.Append(fi)
+		paths = append(paths, path)
 	}
-
 	if err := batch.Flush(); err != nil {
 		return err
 	}
-
-	return f.scanSubdirs(ctx, paths)
+	if len(paths) > 0 {
+		if err := f.scanSubdirs(ctx, paths); err != nil {
+			return err
+		}
+	}
+	f.forcedRescanPathsMut.Lock()
+	for path, ticket := range tickets {
+		if f.forcedRescanPaths[path] == ticket {
+			delete(f.forcedRescanPaths, path)
+		}
+	}
+	f.forcedRescanPathsMut.Unlock()
+	return nil
 }
 
 // The exists function is expected to return true for all known paths

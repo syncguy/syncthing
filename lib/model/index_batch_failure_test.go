@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/config"
@@ -159,5 +160,34 @@ func TestCommittedIndexNotificationRecovery(t *testing.T) {
 	}
 	if err := f.retryIndexNotification(); err != nil || len(logger.notifications) != 1 {
 		t.Fatalf("duplicate notification or error: %v", err)
+	}
+}
+
+func TestDBUpdaterCancelsBeforeScanNotification(t *testing.T) {
+	injected := errors.New("injected final flush failure")
+	f := newIndexFailureFolder(&failingIndexDB{updateErr: injected})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	jobs := make(chan dbUpdateJob, 1)
+	scans := make(chan string)
+	jobs <- dbUpdateJob{file: protocol.FileInfo{Name: "installed"}, jobType: dbUpdateHandleFile}
+	close(jobs)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.dbUpdaterRoutine(jobs, scans, cancel)
+		done <- err
+	}()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation blocked behind scan notification")
+	}
+	select {
+	case <-scans:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing scan notification")
+	}
+	if err := <-done; !errors.Is(err, injected) {
+		t.Fatal(err)
 	}
 }

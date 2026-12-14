@@ -433,6 +433,12 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 		return false, err
 	}
 
+	// Reconcile durable install intents even if CountNeed is zero.
+	if err := f.recoverInstallIntents(ctx); err != nil {
+		f.pullFailTimer.Reset(f.pullPause)
+		return false, err
+	}
+
 	// If there is nothing to do, don't even enter sync-waiting state.
 	needCount, err := f.db.CountNeed(f.folderID, protocol.LocalDeviceID)
 	if err != nil {
@@ -499,6 +505,12 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 	f.setError(ctx, nil)
 
 	if err := f.retryIndexNotification(); err != nil {
+		return err
+	}
+	// Do not let the scanner treat a service-side missing or partially
+	// installed path as a local modification or deletion.
+	if err := f.recoverInstallIntents(ctx); err != nil {
+		f.SchedulePull()
 		return err
 	}
 

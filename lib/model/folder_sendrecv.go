@@ -126,6 +126,7 @@ type dbUpdateJob struct {
 type fileIndexReceipt struct {
 	attemptID uint64
 	installed time.Time
+	journalKey string
 
 	reused, copied, pulled, origin, shifted, minBlocks int
 }
@@ -2001,6 +2002,19 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		return fmt.Errorf("setting metadata: %w", err)
 	}
 
+	// Persist the intent before the first mutation of the final path.
+	// The record survives a failed Update or process restart.
+	recordIntent := func() error {
+		if receipt == nil {
+			return nil
+		}
+		key, err := f.recordInstallIntent(file, curFile, hasCurFile, tempName)
+		if err == nil {
+			receipt.journalKey = key
+		}
+		return err
+	}
+
 	var existing fs.FileInfo
 	var finishOld func(bool) error
 	var installed bool
@@ -2027,6 +2041,9 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			return err
 		}
 
+		if err := recordIntent(); err != nil {
+			return err
+		}
 		conflict := !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile)
 		switch {
 		case conflict && !isConflict(curFile.Name) && f.MaxConflicts != 0:
@@ -2051,8 +2068,13 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		}
 	} else if !fs.IsNotExist(err) {
 		return fmt.Errorf("checking existing file: %w", err)
-	} else if beforeInstall != nil {
-		if err := beforeInstall(); err != nil {
+	} else {
+		if beforeInstall != nil {
+			if err := beforeInstall(); err != nil {
+				return err
+			}
+		}
+		if err := recordIntent(); err != nil {
 			return err
 		}
 	}
@@ -2247,6 +2269,14 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 	var receipts []*fileIndexReceipt
 	tick := time.NewTicker(maxBatchTime)
 	defer tick.Stop()
+	fail := func(err error) {
+		if err == nil || firstErr != nil {
+			return
+		}
+		firstErr = err
+		cancel()
+		tick.Stop()
+	}
 	batch := NewFileInfoBatch(func(files []protocol.FileInfo) error {
 		if !f.DisableFsync {
 			f.fsyncDirs(changedDirs)
@@ -2256,6 +2286,9 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 		// All updates to file/folder objects that originated remotely
 		// (across the network) use this call to updateLocals
 		committed, err := f.updateLocalsFromPullingResult(files)
+		// Cancel before any logging, receipt resolution or potentially
+		// blocking scan notification.
+		fail(err)
 		if committed {
 			changed += len(files)
 		}
@@ -2268,6 +2301,12 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 		}
 		for i, receipt := range receipts {
 			f.resolveIndexReceipt(files[i], receipt, status, err)
+			if committed && receipt != nil && receipt.journalKey != "" {
+				if clearErr := f.db.DeleteKV(receipt.journalKey); clearErr != nil {
+					fail(clearErr)
+					err = errors.Join(err, clearErr)
+				}
+			}
 		}
 		clear(receipts)
 		receipts = receipts[:0]
@@ -2286,14 +2325,6 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 
 		return nil
 	})
-	fail := func(err error) {
-		if err == nil || firstErr != nil {
-			return
-		}
-		firstErr = err
-		cancel()
-		tick.Stop()
-	}
 
 loop:
 	for {

@@ -147,7 +147,6 @@ func TestAcceptedSourceProgress(t *testing.T) {
 	}
 }
 
-
 func TestNetworkTicketAtomicCompletion(t *testing.T) {
 	const w = protocol.MinBlockSize
 	file := protocol.FileInfo{

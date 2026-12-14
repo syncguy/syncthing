@@ -58,7 +58,6 @@ type sharedPullerState struct {
 	netOwners         int                // reserved, queued, waiting or active network tickets
 	netBytes          int64              // exact bytes held by network tickets
 	positions         []uint8            // 0: free, 1: network-owned, 2: accepted
-	tickets           map[int]*networkTicket
 	activeRequests    int                // requests actually executing on the network
 	rollingActive     bool               // detached producer currently holds the search grant
 	rollingOffer      *rollingProducer   // non-nil only while an original producer is registered
@@ -83,6 +82,9 @@ type sharedPullerState struct {
 	weakHashes        []uint32           // locally computed Adler-32 values
 	weakComputed      []bool             // distinguishes absent from computed zero
 	mut               sync.RWMutex       // Protects the above
+
+	// Also protected by mut.
+	tickets map[int]*networkTicket
 }
 
 func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, tempName string, blocks []protocol.BlockInfo, reused []int, ignorePerms, hasCurFile bool, curFile protocol.FileInfo, sparse bool, fsync bool) *sharedPullerState {

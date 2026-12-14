@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -179,16 +180,21 @@ func TestPullGenerationAfterCommit(t *testing.T) {
 		installed := protocol.FileInfo{Name: name, Size: 0, Version: protocol.Vector{}.Update(device1.Short())}
 		global := installed
 		if newer {
-			global.Version = global.Version.Update(device1.Short())
+			global.Version = global.Version.Copy().Update(device1.Short())
 		}
 		must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{global}))
+		actual, ok, err := f.db.GetGlobalFile(f.folderID, name)
+		must(t, err)
+		if !ok || actual.Version.Equal(installed.Version) == newer {
+			t.Fatal("fixture has incorrect global generation")
+		}
 		select {
 		case <-f.pullScheduled:
 		default:
 		}
 		writeFile(t, f.mtimefs, name, nil)
 		jobs := make(chan dbUpdateJob, 1)
-		jobs <- dbUpdateJob{file: installed, jobType: dbUpdateHandleFile, receipt: &fileIndexReceipt{verifyGeneration: true}}
+		jobs <- dbUpdateJob{file: installed, jobType: dbUpdateHandleFile, receipt: &fileIndexReceipt{verifyGeneration: true, installed: time.Now()}}
 		close(jobs)
 		count, err := f.dbUpdaterRoutine(jobs, make(chan string, 1), func() {})
 		must(t, err)

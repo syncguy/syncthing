@@ -426,7 +426,7 @@ func TestRollingFinderGenerationAfterScan(t *testing.T) {
 			f.blockPullReorderer = inOrderBlockPullReorderer{}
 			writeFile(t, f.Filesystem(), old.Name, oldData)
 			target := old
-			target.Version = old.Version.Update(device1.Short())
+			target.Version = old.Version.Copy().Update(device1.Short())
 			target.Size = int64(len(payload))
 			target.Blocks, err = scanner.Blocks(t.Context(), bytes.NewReader(payload), size, target.Size, nil)
 			must(t, err)
@@ -471,9 +471,9 @@ func TestRollingFinderGenerationAfterScan(t *testing.T) {
 					device := device1
 					switch mode {
 					case "global-version":
-						changed.Version = changed.Version.Update(device1.Short())
+						changed.Version = changed.Version.Copy().Update(device1.Short())
 					case "global-delete", "global-type":
-						changed.Version = changed.Version.Update(device1.Short())
+						changed.Version = changed.Version.Copy().Update(device1.Short())
 						changed.Deleted = mode == "global-delete"
 						if mode == "global-type" {
 							changed.Type = protocol.FileInfoTypeDirectory
@@ -483,7 +483,7 @@ func TestRollingFinderGenerationAfterScan(t *testing.T) {
 						changed.BlocksHash = nil
 					case "local-version":
 						changed = state.curFile
-						changed.Version = changed.Version.Update(myID.Short())
+						changed.Version = changed.Version.Copy().Update(myID.Short())
 						device = protocol.LocalDeviceID
 					case "weak-only":
 						changed.Blocks = slices.Clone(changed.Blocks)
@@ -491,7 +491,16 @@ func TestRollingFinderGenerationAfterScan(t *testing.T) {
 					default:
 						t.Fatal("unexpected scan of modified physical source")
 					}
+					// Vector.Update may mutate its receiver's counter slice.
+					// Prove the mutation is visible to the real reader and
+					// did not also mutate the attempt's saved generation.
 					must(t, f.db.Update(f.folderID, device, []protocol.FileInfo{changed}))
+					if mode != "weak-only" {
+						err := checkPullGeneration(t.Context(), f.db, f.folderID, state.file, state.curFile, state.hasCurFile)
+						if !errors.Is(err, errPullGenerationChanged) {
+							t.Fatalf("fixture did not change generation: %v", err)
+						}
+					}
 				},
 			}
 			remaining := f.copyShiftedBlocks(t.Context(), state, state.blocks, ffs)

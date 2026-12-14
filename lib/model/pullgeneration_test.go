@@ -248,7 +248,7 @@ func TestPullGenerationDuringRename(t *testing.T) {
 	target := protocol.FileInfo{
 		Name: name, Size: int64(len(payload)), RawBlockSize: protocol.MinBlockSize,
 		Version: protocol.Vector{}.Update(device1.Short()),
-		Blocks: []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
+		Blocks:  []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}},
 	}
 	must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{target}))
 	target, ok, err := f.db.GetGlobalFile(f.folderID, name)

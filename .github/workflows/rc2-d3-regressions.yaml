@@ -131,6 +131,9 @@ jobs:
           go test -p 2 -count=1 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
           if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
           if (-not (Select-String -Path "$reports/test.log" -Pattern '^--- PASS: TestInstallTypeTransitionRecovery ')) { throw "Missing test PASS" }
+          go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"
+          if ($LASTEXITCODE -ne 0) { throw "Repeated ignored-child test failed" }
+          if (@(Select-String -Path "$reports/ignored-child-repeats.log" -Pattern '^    --- PASS: TestInstallTypeTransitionRecovery/ignored-child ').Count -ne 10) { throw "Missing ten ignored-child PASS results" }
       - name: Preserve native type transition evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

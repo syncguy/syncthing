@@ -16,6 +16,7 @@ import (
 	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/ignore"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
 )
@@ -49,27 +50,23 @@ func TestInstallTypeTransitionRecovery(t *testing.T) {
 			if mode == "symlink" && build.IsWindows {
 				t.Skip("BasicFilesystem does not support symlinks on Windows")
 			}
-			w, cfg := newDefaultCfgWrapper(t)
+			// Stop the standard FakeFS-backed test model before attaching
+			// the native filesystem. No initial background scan ever opens
+			// the native test directory; only the calls below may use it.
+			m, f := setupSendReceiveFolder(t)
+			t.Cleanup(m.evCancel)
+			cfg := f.FolderConfiguration
 			cfg.FilesystemType = config.FilesystemTypeBasic
 			cfg.Path = t.TempDir()
 			cfg.IgnorePerms = true
 			cfg.WeakHashMinSizeMiB = 0
 			cfg.RescanIntervalS = 0
-			setFolder(t, w, cfg)
-			m := setupModel(t, w)
-			m.cancel()
-			<-m.stopped
-			t.Cleanup(m.evCancel)
-			runner, ok := m.folderRunners.Get(cfg.ID)
-			if !ok {
-				t.Fatal("missing stopped folder runner")
-			}
-			f := runner.(*sendReceiveFolder)
-			f.tempPullErrors = make(map[string]string)
+			f.FolderConfiguration = cfg
+			f.ignores = ignore.New(cfg.Filesystem())
 			dbPath := t.TempDir()
 			database, err := sqlite.Open(dbPath)
 			must(t, err)
-			defer func() { database.Close() }()
+			defer func() { must(t, database.Close()) }()
 			attach := func() {
 				f.db = database
 				m.sdb = database
@@ -126,7 +123,7 @@ func TestInstallTypeTransitionRecovery(t *testing.T) {
 			must(t, err)
 			basis.Version = protocol.Vector{}.Update(myID.Short())
 			must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis}))
-			basis, ok, err = database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+			basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
 			must(t, err)
 			if !ok {
 				t.Fatal("missing basis")
@@ -158,6 +155,12 @@ func TestInstallTypeTransitionRecovery(t *testing.T) {
 			err = f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, receipt, nil, tempInfo)
 			if err == nil || len(jobs) != 0 {
 				t.Fatalf("expected failed or deferred attempt, err=%v jobs=%d", err, len(jobs))
+			}
+			if mode == "known-child" && !errors.Is(err, errDirNotEmpty) {
+				t.Fatalf("expected known-child deferral, got %v", err)
+			}
+			if mode == "ignored-child" && !errors.Is(err, errDirHasIgnored) {
+				t.Fatalf("expected ignored-child deferral, got %v", err)
 			}
 			f.mtimefs = fault.Filesystem
 			pending, err := f.hasInstallIntents()

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/db/sqlite"
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -150,6 +151,20 @@ func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {
 	}
 }
 
+type caseRenameJournalFaultDB struct {
+	db.DB
+	fault error
+	calls int
+}
+
+func (d *caseRenameJournalFaultDB) PutKV(key string, val []byte) error {
+	if strings.HasPrefix(key, "rh-install/v1/") {
+		d.calls++
+		return d.fault
+	}
+	return d.DB.PutKV(key, val)
+}
+
 type caseRenameCrashFS struct {
 	fs.Filesystem
 	from, to string
@@ -166,7 +181,7 @@ func (f *caseRenameCrashFS) Rename(from, to string) error {
 // Use native paths and a reopened SQLite database. Linux exercises the
 // same two-spelling state machine, Windows additionally exercises aliasing.
 func TestPullCaseOnlyRenameRecovery(t *testing.T) {
-	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive"} {
+	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive", "versioned-before-journal"} {
 		t.Run(mode, func(t *testing.T) {
 			versioned := strings.HasPrefix(mode, "versioned-")
 			mode := strings.TrimPrefix(mode, "versioned-")
@@ -224,6 +239,10 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			jobs := make(chan dbUpdateJob, 4)
 			scans := make(chan string, 32)
 			fault := errors.New("injected case rename interruption")
+			journalFault := &caseRenameJournalFaultDB{DB: database, fault: fault}
+			if mode == "before-journal" {
+				f.db = journalFault
+			}
 			switch mode {
 			case "before-move":
 				f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: source, to: temp, fault: fault}
@@ -233,6 +252,38 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				f.mtimefs = &recoveryMtimeFault{Filesystem: f.mtimefs, name: destination, err: fault}
 			}
 			err = f.renameFile(t.Context(), basis, deleted, target, jobs, scans)
+			if mode == "before-journal" {
+				if !errors.Is(err, fault) || journalFault.calls != 1 || len(jobs) != 0 {
+					t.Fatalf("wrong journal fault boundary: err=%v calls=%d jobs=%d", err, journalFault.calls, len(jobs))
+				}
+				attach()
+				must(t, equalContents(f.mtimefs, source, payload))
+				versions, err := f.versioner.GetVersions()
+				must(t, err)
+				if len(versions[source]) != 0 {
+					t.Fatal("source archived without a journal")
+				}
+				must(t, database.Close())
+				database, err = sqlite.Open(dbPath)
+				must(t, err)
+				attach()
+				must(t, f.reconcileBeforeMutation(t.Context()))
+				if _, err := f.mtimefs.Lstat(temp); !fs.IsNotExist(err) {
+					t.Fatalf("failed first journal write stranded temporary copy: %v", err)
+				}
+				must(t, equalContents(f.mtimefs, source, payload))
+				must(t, f.renameFile(t.Context(), basis, deleted, target, jobs, scans))
+				close(jobs)
+				_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
+				must(t, err)
+				must(t, equalContents(f.mtimefs, destination, payload))
+				pending, err := f.hasInstallIntents()
+				must(t, err)
+				if pending {
+					t.Fatal("successful retry retained journal")
+				}
+				return
+			}
 			switch mode {
 			case "before-move", "temporary", "mtime":
 				if !errors.Is(err, fault) || len(jobs) != 0 {

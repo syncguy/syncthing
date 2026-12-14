@@ -196,6 +196,46 @@ func TestHandleFileRejectsInvalidGeometry(t *testing.T) {
 	}
 }
 
+// Invalid remote metadata must not cause the existing temporary image to
+// be removed, resized, or published to the copier.
+func TestHandleFileRejectsDescriptorsPreservesTemp(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	emptyHash := sha256.Sum256(nil)
+	nonemptyHash := sha256.Sum256([]byte("x"))
+	for _, tc := range []struct {
+		name string
+		file protocol.FileInfo
+	}{
+		{"width", protocol.FileInfo{RawBlockSize: protocol.MinBlockSize + 1, Size: 1, Blocks: []protocol.BlockInfo{{Size: 1, Hash: nonemptyHash[:]}}}},
+		{"digest", protocol.FileInfo{Size: 1, Blocks: []protocol.BlockInfo{{Size: 1, Hash: []byte{1}}}}},
+		{"empty-digest", protocol.FileInfo{Blocks: []protocol.BlockInfo{{Hash: nonemptyHash[:]}}}},
+		{"negative-length", protocol.FileInfo{Blocks: []protocol.BlockInfo{{Size: -1, Hash: emptyHash[:]}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := tc.file
+			file.Name = "invalid-" + tc.name
+			temp := fs.TempName(file.Name)
+			payload := []byte("preserve existing temporary image")
+			writeFile(t, f.Filesystem(), temp, payload)
+			copyChan := make(chan copyBlocksState, 1)
+			if err := f.handleFile(t.Context(), file, copyChan); err == nil {
+				t.Fatal("invalid target accepted")
+			}
+			if len(copyChan) != 0 {
+				t.Fatal("invalid target published")
+			}
+			fd, err := f.Filesystem().Open(temp)
+			must(t, err)
+			defer fd.Close()
+			got, err := io.ReadAll(fd)
+			must(t, err)
+			if !bytes.Equal(got, payload) {
+				t.Fatal("temporary file was changed")
+			}
+		})
+	}
+}
+
 func TestHandleFileWithTemp(t *testing.T) {
 	// After diff between required and existing we should:
 	// Copy: 2, 5, 8

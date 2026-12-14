@@ -1197,7 +1197,7 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	collectWeak := f.ComputeWeakHashes()
 	file.Blocks = slices.Clone(file.Blocks)
 	populateOffsets(file.Blocks)
-	if err := validateTargetGeometry(file); err != nil {
+	if err := protocol.ValidatePullBlockDescriptors(file, f.Type == config.FolderTypeReceiveEncrypted); err != nil {
 		return err
 	}
 
@@ -1206,6 +1206,14 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
 		blocks, reused = f.reuseBlocks(ctx, blocks, reused, file, tempName)
+	}
+
+	// Reorder and validate reusable ownership before deleting or publishing
+	// the temporary file. A rejected state never reaches Register.
+	blocks = f.blockPullReorderer.Reorder(blocks)
+	s := newSharedPullerState(file, f.mtimefs, f.folderID, tempName, blocks, reused, f.IgnorePerms || file.NoPermissions, hasCurFile, curFile, !f.DisableSparseFiles, !f.DisableFsync)
+	if err := s.failed(); err != nil {
+		return err
 	}
 
 	// The sharedpullerstate will know which flags to use when opening the
@@ -1217,9 +1225,6 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		f.inWritableDir(f.mtimefs.Remove, tempName)
 	}
 
-	// Reorder blocks
-	blocks = f.blockPullReorderer.Reorder(blocks)
-
 	f.evLogger.Log(events.ItemStarted, map[string]string{
 		"folder": f.folderID,
 		"item":   file.Name,
@@ -1227,7 +1232,6 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		"action": "update",
 	})
 
-	s := newSharedPullerState(file, f.mtimefs, f.folderID, tempName, blocks, reused, f.IgnorePerms || file.NoPermissions, hasCurFile, curFile, !f.DisableSparseFiles, !f.DisableFsync)
 	if collectWeak && hasMissingWeakHashes(file.Blocks) {
 		s.collectWeak = true
 		s.weakHashes = make([]uint32, len(file.Blocks))

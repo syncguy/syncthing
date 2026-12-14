@@ -94,19 +94,36 @@ func newSharedPullerState(file protocol.FileInfo, fs fs.Filesystem, folderID, te
 		blocksMap[string(block.Hash)] = idx
 	}
 
-	available := make([]int, len(reused), max(len(reused), len(file.Blocks)))
-	copy(available, reused)
+	// Initialize ownership before publication, including fully reused files.
+	// Do not do this linear work for the first time under the coordinator lock.
+	positions := make([]uint8, len(file.Blocks))
 	var acceptedBytes int64
-	for _, idx := range available {
-		// Invalid positions cannot contribute bytes. Final acceptance also
-		// validates the entire position list before installing the file.
-		if idx >= 0 && idx < len(file.Blocks) {
-			acceptedBytes += int64(file.Blocks[idx].Size)
+	var reuseErr error
+	for _, idx := range reused {
+		if idx < 0 || idx >= len(positions) || positions[idx] != 0 {
+			reuseErr = fmt.Errorf("invalid or duplicate reused target position: %d", idx)
+			break
 		}
+		size := int64(file.Blocks[idx].Size)
+		if size < 0 || size > file.Size-acceptedBytes {
+			reuseErr = fmt.Errorf("invalid reused target size at index %d", idx)
+			break
+		}
+		positions[idx] = 2
+		acceptedBytes += size
 	}
+	if reuseErr != nil {
+		clear(positions)
+		reused = nil
+		acceptedBytes = 0
+	}
+	available := make([]int, len(reused), len(file.Blocks))
+	copy(available, reused)
 
 	return &sharedPullerState{
 		acceptedBytes:    acceptedBytes,
+		positions:        positions,
+		err:              reuseErr,
 		sources:          PullerSourcesV1{Temp: PullerSource{Blocks: len(reused), Bytes: acceptedBytes}},
 		file:             file,
 		fs:               fs,
@@ -474,8 +491,9 @@ func (s *sharedPullerState) zeroPullResult(block protocol.BlockInfo) pullResult 
 	return result
 }
 
-// Called under mut. Build the position map once from the already verified
-// reused prefix. Never infer acceptance from counters or from a weak hash.
+// Called under mut. Constructed states already have their position map.
+// Keep the fallback for internal states created without the constructor.
+// Never infer acceptance from counters or from a weak hash.
 func (s *sharedPullerState) targetIndexLocked(block protocol.BlockInfo) (int, error) {
 	if s.positions == nil {
 		positions := make([]uint8, len(s.file.Blocks))

@@ -73,6 +73,30 @@ func TestValidateAcceptedBlocks(t *testing.T) {
 	}
 }
 
+func TestReusedPositionsBeforePublication(t *testing.T) {
+	const w = protocol.MinBlockSize
+	file := protocol.FileInfo{
+		Size: w + 17,
+		Blocks: []protocol.BlockInfo{
+			{Size: w}, {Offset: w, Size: 17},
+		},
+	}
+	for _, reused := range [][]int{{0, 0}, {-1}, {2}, {0, 1, 1}} {
+		s := newSharedPullerState(file, nil, "test", "", nil, reused, false, false, protocol.FileInfo{}, false, false)
+		if s.failed() == nil || len(s.Available()) != 0 || s.Progress().BytesDone != 0 || s.sources.Temp.Blocks != 0 {
+			t.Fatalf("invalid reused prefix published: %v", reused)
+		}
+	}
+	s := newSharedPullerState(file, nil, "test", "", nil, []int{1, 0}, false, false, protocol.FileInfo{}, false, false)
+	if s.failed() != nil || len(s.positions) != 2 || s.positions[0] != 2 || s.positions[1] != 2 ||
+		s.Progress().BytesDone != file.Size || s.sources.Temp.Blocks != 2 {
+		t.Fatal("fully reused file not initialized")
+	}
+	if err := validateAcceptedBlocks(file, s.Available()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFinalCloseRejectsDuplicateAcceptedBlock(t *testing.T) {
 	const w = protocol.MinBlockSize
 	s := &sharedPullerState{

@@ -399,6 +399,63 @@ func (f FileInfo) BlockSize() int {
 	return int(f.RawBlockSize)
 }
 
+// ValidatePullBlockDescriptors validates the canonical block list before any
+// allocation based on a peer's block size or access to the temporary file.
+// Receive-encrypted files have expanded blocks and opaque AES-SIV tokens.
+func ValidatePullBlockDescriptors(file FileInfo, encrypted bool) error {
+	width := int(file.RawBlockSize)
+	if !encrypted && width == 0 {
+		// Old metadata may omit the raw block size.
+		width = MinBlockSize
+	}
+	plainWidth := width
+	hashSize := sha256.Size
+	if encrypted {
+		plainWidth -= blockOverhead
+		hashSize += tagSize
+	}
+	if !slices.Contains(BlockSizes, plainWidth) {
+		return fmt.Errorf("invalid target block size: %d", file.RawBlockSize)
+	}
+	if file.Size < 0 {
+		return fmt.Errorf("negative target size: %d", file.Size)
+	}
+	if len(file.Blocks) == 0 {
+		// Internal callers may represent a plain empty file without blocks.
+		// BEP independently requires a block for a valid remote file.
+		if !encrypted && file.Size == 0 {
+			return nil
+		}
+		return fmt.Errorf("missing target blocks")
+	}
+
+	emptyHash := sha256.Sum256(nil)
+	var offset int64
+	for i, block := range file.Blocks {
+		size := int64(block.Size)
+		remaining := file.Size - offset
+		if block.Offset != offset || size < 0 || size > remaining ||
+			size != min(int64(width), remaining) || (size == 0 && (i != 0 || len(file.Blocks) != 1)) {
+			return fmt.Errorf("invalid target block geometry at index %d", i)
+		}
+		if len(block.Hash) != hashSize {
+			return fmt.Errorf("invalid target block hash length at index %d: %d", i, len(block.Hash))
+		}
+		if encrypted {
+			if size < minPaddedSize+blockOverhead {
+				return fmt.Errorf("invalid encrypted block size at index %d", i)
+			}
+		} else if size == 0 && !bytes.Equal(block.Hash, emptyHash[:]) {
+			return fmt.Errorf("invalid empty file hash")
+		}
+		offset += size
+	}
+	if offset != file.Size {
+		return fmt.Errorf("target bytes mismatch: %d != %d", offset, file.Size)
+	}
+	return nil
+}
+
 // BlockSize returns the block size to use for the given file size
 func BlockSize(fileSize int64) int {
 	var blockSize int

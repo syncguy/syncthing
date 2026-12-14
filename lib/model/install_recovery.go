@@ -32,6 +32,7 @@ type installIntent struct {
 	HasBasis   bool
 	Temp       string
 	Transition *installTypeTransition `json:",omitempty"`
+	PreparedID string                 `json:",omitempty"`
 }
 
 // Recorded before removing a non-regular basis. The identities distinguish
@@ -52,11 +53,15 @@ func (f *folder) installIntentKey(name string) string {
 }
 
 func (f *folder) recordInstallIntent(target, basis protocol.FileInfo, hasBasis bool, temp string, transition ...*installTypeTransition) (string, error) {
-	key := f.installIntentKey(target.Name)
 	intent := installIntent{Target: target, Basis: basis, HasBasis: hasBasis, Temp: temp}
 	if len(transition) != 0 {
 		intent.Transition = transition[0]
 	}
+	return f.persistInstallIntent(intent)
+}
+
+func (f *folder) persistInstallIntent(intent installIntent) (string, error) {
+	key := f.installIntentKey(intent.Target.Name)
 	data, err := json.Marshal(intent)
 	if err != nil {
 		return "", err
@@ -160,7 +165,7 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 	if len(target.Encrypted) > 0 || target.Type != protocol.FileInfoTypeFile {
 		return errors.New("unconfirmed non-plaintext installation; manual reconciliation required")
 	}
-	matches, err := f.matchesInstallFile(ctx, target)
+	matches, err := f.matchesInstalledTarget(ctx, intent)
 	if err != nil {
 		return err
 	}
@@ -291,14 +296,11 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 		if err := f.checkInstallObject(target.Name, transition.TempID); err != nil {
 			return err
 		}
-		if err := f.mtimefs.Chtimes(target.Name, target.ModTime(), target.ModTime()); err != nil {
-			return err
-		}
 	}
 	if err := f.checkInstallObject(target.Name, transition.TempID); err != nil {
 		return err
 	}
-	matches, err := f.matchesInstallFile(ctx, target)
+	matches, err := f.matchesInstalledTarget(ctx, intent)
 	if err != nil {
 		return err
 	}
@@ -310,6 +312,89 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 		return err
 	}
 	return f.db.DeleteKV(key)
+}
+
+// A timestamp may still be the temporary object's physical timestamp
+// after rename. Repair only the recorded prepared object at its final
+// name, after verifying every strong block and all other metadata.
+// Older intents without identity retain the original strict check.
+func (f *folder) matchesInstalledTarget(ctx context.Context, intent installIntent) (bool, error) {
+	target := intent.Target
+	id := intent.PreparedID
+	if intent.Transition != nil {
+		id = intent.Transition.TempID
+	}
+	if id == "" {
+		return f.matchesInstallFile(ctx, target)
+	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(target.Name)); err != nil {
+		return false, err
+	}
+	info, err := f.mtimefs.Lstat(target.Name)
+	if fs.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsRegular() {
+		return false, nil
+	}
+	actualID, err := fs.InstallObjectIdentity(f.mtimefs, target.Name, info)
+	if err != nil {
+		return false, err
+	}
+	if actualID != id {
+		return false, nil
+	}
+	// A prepared object still at its temp name is not an installed object.
+	if _, err := f.mtimefs.Lstat(intent.Temp); !fs.IsNotExist(err) {
+		if err == nil {
+			return false, errors.New("installation temporary still exists")
+		}
+		return false, err
+	}
+	prepared := target
+	prepared.ModifiedS = info.ModTime().Unix()
+	prepared.ModifiedNs = int32(info.ModTime().Nanosecond())
+	matches, err := f.matchesInstallFile(ctx, prepared)
+	if err != nil || !matches {
+		return matches, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := f.checkInstallObject(target.Name, id); err != nil {
+		return false, err
+	}
+	if err := checkTempSnapshot(f.mtimefs, target.Name, info); err != nil {
+		return false, err
+	}
+	if !protocol.ModTimeEqual(info.ModTime(), target.ModTime(), f.modTimeWindow) {
+		if err := f.setInstalledMtime(target); err != nil {
+			return false, err
+		}
+	}
+	if err := f.checkInstallObject(target.Name, id); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// mtimeFS can represent an unrepresentable timestamp via SQLite. Verify
+// the effective timestamp, including the mapping, before publishing.
+func (f *folder) setInstalledMtime(target protocol.FileInfo) error {
+	if err := f.mtimefs.Chtimes(target.Name, target.ModTime(), target.ModTime()); err != nil {
+		return err
+	}
+	info, err := f.mtimefs.Lstat(target.Name)
+	if err != nil {
+		return err
+	}
+	if !info.IsRegular() || !protocol.ModTimeEqual(info.ModTime(), target.ModTime(), f.modTimeWindow) {
+		return errors.New("installed timestamp not confirmed")
+	}
+	return nil
 }
 
 func (f *folder) matchesInstallFile(ctx context.Context, expected protocol.FileInfo) (bool, error) {

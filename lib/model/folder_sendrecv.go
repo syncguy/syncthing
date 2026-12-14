@@ -2054,7 +2054,23 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			// The existing rename shortcut has no durable two-path journal.
 			return nil
 		}
-		key, err := f.recordInstallIntent(file, curFile, hasCurFile, tempName, transition)
+		intent := installIntent{Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition}
+		if transition != nil {
+			intent.PreparedID = transition.TempID
+		} else if f.Type != config.FolderTypeReceiveEncrypted {
+			info, err := f.mtimefs.Lstat(tempName)
+			if err != nil {
+				return err
+			}
+			if !info.IsRegular() {
+				return errors.New("non-regular installation temporary")
+			}
+			intent.PreparedID, err = fs.InstallObjectIdentity(f.mtimefs, tempName, info)
+			if err != nil {
+				return fmt.Errorf("identifying installation temporary: %w", err)
+			}
+		}
+		key, err := f.persistInstallIntent(intent)
 		if err == nil {
 			receipt.journalKey = key
 		}
@@ -2205,7 +2221,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	}
 	installed = true
 	// A failed metadata update is a partial installation, not a success.
-	if err := f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()); err != nil {
+	if err := f.setInstalledMtime(file); err != nil {
 		return fmt.Errorf("file installed but timestamp update failed: %w", err)
 	}
 

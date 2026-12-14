@@ -48,11 +48,12 @@ type installCaseRename struct {
 }
 
 type installRenameArchive struct {
-	SourceID string
-	Path     string
-	URI      string
-	Type     fs.FilesystemType
-	At       time.Time
+	SourceID    string
+	Path        string
+	URI         string
+	Type        fs.FilesystemType
+	At          time.Time
+	CopyPending bool `json:",omitempty"`
 }
 
 // Recorded before removing a non-regular basis. The identities distinguish
@@ -237,7 +238,8 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		!r.SourceDeleted.IsDeleted() || r.SourceBasis.IsDeleted() || r.SourceBasis.IsInvalid() ||
 		r.SourceBasis.Type != protocol.FileInfoTypeFile || intent.Target.Type != protocol.FileInfoTypeFile ||
 		intent.Target.IsDeleted() || intent.Target.IsInvalid() || len(intent.Target.Encrypted) != 0 ||
-		intent.PreparedID == "" || intent.Transition != nil || (intent.HasBasis && !intent.Basis.IsDeleted()) {
+		(intent.PreparedID == "" && (r.Archive == nil || !r.Archive.CopyPending)) ||
+		intent.Transition != nil || (intent.HasBasis && !intent.Basis.IsDeleted()) {
 		return errors.New("invalid case-only rename intent")
 	}
 	// A new runner can share the old case cache in this process.
@@ -291,6 +293,9 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 			return errors.New("case-only rename original content changed")
 		}
 		if tmp != nil {
+			if intent.PreparedID == "" {
+				return errors.New("case-only rename temporary identity not recorded; retained for reconciliation")
+			}
 			if err := f.checkInstallObject(intent.Temp, intent.PreparedID); err != nil {
 				return err
 			}
@@ -301,6 +306,9 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		return f.db.DeleteKV(key)
 	}
 	if r.Archive != nil {
+		if r.Archive.CopyPending {
+			return errors.New("case-only rename source absent before copy confirmation")
+		}
 		archiveFS, archivePath, err := versioner.ReplacementArchiveLocation(f.versioner, source, r.Archive.At)
 		if err != nil {
 			return err

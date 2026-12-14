@@ -153,14 +153,17 @@ func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {
 
 type caseRenameJournalFaultDB struct {
 	db.DB
-	fault error
-	calls int
+	fault  error
+	calls  int
+	failAt int
 }
 
 func (d *caseRenameJournalFaultDB) PutKV(key string, val []byte) error {
 	if strings.HasPrefix(key, "rh-install/v1/") {
 		d.calls++
-		return d.fault
+		if d.calls == d.failAt {
+			return d.fault
+		}
 	}
 	return d.DB.PutKV(key, val)
 }
@@ -181,7 +184,7 @@ func (f *caseRenameCrashFS) Rename(from, to string) error {
 // Use native paths and a reopened SQLite database. Linux exercises the
 // same two-spelling state machine, Windows additionally exercises aliasing.
 func TestPullCaseOnlyRenameRecovery(t *testing.T) {
-	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive", "versioned-before-journal"} {
+	for _, mode := range []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "versioned-temporary", "versioned-mtime", "versioned-before-update", "versioned-after-update", "versioned-partial-index", "versioned-wrong-bytes", "versioned-missing-archive", "versioned-before-journal", "versioned-copy-id-journal", "versioned-copy-ready-journal"} {
 		t.Run(mode, func(t *testing.T) {
 			versioned := strings.HasPrefix(mode, "versioned-")
 			mode := strings.TrimPrefix(mode, "versioned-")
@@ -240,7 +243,15 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			scans := make(chan string, 32)
 			fault := errors.New("injected case rename interruption")
 			journalFault := &caseRenameJournalFaultDB{DB: database, fault: fault}
-			if mode == "before-journal" {
+			switch mode {
+			case "before-journal":
+				journalFault.failAt = 1
+			case "copy-id-journal":
+				journalFault.failAt = 2
+			case "copy-ready-journal":
+				journalFault.failAt = 3
+			}
+			if journalFault.failAt != 0 {
 				f.db = journalFault
 			}
 			switch mode {
@@ -252,8 +263,8 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				f.mtimefs = &recoveryMtimeFault{Filesystem: f.mtimefs, name: destination, err: fault}
 			}
 			err = f.renameFile(t.Context(), basis, deleted, target, jobs, scans)
-			if mode == "before-journal" {
-				if !errors.Is(err, fault) || journalFault.calls != 1 || len(jobs) != 0 {
+			if journalFault.failAt != 0 {
+				if !errors.Is(err, fault) || journalFault.calls != journalFault.failAt || len(jobs) != 0 {
 					t.Fatalf("wrong journal fault boundary: err=%v calls=%d jobs=%d", err, journalFault.calls, len(jobs))
 				}
 				attach()

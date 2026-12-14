@@ -111,6 +111,14 @@ func CopyNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to s
 	})
 }
 
+// CopyNoReplaceRecorded records the identity of the newly created object
+// before writing data. On an ordinary error, remove only the same object.
+func CopyNoReplaceRecorded(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, created func(fs.FileInfo) error, beforeCopy ...func(int64) error) error {
+	return withWritableTargetDir(dst, to, func() error {
+		return copyFileNoReplaceRecorded(method, src, dst, from, to, created, beforeCopy...)
+	})
+}
+
 // Copy copies the file content from source to destination.
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
@@ -159,7 +167,11 @@ func requireAbsent(filesystem fs.Filesystem, name string) error {
 
 // Exclusive creation protects pre-existing archives even on the copy
 // fallback. Close both handles before permitting removal of the source.
-func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, beforeCopy ...func(int64) error) (retErr error) {
+func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, beforeCopy ...func(int64) error) error {
+	return copyFileNoReplaceRecorded(method, src, dst, from, to, nil, beforeCopy...)
+}
+
+func copyFileNoReplaceRecorded(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string, created func(fs.FileInfo) error, beforeCopy ...func(int64) error) (retErr error) {
 	in, err := src.Open(from)
 	if err != nil {
 		return err
@@ -183,14 +195,26 @@ func copyFileNoReplace(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, 
 	if err != nil {
 		return err
 	}
-	// The exclusive name belongs to this operation within the process.
-	// On failure never remove an object we did not create.
+	// Capture the opened object, not just the name. On an ordinary
+	// failure, refuse cleanup if the pathname now identifies another file.
+	opened, statErr := out.Stat()
 	defer func() {
 		retErr = errors.Join(retErr, out.Close())
 		if retErr != nil {
-			retErr = errors.Join(retErr, dst.Remove(to))
+			current, err := dst.Lstat(to)
+			if err == nil && opened != nil && dst.SameFile(fs.PhysicalFileInfo(opened), fs.PhysicalFileInfo(current)) {
+				retErr = errors.Join(retErr, dst.Remove(to))
+			}
 		}
 	}()
+	if statErr != nil {
+		return statErr
+	}
+	if created != nil {
+		if err := created(opened); err != nil {
+			return err
+		}
+	}
 	if err := fs.CopyRange(method, in, out, 0, 0, info.Size()); err != nil {
 		return err
 	}

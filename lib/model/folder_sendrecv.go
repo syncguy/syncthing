@@ -1168,7 +1168,25 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		if err != nil {
 			return err
 		}
-		if err := osutil.CopyNoReplace(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName, func(size int64) error {
+		intent := installIntent{
+			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName,
+			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source,
+				Archive: &installRenameArchive{SourceID: sourceID, Path: archiveName, URI: archiveFS.URI(), Type: archiveFS.Type(), At: now, CopyPending: true}},
+		}
+		journalKey, err = f.persistInstallIntent(intent)
+		if err != nil {
+			return err
+		}
+		recordCreated := func(info fs.FileInfo) error {
+			id, err := fs.InstallObjectIdentity(f.mtimefs, tempName, info)
+			if err != nil {
+				return err
+			}
+			intent.PreparedID = id
+			_, err = f.persistInstallIntent(intent)
+			return err
+		}
+		if err := osutil.CopyNoReplaceRecorded(f.CopyRangeMethod.ToFS(), f.mtimefs, f.mtimefs, source.Name, tempName, recordCreated, func(size int64) error {
 			if size != verified.Size() || size != cur.Size {
 				return errModified
 			}
@@ -1187,11 +1205,11 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		if err != nil {
 			return err
 		}
-		journalKey, err = f.persistInstallIntent(installIntent{
-			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName, PreparedID: id,
-			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source,
-				Archive: &installRenameArchive{SourceID: sourceID, Path: archiveName, URI: archiveFS.URI(), Type: archiveFS.Type(), At: now}},
-		})
+		if id != intent.PreparedID {
+			return errors.New("case-only rename copy identity changed")
+		}
+		intent.Rename.Archive.CopyPending = false
+		journalKey, err = f.persistInstallIntent(intent)
 		if err != nil {
 			return err
 		}

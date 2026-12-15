@@ -64,6 +64,18 @@ func (d *installCommitFaultDB) DeleteKV(key string) error {
 	return d.DB.DeleteKV(key)
 }
 
+type recoveryReceiptLogger struct {
+	*recordingIndexLogger
+	receipts []map[string]any
+}
+
+func (l *recoveryReceiptLogger) Log(kind events.EventType, data any) {
+	l.recordingIndexLogger.Log(kind, data)
+	if kind == events.ItemIndexResult {
+		l.receipts = append(l.receipts, data.(map[string]any))
+	}
+}
+
 // Test real SQLite transactions and the production finisher/updater.
 // Reopen exercises the durable state; resetting the notification watermark
 // models a new runner, not physical power loss.
@@ -95,7 +107,7 @@ func TestInstallRecoveryCommitBoundaries(t *testing.T) {
 						f.mtimefs = cfg.Filesystem(fs.NewMtimeOption(database, cfg.ID))
 					}
 					attach()
-					logger := &recordingIndexLogger{Logger: events.NoopLogger}
+					logger := &recoveryReceiptLogger{recordingIndexLogger: &recordingIndexLogger{Logger: events.NoopLogger}}
 					f.evLogger = logger
 					const path = "image"
 					oldData, newData := []byte("old!"), []byte("new!")
@@ -128,7 +140,7 @@ func TestInstallRecoveryCommitBoundaries(t *testing.T) {
 					must(t, err)
 					jobs := make(chan dbUpdateJob, 1)
 					scans := make(chan string, 8)
-					receipt := &fileIndexReceipt{attemptID: 1}
+					receipt := &fileIndexReceipt{attemptID: 1, pulled: 1, minBlocks: 1, sources: PullerSourcesV1{Network: PullerSource{Blocks: 1, Bytes: 4}}}
 					must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, receipt, nil, tempInfo))
 					if receipt.journalKey == "" || len(jobs) != 1 {
 						t.Fatal("missing post-install barrier")
@@ -171,6 +183,9 @@ func TestInstallRecoveryCommitBoundaries(t *testing.T) {
 					} else if len(logger.notifications) != 0 {
 						t.Fatal("notification before confirmed sequence")
 					}
+					blockStatsMut.Lock()
+					counted := blockStats["pulled"]
+					blockStatsMut.Unlock()
 					if reopen {
 						must(t, database.Close())
 						database, err = sqlite.Open(dbPath)
@@ -205,10 +220,24 @@ func TestInstallRecoveryCommitBoundaries(t *testing.T) {
 					if fault.updates != wantUpdates {
 						t.Fatalf("unexpected repeated Update: %d", fault.updates)
 					}
+					if len(logger.receipts) == 0 {
+						t.Fatal("missing recovery receipt")
+					}
+					last := logger.receipts[len(logger.receipts)-1]
+					if last["attemptID"] != uint64(1) || last["attemptEpoch"] != fileIndexAttemptEpoch || last["indexStatus"] != "recovered_committed" || last["accountingReplayed"] != false {
+						t.Fatalf("wrong recovery receipt: %v", last)
+					}
+					nreceipts := len(logger.receipts)
 					must(t, equalContents(f.mtimefs, path, newData))
 					must(t, f.reconcileBeforeMutation(t.Context()))
 					again, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 					must(t, err)
+					blockStatsMut.Lock()
+					afterCount := blockStats["pulled"]
+					blockStatsMut.Unlock()
+					if afterCount != counted || len(logger.receipts) != nreceipts {
+						t.Fatal("recovery replayed accounting or receipt")
+					}
 					if again != after || len(logger.notifications) != 1 {
 						t.Fatal("repeated recovery changed sequence or notified twice")
 					}

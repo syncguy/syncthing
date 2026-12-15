@@ -1,0 +1,319 @@
+name: RC2 stage 10 - independent qualification
+
+on:
+  push:
+    branches: [rolling-adler32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc2-stage10-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  group-10a-competition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Actual producer cancellation and policy regressions
+        shell: bash
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/stage10a"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/stage10a/source.txt"
+          go version | tee "$RUNNER_TEMP/stage10a/go-version.txt"
+          go test -p 2 -race -count=3 -v -timeout 8m -run '^Test(RC2Stage10CancelOwnership|RollingCoordinator|RollingPolicy|RollingFinderDeadlineRemainder|RollingFinderBlockedDiagnostic|PullOwnership|FileContextCancellation)' ./lib/model 2>&1 | tee "$RUNNER_TEMP/stage10a/ownership.log"
+          for phase in waiting frozen return; do
+            test "$(grep -c "^    --- PASS: TestRC2Stage10CancelOwnership/$phase " "$RUNNER_TEMP/stage10a/ownership.log")" = 3
+          done
+      - name: Three folders in the same process, real TCP
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/stage10a-bin" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/stage10a-bin" | tee "$RUNNER_TEMP/stage10a/binary-sha256.txt"
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 900s python3 "$1" --binary "$2" --work "$3" --reports "$4"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-folders.py" "$RUNNER_TEMP/stage10a-bin" "$RUNNER_TEMP/stage10a-work" "$RUNNER_TEMP/stage10a" 2>&1 | tee "$RUNNER_TEMP/stage10a/matrix.log"
+          grep -Fx 'FINAL: three-folder TCP 4/4 PASS' "$RUNNER_TEMP/stage10a/matrix.log"
+      - name: Preserve competition evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stage10a-competition-${{ github.sha }}
+          path: ${{ runner.temp }}/stage10a/
+          if-no-files-found: error
+          retention-days: 14
+
+  group-10a-active-off:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Build exact and disposable gated R binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/r-active-reports" "$RUNNER_TEMP/r-active-bins"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/r-active-reports/source.txt"
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/source" ./cmd/syncthing
+          cp .github/scripts/rolling-r-active-off-gate.go lib/model/rolling_r_active_off_gate.go
+          python3 - <<'PY'
+          from pathlib import Path
+          changes = {
+              "lib/model/rollingfinder.go": [("weakhash.NewFinderWithStats(searchCtx, fd,", "weakhash.NewFinderWithStats(searchCtx, qualificationReader(ctx, fd, before.Size()),")],
+              "lib/model/rollingcoordinator.go": [("func (c *rollingCoordinator) release(g *rollingGrant) {", "func (c *rollingCoordinator) release(g *rollingGrant) {\n\tdefer qualificationSlotReleased(c)")],
+          }
+          for path, replacements in changes.items():
+              p = Path(path)
+              s = p.read_text()
+              for old,new in replacements:
+                  assert s.count(old) == 1, old
+                  s = s.replace(old,new)
+              p.write_text(s)
+          PY
+          gofmt -w lib/model/rolling_r_active_off_gate.go lib/model/rollingfinder.go lib/model/rollingcoordinator.go
+          test "$(git diff --name-only)" = "$(printf 'lib/model/rollingcoordinator.go\nlib/model/rollingfinder.go')"
+          git diff -- lib/model/rollingfinder.go lib/model/rollingcoordinator.go > "$RUNNER_TEMP/r-active-reports/instrumentation.diff"
+          cp lib/model/rolling_r_active_off_gate.go "$RUNNER_TEMP/r-active-reports/gate.go.txt"
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/gated" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/r-active-bins/"* | tee "$RUNNER_TEMP/r-active-reports/binary-sha256.txt"
+      - name: Config OFF during actual scan and candidate read
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-r-active-off.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/gated" "$RUNNER_TEMP/r-active-work" "$RUNNER_TEMP/r-active-reports" | tee "$RUNNER_TEMP/r-active-reports/matrix.log"
+          grep -Fx 'FINAL: active OFF 2/2 PASS' "$RUNNER_TEMP/r-active-reports/matrix.log"
+      - name: Preserve active OFF evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-r-active-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/r-active-reports/
+            ${{ runner.temp }}/r-active-work/**/*.log
+          if-no-files-found: error
+          retention-days: 14
+
+
+  group-10b-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      ORIGINAL_SHA: 4c7658921531133bfcb7f73679bf4263555d5332
+      HISTORICAL_SHA: 8a9940d0a5f24a37e0746bc0aa2af81d8c965690
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Exact O, M and R binary identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/stage10b" "$RUNNER_TEMP/stage10b-bins"
+          git worktree add --detach "$RUNNER_TEMP/stage10b-original" "$ORIGINAL_SHA"
+          git worktree add --detach "$RUNNER_TEMP/stage10b-historical" "$HISTORICAL_SHA"
+          git worktree add --detach "$RUNNER_TEMP/stage10b-modified" "$GITHUB_SHA"
+          go version | tee "$RUNNER_TEMP/stage10b/go-version.txt"
+          for kind in original historical modified; do
+            case "$kind" in
+              original) sha="$ORIGINAL_SHA"; version=v2.2.0 ;;
+              historical) sha="$HISTORICAL_SHA"; version=v2.2.0-rh ;;
+              modified) sha="$GITHUB_SHA"; version=v2.2.0-rh ;;
+            esac
+            (
+              cd "$RUNNER_TEMP/stage10b-$kind"
+              test "$(git rev-parse HEAD)" = "$sha"
+              go run build.go assets
+              go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/stage10b-bins/$kind" ./cmd/syncthing
+            ) 2>&1 | tee "$RUNNER_TEMP/stage10b/build-$kind.log"
+            "$RUNNER_TEMP/stage10b-bins/$kind" --version | tee "$RUNNER_TEMP/stage10b/version-$kind.txt"
+            sha256sum "$RUNNER_TEMP/stage10b-bins/$kind" | tee -a "$RUNNER_TEMP/stage10b/binary-sha256.txt"
+          done
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          info = {"workflowCommit":os.environ["GITHUB_SHA"],"runner":"linux-amd64","CGO_ENABLED":0}
+          for kind, commit in (("original",os.environ["ORIGINAL_SHA"]),("historical",os.environ["HISTORICAL_SHA"]),("modified",os.environ["GITHUB_SHA"])):
+              info[kind] = {"commit":commit,"sha256":hashlib.sha256((root/"stage10b-bins"/kind).read_bytes()).hexdigest(),
+                            "version":(root/"stage10b"/("version-"+kind+".txt")).read_text().strip()}
+          (root/"stage10b"/"build-identity.json").write_text(json.dumps(info,indent=2))
+          print(json.dumps(info,indent=2))
+          PY
+      - name: Directed O/M/R compatibility, including OFF without BlockIndexing
+        shell: bash
+        timeout-minutes: 28
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 1550s python3 "$1" --original "$2" --historical "$3" --candidate "$4" --work "$5" --reports "$6"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-compat.py" "$RUNNER_TEMP/stage10b-bins/original" "$RUNNER_TEMP/stage10b-bins/historical" "$RUNNER_TEMP/stage10b-bins/modified" "$RUNNER_TEMP/stage10b-work" "$RUNNER_TEMP/stage10b" 2>&1 | tee "$RUNNER_TEMP/stage10b/matrix.log"
+          grep -Fx 'FINAL: O/M/R pair matrix 18/18 PASS' "$RUNNER_TEMP/stage10b/matrix.log"
+      - name: Clean rollback with unique generations and same home
+        shell: bash
+        timeout-minutes: 8
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --original "$2" --modified "$3" --work "$4" --reports "$5"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-r-rollback-unique.py" "$RUNNER_TEMP/stage10b-bins/original" "$RUNNER_TEMP/stage10b-bins/modified" "$RUNNER_TEMP/stage10b-rollback" "$RUNNER_TEMP/stage10b" 2>&1 | tee "$RUNNER_TEMP/stage10b/rollback.log"
+          grep -Fx 'FINAL: unique rollback PASS' "$RUNNER_TEMP/stage10b/rollback.log"
+      - name: Weak hint, encryption, temp, metadata and rename regressions
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -p 2 -count=1 -v -timeout 8m -run '^Test(RollingFinderCopier|WeakHash|WeakHintsInherited|WalkWeakSignaturePolicy|HandleFileWithTemp|Encrypted|EnDecrypt|ClusterConfigEncrypted|DeletedNotLocallyChangedReceiveEncrypted|IndexReceiptMetadataFailure|PullCaseOnlyRename|PullRenameVerifiedFallback|TempLifecycle)' ./lib/model ./lib/protocol ./lib/scanner ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/stage10b/regressions.log"
+          for name in TestRollingFinderCopier TestWeakHashTempReuseWhileSearchOff TestWeakHashMergeGeometryAndUnknownFields TestWalkWeakSignaturePolicy TestHandleFileWithTemp TestEncryptedFileInfoConsistency TestEncryptedShortResponse TestClusterConfigEncrypted TestIndexReceiptMetadataFailure TestPullCaseOnlyRenameRecovery TestPullRenameVerifiedFallback; do
+            grep -q "^--- PASS: $name " "$RUNNER_TEMP/stage10b/regressions.log"
+          done
+      - name: Preserve compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stage10b-compatibility-${{ github.sha }}
+          path: ${{ runner.temp }}/stage10b/
+          if-no-files-found: error
+          retention-days: 14
+
+  group-10c-calculations-transport:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Independent oracle, measured I/O, transport, prediction and K3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/stage10c"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/stage10c/source.txt"
+          go version | tee "$RUNNER_TEMP/stage10c/go-version.txt"
+          go test -p 2 -race -count=3 -v -timeout 10m -run '^Test(RC2Stage10Finder|Finder|WalkWeakSignaturePolicy|RollingFinderCopier|PreferredRollingCandidate|RollingCandidateOrder|StandardBlockPullReorderer|RequestCancellationRetiresAwaiting|RequestLimiterTCPResponses|RequestLimiterOutstandingResponses|PullGeneration|NativeVerifiedWrite|RollingFinderGenerationAfterScan|RollingFinderSourceCloseFailure|RollingFinderDeadlineRemainder)' ./lib/model ./lib/weakhash ./lib/scanner ./lib/protocol 2>&1 | tee "$RUNNER_TEMP/stage10c/tests.log"
+          for name in TestRC2Stage10FinderOracle TestRC2Stage10FinderMeasuredIO TestFinderFirstTenAndBudgets TestFinderIndependentReadChunks TestWalkWeakSignaturePolicy TestPreferredRollingCandidate TestRollingCandidateOrder TestStandardBlockPullReordererPreparedDevices TestRequestCancellationRetiresAwaiting TestRequestLimiterTCPResponses TestNativeVerifiedWriteExternalMutationBoundary TestPullGenerationDuringRename TestRollingFinderGenerationAfterScan TestRollingFinderSourceCloseFailure; do
+            test "$(grep -c "^--- PASS: $name " "$RUNNER_TEMP/stage10c/tests.log")" = 3
+          done
+      - name: Preserve calculation and transport evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stage10c-calculations-${{ github.sha }}
+          path: ${{ runner.temp }}/stage10c/
+          if-no-files-found: error
+          retention-days: 14
+
+  group-10d-windows-ntfs-cgo:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Native NTFS and CGO preflight, mandatory process boundaries
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
+          $reports = Join-Path $env:RUNNER_TEMP 'stage10d'
+          New-Item -ItemType Directory -Force -Path $reports | Out-Null
+          git rev-parse HEAD | Tee-Object "$reports/source.txt"
+          go version | Tee-Object "$reports/go-version.txt"
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
+          "Native test volume: $($drive.Name) filesystem=$($drive.DriveFormat)" | Tee-Object "$reports/environment.txt"
+          if ($drive.DriveFormat -ne 'NTFS') { throw "NOT TESTED: native NTFS unavailable" }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path 'C:\mingw64\bin\gcc.exe') { $env:PATH = "C:\mingw64\bin;$env:PATH" }
+          }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "NOT TESTED: native GCC unavailable" }
+          gcc --version | Tee-Object -Append "$reports/environment.txt"
+          go env GOOS GOARCH CGO_ENABLED CC | Tee-Object -Append "$reports/environment.txt"
+          if ((go env CGO_ENABLED) -ne '1' -or (go env GOOS) -ne 'windows') { throw "NOT TESTED: CGO/Windows unavailable" }
+          $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
+          if ($LASTEXITCODE -ne 0 -or $files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go') { throw "NOT TESTED: CGO SQLite driver not selected" }
+          $files | Tee-Object -Append "$reports/environment.txt"
+          go test -p 2 -count=1 -v -timeout 12m -run '^Test(RC2Stage10WindowsProcessRecovery|RC2Stage10WindowsLockedInstall|InstallRecoveryCommitBoundaries|InstallRecoveryMtimeBoundary|InstallTypeTransitionRecovery|PullCaseOnlyRenameRecovery|NativeVerifiedWriteExternalMutationBoundary)$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
+          if ($LASTEXITCODE -ne 0) { throw "Native qualification failed" }
+          foreach ($boundary in @('putkv','rename','chtimes','update','deletekv')) {
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_RECOVER after $boundary parent pid=")) { throw "No parent recovery at $boundary" }
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestRC2Stage10WindowsProcessRecovery/$boundary ")) { throw "Missing process boundary PASS: $boundary" }
+          }
+          foreach ($name in @('TestRC2Stage10WindowsProcessRecovery','TestRC2Stage10WindowsLockedInstall','TestInstallRecoveryCommitBoundaries','TestInstallRecoveryMtimeBoundary','TestInstallTypeTransitionRecovery','TestPullCaseOnlyRenameRecovery','TestNativeVerifiedWriteExternalMutationBoundary')) {
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "^--- PASS: $name ")) { throw "Missing PASS: $name" }
+          }
+          go test -p 2 -count=1 -v -timeout 8m ./internal/db/sqlite 2>&1 | Tee-Object "$reports/sqlite.log"
+          if ($LASTEXITCODE -ne 0) { throw "SQLite CGO tests failed" }
+      - name: Preserve Windows evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stage10d-native-${{ github.sha }}
+          path: ${{ runner.temp }}/stage10d/
+          if-no-files-found: error
+          retention-days: 14

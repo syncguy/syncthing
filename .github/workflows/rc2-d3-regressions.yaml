@@ -4,6 +4,11 @@ on:
   push:
     branches: [rolling-adler32]
     paths:
+      - '.github/workflows/rc2-stage11.yaml'
+      - '.github/scripts/rc2-stage11-*'
+      - 'lib/model/rc2_stage11_cost_test.go'
+      - 'internal/db/sqlite/rc2_stage11_cost_test.go'
+      - 'gui/default/syncthing/transfer/neededFilesModalView.html'
       - '.github/workflows/rc2-d3-regressions.yaml'
       - '.github/workflows/rolling-r-qualification.yaml'
       - '.github/scripts/rc2-d3-*'

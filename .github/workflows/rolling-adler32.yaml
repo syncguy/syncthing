@@ -126,6 +126,7 @@ jobs:
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore
       - name: Inventory semaphore call sites
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -o pipefail

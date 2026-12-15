@@ -490,6 +490,10 @@ func (m *model) removeFolder(cfg config.FolderConfiguration) {
 		}
 	}
 
+	// Serialize invalidation with DownloadProgress under m.mut.
+	for _, downloads := range m.deviceDownloads {
+		downloads.ForgetFolder(cfg.ID)
+	}
 	m.cleanupFolderLocked(cfg)
 	m.indexHandlers.Each(func(_ protocol.DeviceID, r *indexHandlerRegistry) error {
 		r.Remove(cfg.ID)
@@ -541,6 +545,14 @@ func (m *model) restartFolder(from, to config.FolderConfiguration) error {
 	m.mut.Lock()
 	defer m.mut.Unlock()
 
+	// A restart unrelated to sharing must not discard availability from
+	// peers that still share this folder. Pause or unshare invalidates only
+	// the affected device/folder pairs.
+	for deviceID, downloads := range m.deviceDownloads {
+		if to.Paused || !to.SharedWith(deviceID) {
+			downloads.ForgetFolder(folder)
+		}
+	}
 	m.cleanupFolderLocked(from)
 	if !to.Paused {
 		m.addAndStartFolderLocked(to)

@@ -136,6 +136,17 @@ func (t *deviceDownloadState) Reset() {
 	t.mut.Unlock()
 }
 
+// ForgetFolder discards incoming availability for one folder, leaving all
+// other folders and the device's current connection generation intact.
+func (t *deviceDownloadState) ForgetFolder(folder string) {
+	if t == nil {
+		return
+	}
+	t.mut.Lock()
+	delete(t.folders, folder)
+	t.mut.Unlock()
+}
+
 // Has returns whether block at that specific index, and that specific version of the file
 // is currently available on the remote device for pulling from a temporary file.
 func (t *deviceDownloadState) Has(folder, file string, version protocol.Vector, index int) bool {
@@ -143,8 +154,8 @@ func (t *deviceDownloadState) Has(folder, file string, version protocol.Vector, 
 		return false
 	}
 	t.mut.RLock()
+	defer t.mut.RUnlock()
 	f, ok := t.folders[folder]
-	t.mut.RUnlock()
 
 	if !ok {
 		return false

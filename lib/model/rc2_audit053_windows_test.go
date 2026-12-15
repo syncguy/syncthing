@@ -261,3 +261,89 @@ func TestAudit053WindowsRenameGuardProcessRecovery(t *testing.T) {
 		})
 	}
 }
+
+// An observed mismatch is protected even if the destination has a different
+// block list, or the remote deletion arrives only after a successful commit.
+func TestAudit056WindowsObservedSourceRestart(t *testing.T) {
+	if root := os.Getenv("ST_AUDIT056_ROOT"); root != "" {
+		f, _ := stage10NativeFolder(t, root)
+		must(t, f.FolderConfiguration.CreateMarker())
+		m := &testModel{model: f.model, t: t}
+		audit056ObservedMismatch(t, m, f, os.Getenv("ST_AUDIT056_ON") == "true", os.Getenv("ST_AUDIT056_LATE") == "true", false, func() {
+			stage10ExitAt("observed-source-target-committed")
+		})
+		t.Fatal("missing target commit exit")
+	}
+	for _, enabled := range []string{"false", "true"} {
+		for _, late := range []string{"false", "true"} {
+			t.Run("on="+enabled+"/late="+late, func(t *testing.T) {
+				root := t.TempDir()
+				exe, err := os.Executable()
+				must(t, err)
+				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit056WindowsObservedSourceRestart$", "-test.v")
+				cmd.Env = append(os.Environ(), "ST_AUDIT056_ROOT="+root, "ST_AUDIT056_ON="+enabled, "ST_AUDIT056_LATE="+late)
+				output, err := cmd.CombinedOutput()
+				t.Logf("child output:\n%s", output)
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != stage10Exit {
+					t.Fatalf("child did not exit after destination commit: %v", err)
+				}
+				f, database := stage10NativeFolder(t, root)
+				f.BlockIndexing = true
+				f.MaxConflicts = 5
+				if enabled == "true" {
+					f.WeakHashMinSizeMiB = 1
+				}
+				const source, target = "old-image", "new-image"
+				guard, err := f.readRenameGuard(source)
+				must(t, err)
+				if guard == nil || !guard.Observed {
+					t.Fatal("observed-source protection did not survive restart")
+				}
+				if late == "true" {
+					deleted := guard.Basis
+					deleted.Version = deleted.Version.Copy()
+					deleted.SetDeleted(device1.Short())
+					deleted.Sequence = 2
+					must(t, database.Update(f.folderID, device1, []protocol.FileInfo{deleted}))
+				}
+				must(t, f.reconcileBeforeMutation(t.Context()))
+				must(t, f.handleForcedRescans(t.Context()))
+				scans := make(chan string, 64)
+				for range 3 {
+					_, err := f.pullerIteration(t.Context(), scans)
+					must(t, err)
+				}
+				must(t, f.scanSubdirs(t.Context(), nil))
+				var original []byte
+				for i := byte(1); i <= 8; i++ {
+					original = append(original, bytes.Repeat([]byte{i}, protocol.MinBlockSize)...)
+				}
+				modified := bytes.Clone(original)
+				modified[0] ^= 0xff
+				payload := bytes.Clone(original)
+				if late == "false" {
+					copy(payload[protocol.MinBlockSize:2*protocol.MinBlockSize], bytes.Repeat([]byte{99}, protocol.MinBlockSize))
+				}
+				must(t, equalContents(f.mtimefs, target, payload))
+				retained := false
+				hash := sha256.Sum256(modified[:protocol.MinBlockSize])
+				for _, name := range append([]string{source}, existingConflicts(source, f.mtimefs)...) {
+					if equalContents(f.mtimefs, name, modified) != nil {
+						continue
+					}
+					local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+					must(t, err)
+					retained = retained || ok && !local.IsInvalid() && !local.IsDeleted() &&
+						len(local.Blocks) == 8 && bytes.Equal(local.Blocks[0].Hash, hash[:])
+				}
+				if !retained {
+					t.Fatal("056-A: no intact and indexed modified source after restart")
+				}
+				t.Log("AUDIT056 observed-source restart: modified bytes and SQLite SHA retained")
+			})
+		}
+	}
+}

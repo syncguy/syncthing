@@ -158,7 +158,7 @@ jobs:
           if ($secondary) { $env:ST_AUDIT053_SECOND_VOLUME = $secondary }
           else { "NOT TESTED: no writable independent NTFS volume" | Tee-Object -Append "$reports/environment.txt" }
           try {
-            go test -p 2 -count=1 -v -timeout 12m -run '^(TestAudit048WindowsPreservedBasisRecovery|TestAudit052WindowsDirectoryDependencyRecovery|TestAudit053WindowsManualRestoreRecovery|TestAudit053WindowsRenameGuardProcessRecovery)$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
+            go test -p 2 -count=1 -v -timeout 12m -run '^(TestAudit048WindowsPreservedBasisRecovery|TestAudit052WindowsDirectoryDependencyRecovery|TestAudit053WindowsManualRestoreRecovery|TestAudit053WindowsRenameGuardProcessRecovery|TestAudit056WindowsObservedSourceRestart)$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
             $nativeExit = $LASTEXITCODE
           } finally {
             if ($secondary) { Remove-Item -LiteralPath $secondary -Recurse -Force }
@@ -174,7 +174,7 @@ jobs:
           if (@(Select-String -Path "$reports/native.log" -Pattern 'AUDIT052 independent Q advanced, recovered image committed once').Count -lt 10) { throw "Missing Q progression evidence" }
           if (-not (Select-String -Path "$reports/native.log" -Pattern 'STAGE10_EXIT after dependent-child-removed pid=')) { throw "Missing child-removal process exit" }
           if (-not (Select-String -Path "$reports/native.log" -Pattern '^--- PASS: TestAudit052WindowsDirectoryDependencyRecovery ')) { throw "Missing dependency recovery PASS" }
-          foreach ($test in @('TestAudit053WindowsManualRestoreRecovery','TestAudit053WindowsRenameGuardProcessRecovery')) {
+          foreach ($test in @('TestAudit053WindowsManualRestoreRecovery','TestAudit053WindowsRenameGuardProcessRecovery','TestAudit056WindowsObservedSourceRestart')) {
             if (-not (Select-String -Path "$reports/native.log" -Pattern "^--- PASS: $test ")) { throw "Missing native PASS: $test" }
           }
       - name: Preserve Windows evidence

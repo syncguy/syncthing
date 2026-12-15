@@ -80,7 +80,7 @@ func audit056ObservedMismatch(t *testing.T, m *testModel, f *sendReceiveFolder, 
 	modified[0] ^= 0xff
 	payload := bytes.Clone(original)
 	if !late {
-		copy(payload[protocol.MinBlockSize : 2*protocol.MinBlockSize], bytes.Repeat([]byte{99}, protocol.MinBlockSize))
+		copy(payload[protocol.MinBlockSize:2*protocol.MinBlockSize], bytes.Repeat([]byte{99}, protocol.MinBlockSize))
 	}
 	writeFile(t, f.mtimefs, source, original)
 	must(t, f.scanSubdirs(t.Context(), nil))
@@ -102,7 +102,7 @@ func audit056ObservedMismatch(t *testing.T, m *testModel, f *sendReceiveFolder, 
 	target.Sequence = 1
 	target.Blocks = append([]protocol.BlockInfo(nil), basis.Blocks...)
 	if !late {
-		h := sha256.Sum256(payload[protocol.MinBlockSize:2*protocol.MinBlockSize])
+		h := sha256.Sum256(payload[protocol.MinBlockSize : 2*protocol.MinBlockSize])
 		target.Blocks[1].Hash = h[:]
 		target.Blocks[1].WeakHash = 0
 	}

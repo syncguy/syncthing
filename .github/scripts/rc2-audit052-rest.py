@@ -159,7 +159,18 @@ def check_same_metadata_restore(root, binary, kind):
         lab.check(before["version"] != after["version"], "restore did not publish new version")
         lab.check(current.stat().st_mtime_ns == 1700000000000000000,
                   "same-mtime fixture not preserved")
-        snapshots = [node.snapshot(restored, integrity=True) for node in nodes]
+        # Both local and remote SQLite rows must converge, not only the
+        # selected global generation and local disk. Index exchange is asynchronous.
+        snapshots = {}
+        def all_rows_converged():
+            try:
+                for node in nodes:
+                    snapshots[node.name] = node.snapshot(restored, integrity=True)
+                return True
+            except AssertionError:
+                return False
+        lab.wait("both devices' SQLite block lists converge", all_rows_converged)
+        snapshots = list(snapshots.values())
         return {"kind": kind, "result": "PASS", "oldVersion": before["version"],
                 "newVersion": after["version"], "snapshots": snapshots}
     finally:

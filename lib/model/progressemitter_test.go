@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/config"
@@ -984,4 +985,68 @@ func TestProgressEmitterFolderResubscribe(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Short-lived files may leave the registry empty between registrations.
+// They must not postpone an already scheduled publication indefinitely.
+func TestProgressEmitterRegistrationCadence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = time.Second
+		p := &ProgressEmitter{
+			registry: make(map[string]map[string]*sharedPullerState),
+			interval: interval,
+			timer:    time.NewTimer(time.Hour),
+		}
+		p.timer.Stop()
+		defer p.timer.Stop()
+		start := time.Now()
+		ticks := 0
+		publications := 0
+		for i := 0; i < 100; i++ {
+			file := protocol.FileInfo{
+				Name: fmt.Sprintf("file-%03d", i), Size: 17,
+				Blocks: []protocol.BlockInfo{{Size: 17, Hash: []byte{1}}},
+			}
+			s := newSharedPullerState(file, nil, "folder", "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+			p.Register(s)
+			time.Sleep(interval / 10)
+			select {
+			case <-p.timer.C:
+				ticks++
+				output, changed, _ := p.tick()
+				if changed {
+					publications++
+				}
+				if output["folder"][file.Name] == nil {
+					t.Fatal("scheduled tick did not see active file")
+				}
+				if time.Since(start) > time.Duration(ticks)*interval {
+					t.Error("scheduled publication was postponed")
+				}
+			default:
+			}
+			p.Deregister(s)
+		}
+		if ticks != 10 || publications != 10 {
+			t.Errorf("in ten virtual intervals: ticks=%d publications=%d, want 10 each", ticks, publications)
+		}
+		// The final empty snapshot also has to be published on time,
+		// followed by a quiet idle period rather than a busy timer.
+		time.Sleep(interval)
+		select {
+		case <-p.timer.C:
+			output, changed, _ := p.tick()
+			if !changed || len(output) != 0 {
+				t.Error("missing final empty snapshot")
+			}
+		default:
+			t.Error("missing final scheduled tick")
+		}
+		time.Sleep(interval)
+		select {
+		case <-p.timer.C:
+			t.Error("idle emitter continued scheduling ticks")
+		default:
+		}
+	})
 }

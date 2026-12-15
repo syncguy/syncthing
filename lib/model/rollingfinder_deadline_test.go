@@ -169,6 +169,18 @@ func rollingDeadlineFixture(t *testing.T) (*sendReceiveFolder, copyBlocksState) 
 	return f, state
 }
 
+type rollingOutcomeHandler struct {
+	slog.Handler
+	records chan slog.Record
+}
+
+func (h rollingOutcomeHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "Rolling Adler-32 outcome" || r.Message == "stage9 flush" {
+		h.records <- r.Clone()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
 func TestRollingFinderDeadlineRemainder(t *testing.T) {
 	for _, started := range []bool{false, true} {
 		name := "waiting"
@@ -179,23 +191,45 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 			f, state := rollingDeadlineFixture(t)
 			dst, err := state.tempFile()
 			must(t, err)
-			f.writeLimiter = semaphore.New(1)
-			// Use a real filesystem and a barrier at the write boundary.
-			// The deadline is short only in the test; production keeps one hour.
+			// Drain previous diagnostics before observing this attempt. The
+			// handler is consumed outside the virtual-time bubble.
+			records := make(chan slog.Record, 4)
+			f.sl = slog.New(rollingOutcomeHandler{Handler: slog.NewTextHandler(io.Discard, nil), records: records})
+			select {
+			case rollingLogs <- rollingLogRecord{logger: f.sl, message: "stage9 flush"}:
+			case <-time.After(5 * time.Second):
+				t.Fatal("diagnostic queue did not drain")
+			}
+			select {
+			case <-records:
+			case <-time.After(5 * time.Second):
+				t.Fatal("diagnostic flush not processed")
+			}
+			state.stopFileContext()
+			want := 0
+			if started {
+				want = 1
+			}
 			synctest.Test(t, func(t *testing.T) {
+				state.bindFileContext(t.Context(), state.attemptID)
+				defer state.stopFileContext()
+				f.writeLimiter = semaphore.New(1)
 				fd := &rollingDeadlineFile{File: dst.fd}
 				dst.fd = fd
 				if started {
 					fd.entered, fd.proceed = make(chan struct{}), make(chan struct{})
 				} else {
-					f.writeLimiter = semaphore.New(1)
 					f.writeLimiter.Take(1)
 				}
-				done := make(chan []protocol.BlockInfo, 1)
-				var reason string
-				go func() {
-					done <- f.copyShiftedBlocksWithRelease(t.Context(), state, state.blocks, f.Filesystem(), nil, func(r string) { reason = r }, time.Now().Add(-rollingDuration+time.Second))
-				}()
+				// Shorten only the test deadline via the coordinator clock.
+				// The production budget stays exactly one hour.
+				c := newRollingCoordinator(func() time.Time { return time.Now().Add(-rollingDuration + time.Second) })
+				iter := &rollingIteration{coord: c}
+				pulls := make(chan pullBlockState)
+				out := make(chan *sharedPullerState, 1)
+				if !f.offerRolling(t.Context(), iter, state, state.blocks, pulls, out) {
+					t.Fatal("Finder was not granted")
+				}
 				if started {
 					<-fd.entered
 				} else {
@@ -205,22 +239,54 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 				if started {
 					close(fd.proceed)
 				}
-				remaining := <-done
-				want := 0
-				if started {
-					want = 1
-				} else {
-					f.writeLimiter.Give(1)
+				synctest.Wait()
+				c.mu.Lock()
+				active := c.active
+				c.mu.Unlock()
+				if active != nil {
+					t.Fatal("search retained slot during network return")
 				}
-				if reason != "deadline" || state.failed() != nil || fd.calls != want || len(remaining) != 8-want {
-					t.Fatalf("reason=%s error=%v writes=%d remainder=%d", reason, state.failed(), fd.calls, len(remaining))
-				}
-				for i, block := range remaining {
-					if block.Offset != int64(i+want)*protocol.MinBlockSize {
-						t.Fatalf("wrong remainder offset %d", block.Offset)
+				// Deliberately block network return for two virtual seconds.
+				time.Sleep(2 * time.Second)
+				for i := want; i < 8; i++ {
+					ticket := <-pulls
+					if ticket.index != i || ticket.block.Offset != int64(i)*protocol.MinBlockSize {
+						t.Fatalf("wrong returned network position: %d offset=%d", ticket.index, ticket.block.Offset)
 					}
 				}
+				iter.sealAndWait()
+				if !started {
+					f.writeLimiter.Give(1)
+				}
+				if state.failed() != nil || fd.calls != want || len(out) != 0 || f.writeLimiter.Available() != 1 {
+					t.Fatalf("error=%v writes=%d premature finish=%d", state.failed(), fd.calls, len(out))
+				}
+				state.mut.RLock()
+				owners := state.netOwners
+				state.mut.RUnlock()
+				if owners != 8-want {
+					t.Fatalf("network owns %d positions, want %d", owners, 8-want)
+				}
 			})
+			state.fileCtx, state.fileCancel = nil, nil
+			select {
+			case record := <-records:
+				fields := make(map[string]slog.Value)
+				record.Attrs(func(a slog.Attr) bool {
+					fields[a.Key] = a.Value
+					return true
+				})
+				if record.Message != "Rolling Adler-32 outcome" || fields["reason"].String() != "deadline" ||
+					fields["grantMs"].Int64() != 1000 || fields["returnMs"].Int64() != 2000 ||
+					fields["waitMs"].Int64() != 0 || fields["drainMs"].Int64() != 0 ||
+					fields["unmatched"].Int64() != int64(8-want) || fields["dispatched"].Int64() != int64(8-want) ||
+					fields["discarded"].Int64() != 0 || fields["dispatchedBytes"].Int64() != int64(8-want)*protocol.MinBlockSize ||
+					fields["remainderBytes"].Int64() != int64(8-want)*protocol.MinBlockSize {
+					t.Fatalf("wrong measured network return: %v", fields)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("missing outcome record")
+			}
 		})
 	}
 }

@@ -65,7 +65,7 @@ func stage10WaitCancel(ctx context.Context, phase string) {
 
 func stage10HoldPrefix(ctx context.Context, c *rollingCoordinator, p *rollingProducer, s *sharedPullerState) {
     phase := stage10GatePhase()
-    if s.folder != "B" || (phase != "waiting" && phase != "frozen") { return }
+    if s.folder != "B" || (phase != "waiting" && phase != "frozen" && phase != "competitor") { return }
     c.mu.Lock()
     activeA := c.active != nil && c.active.p.policy.folder == "A"
     s.mut.RLock()
@@ -93,7 +93,35 @@ func stage10HoldPrefix(ctx context.Context, c *rollingCoordinator, p *rollingPro
             frozen := c.draining != nil && c.draining.p == p && p.mode == rollingFrozen && c.active == nil
             c.mu.Unlock()
             if frozen {
-                stage10WaitCancel(ctx, phase)
+                if phase == "competitor" {
+                    fmt.Fprintln(os.Stderr, "STAGE10_B_FROZEN_READY_C")
+                    stage10WaitCompetitor(ctx, c, p)
+                } else {
+                    stage10WaitCancel(ctx, phase)
+                }
+                return
+            }
+        }
+    }
+}
+
+func stage10WaitCompetitor(ctx context.Context, c *rollingCoordinator, p *rollingProducer) {
+    deadline := time.NewTimer(15*time.Second)
+    defer deadline.Stop()
+    tick := time.NewTicker(5*time.Millisecond)
+    defer tick.Stop()
+    for {
+        select {
+        case <-ctx.Done(): return
+        case <-deadline.C:
+            fmt.Fprintln(os.Stderr, "STAGE10_GATE_TIMEOUT competitor")
+            return
+        case <-tick.C:
+            c.mu.Lock()
+            direct := p.mode == rollingDirect && p.reason == "ready_competitor"
+            c.mu.Unlock()
+            if direct {
+                fmt.Fprintln(os.Stderr, "STAGE10_B_DIRECT_READY_C")
                 return
             }
         }
@@ -202,9 +230,27 @@ def execute(root, args, phase, report):
             write(src, "A", targets["A"])
             lab.wait("A owns Finder", lambda: "STAGE10_A_GRANTED" in dst.since(mark))
         write(src, "B", targets["B"])
-        if phase == "frozen":
+        if phase in ("frozen", "competitor"):
             lab.wait("B reserved prefix", lambda: "STAGE10_B_PREFIX_HELD" in dst.since(mark))
             release.touch()
+        if phase == "competitor":
+            lab.wait("B frozen", lambda: "STAGE10_B_FROZEN_READY_C" in dst.since(mark))
+            write(src, "C", targets["C"])
+            lab.wait("ready C displaces B", lambda: "STAGE10_C_GRANT" in dst.since(mark) and
+                     "STAGE10_B_DIRECT_READY_C" in dst.since(mark))
+            for f in folders.FOLDERS:
+                lab.wait(f"competitor convergence {f}", lambda: ready(dst, f, targets[f]))
+            log = dst.since(mark)
+            lab.check("STAGE10_GATE_TIMEOUT" not in log, "gate timed out")
+            lab.check(log.count("STAGE10_B_FROZEN_READY_C") == log.count("STAGE10_C_GRANT") ==
+                      log.count("STAGE10_B_DIRECT_READY_C") == 1, "unexpected competitor transitions")
+            lab.check(log.index("STAGE10_B_FROZEN_READY_C") < log.index("STAGE10_C_GRANT"), "C did not start after B freeze")
+            lab.check("STAGE10_FINISH owners=0 debt=0 active=false offer=false error=<nil>" in log, "B did not finish without debt")
+            lab.check(dst.proc.pid == pid and dst.proc.poll() is None, "process restarted")
+            for f in folders.FOLDERS:
+                lab.check(not dst.api(f"folder/errors?folder={f}")["errors"], f"folder {f} errors")
+            report.update(result="PASS", pid=pid, nextGrant="C", displaced="B")
+            return
         marker = f"STAGE10_BOUNDARY {phase}"
         lab.wait("B boundary", lambda: marker in dst.since(mark))
         lab.check("STAGE10_GATE_TIMEOUT" not in dst.since(mark), "gate timed out")
@@ -247,7 +293,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     args.reports.mkdir(parents=True, exist_ok=True)
     passed = 0
-    for phase in ("waiting", "frozen", "return"):
+    for phase in ("waiting", "frozen", "return", "competitor"):
         root = args.work / phase
         root.mkdir()
         report = {"phase": phase, "result": "FAIL"}
@@ -262,8 +308,8 @@ def main():
             for log in root.glob("*.log"):
                 (args.reports / f"{phase}-{log.name}").write_bytes(log.read_bytes())
         print(f"OFF-{phase}: {report['result']}", flush=True)
-    print(f"FINAL: config OFF ownership boundaries {passed}/3 PASS", flush=True)
-    lab.check(passed == 3, "config OFF boundary matrix incomplete")
+    print(f"FINAL: ownership boundaries and ready competitor {passed}/4 PASS", flush=True)
+    lab.check(passed == 4, "ownership boundary matrix incomplete")
 
 
 if __name__ == "__main__":

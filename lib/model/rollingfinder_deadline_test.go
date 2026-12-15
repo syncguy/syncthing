@@ -1,3 +1,9 @@
+// Copyright (C) 2026 The Syncthing Authors.
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at https://mozilla.org/MPL/2.0/.
+
 package model
 
 import (
@@ -5,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"hash/adler32"
+	"io"
+	"log/slog"
 	"math/rand"
 	"runtime"
 	"sync/atomic"
@@ -214,5 +222,92 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+type blockedRollingHandler struct {
+	slog.Handler
+	entered, release chan struct{}
+}
+
+func (h blockedRollingHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "stage9 barrier" {
+		close(h.entered)
+		<-h.release
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func TestRollingFinderBlockedDiagnostic(t *testing.T) {
+	f, state := rollingDeadlineFixture(t)
+	handler := blockedRollingHandler{
+		Handler: slog.NewTextHandler(io.Discard, nil),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(handler.release)
+	logger := slog.New(handler)
+	select {
+	case rollingLogs <- rollingLogRecord{logger: logger, message: "stage9 barrier"}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cannot enqueue diagnostic barrier")
+	}
+	select {
+	case <-handler.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("diagnostic barrier not reached")
+	}
+	for i := 0; i < rollingLogCapacity; i++ {
+		queueRollingLog(logger, "bounded filler")
+	}
+	if len(rollingLogs) != rollingLogCapacity {
+		t.Fatal("diagnostic queue not saturated")
+	}
+	c := newRollingCoordinator(time.Now)
+	iter := &rollingIteration{coord: c}
+	t.Cleanup(iter.sealAndWait)
+	grant := &rollingGrant{}
+	c.active = grant
+	next, owner := newRollingTestProducer(t, iter, "other-folder", 0)
+	c.publish(next)
+	done := make(chan []protocol.BlockInfo, 1)
+	go func() {
+		done <- f.copyShiftedBlocksWithRelease(t.Context(), state, state.blocks, f.Filesystem(), func() { c.release(grant) }, nil)
+	}()
+	select {
+	case rem := <-done:
+		if len(rem) != 0 || state.failed() != nil {
+			t.Fatalf("unexpected remainder %d: %v", len(rem), state.failed())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Finder retained by blocked log sink")
+	}
+	waitRollingTestGrant(t, owner, 0)
+}
+
+func TestRollingFinderHeartbeat(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	h := rollingHeartbeat{
+		now:  func() time.Time { return now },
+		last: now,
+		emit: func(bytes, delta int64, elapsed time.Duration) {
+			calls++
+			if bytes != int64(calls)*120 || delta != 120 || elapsed != time.Minute {
+				t.Fatalf("heartbeat %d: bytes=%d delta=%d elapsed=%v", calls, bytes, delta, elapsed)
+			}
+		},
+	}
+	for i := 0; i < 120; i++ {
+		now = now.Add(time.Second)
+		h.read(2)
+		if calls != (i+1)/60 {
+			t.Fatalf("heartbeat cadence after %d reads: %d", i+1, calls)
+		}
+	}
+	now = now.Add(time.Hour)
+	h.read(0)
+	if calls != 2 {
+		t.Fatal("idle heartbeat emitted")
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"slices"
@@ -394,19 +393,17 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 					reason, stopErr = "destination_open_error", err
 					return append(remaining, blocks[i:]...)
 				}
-				// Once verification has completed, use the ordinary folder
-				// cancellation and write-error path, not a search timeout.
+				// The optional search owns no new writes after its deadline.
+				// A started write must finish, even when that deadline expires.
 				phase = "destination_write"
-				err = f.withLimiter(ctx, func() error {
-					n, err := dst.WriteAt(buf, block.Offset)
-					if err == nil && n != len(buf) {
-						err = io.ErrShortWrite
-					}
-					return err
-				})
+				started, err := f.writeRollingBlock(searchCtx, dst, buf, block.Offset)
 				if err != nil {
-					reason, stopErr = "destination_write_error", err
-					state.fail(fmt.Errorf("shifted block write: %w", err))
+					if !started {
+						reason, stopErr = rollingDiagnosticReason(err, "destination_wait_error"), err
+					} else {
+						reason, stopErr = "destination_write_error", err
+						state.fail(fmt.Errorf("shifted block write: %w", err))
+					}
 					return append(remaining, blocks[i:]...)
 				}
 				target.source = offset
@@ -457,4 +454,14 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		reason = "scan_prefix"
 	}
 	return remaining
+}
+
+// writeRollingBlock includes the limiter wait in the search deadline and
+// rechecks it at the writer boundary, after the limiter was obtained.
+func (f *sendReceiveFolder) writeRollingBlock(ctx context.Context, dst *lockedWriterAt, buf []byte, offset int64) (bool, error) {
+	if err := f.writeLimiter.TakeWithContext(ctx, 1); err != nil {
+		return false, err
+	}
+	defer f.writeLimiter.Give(1)
+	return dst.writeBeforeDeadline(ctx, buf, offset)
 }

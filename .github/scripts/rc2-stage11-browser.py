@@ -120,7 +120,7 @@ def cases():
     return result
 
 
-def browser_page(browser, node, language, old, inputs, assets, reports, results):
+def browser_page(browser, node, language, old, inputs, assets, reports, results, form_results):
     context = browser.new_context(locale=language, viewport={"width": 1150, "height": 800},
                                   has_touch=True, device_scale_factor=1)
     page = context.new_page()
@@ -187,6 +187,9 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
                     s.$apply(() => s.$broadcast('DownloadProgress', {data: {[folder]: {[file]: stats}}}));
                 }""", [lab.FOLDER, lab.FILE, stats, case])
                 expect(bar).to_be_visible(timeout=5000)
+                lab.check(bar.get_attribute("aria-valuemin") == "0" and bar.get_attribute("aria-valuemax") == "100",
+                          "wrong accessible bounds")
+                lab.check(bar.bounding_box()["width"] > 0 and bar.bounding_box()["height"] > 0, "invisible actual progressbar")
                 value = float(bar.get_attribute("aria-valuenow"))
                 text = bar.get_attribute("aria-valuetext")
                 widths = bar.locator(".progress-bar").evaluate_all(
@@ -222,7 +225,23 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
                 axval = ax.get("value", {}).get("value")
                 # Chromium exposes aria-valuetext as value or separate property.
                 vals = [p["value"]["value"] for p in ax.get("properties", []) if p["name"] == "valuetext"]
-                lab.check(text == axval or text in vals, "AX progressbar missing value text")
+                lab.check(isinstance(axval, (int, float)) and abs(axval-value)<0.0001, "AX numeric value mismatch")
+                lab.check(ax.get("description", {}).get("value") == text, "AX accessible description mismatch")
+                record["axValueTextRawMatches"] = text in vals
+                if text not in vals:
+                    # Chromium CDP can represent UTF-8 bytes as Latin-1 in this
+                    # property. Preserve raw AX data and require exact reversible
+                    # recovery, independently of the correctly decoded description.
+                    decoded = []
+                    for v in vals:
+                        try:
+                            decoded.append(v.encode("latin-1").decode("utf-8"))
+                        except (UnicodeError, AttributeError):
+                            pass
+                    lab.check(text in decoded, "AX progressbar missing value text")
+                    record["axValueTextTransport"] = "latin1-utf8-reversible"
+                else:
+                    record["axValueTextTransport"] = "literal"
                 desc = bar.get_attribute("aria-describedby")
                 tip = modal.locator("#" + desc)
                 expect(tip).to_have_count(1)
@@ -231,6 +250,7 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
                     expect(bar).to_be_focused()
                     expect(tip).to_be_visible()
                     expect(tip).to_contain_text(tr("Copied from shifted blocks"))
+                    page.screenshot(path=str(reports / (record["case"] + "-focus.png")))
                     page.keyboard.press("Escape")
                     expect(tip).to_be_hidden()
                     expect(modal).to_be_visible()
@@ -263,6 +283,46 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
             modal.locator("button[data-dismiss=modal]").click()
             expect(modal).to_be_hidden()
             expect(modal.locator('[role="tooltip"]:visible')).to_have_count(0)
+        # Also exercise the real Angular form and old-server default. No save
+        # is submitted, so the disposable server's actual configuration is unchanged.
+        form_record = {"case":prefix + "-threshold", "result":"FAIL", "values":[]}
+        try:
+            before = node.api(f"config/folders/{lab.FOLDER}")
+            page.evaluate("""folder => {const s = angular.element(document.documentElement).scope();
+                s.$apply(() => s.editFolderExisting(s.folders[folder], '#folder-advanced'));}""", lab.FOLDER)
+            editor = page.locator("#editFolder")
+            expect(editor).to_be_visible()
+            field = editor.locator("#weakHashMinSizeMiB")
+            expect(field).to_be_visible()
+            expected = 0 if old else 1
+            expect(field).to_have_value(str(expected))
+            lab.check(field.get_attribute("aria-required") == "true", "missing required accessibility state")
+            expect(editor.locator('label[for="weakHashMinSizeMiB"]')).to_contain_text(tr("Rolling Adler-32 minimum file size"))
+            expect(editor.locator("#weakHashMinSizeHelp")).to_contain_text(tr(
+                "Zero disables shifted-block search only. A positive value enables search for files of at least this size. Adler-32 signature collection is independent of this setting."))
+            for value, valid in (("",False),("-1",False),("1.5",False),("8796093022208",False),
+                                 ("0",True),("10240",True),("8796093022207",True)):
+                field.fill(value)
+                page.wait_for_function("""valid => {
+                    const f = document.querySelector('#weakHashMinSizeMiB');
+                    return f && f.classList.contains(valid ? 'ng-valid' : 'ng-invalid');
+                }""", arg=valid, timeout=5000)
+                native = field.evaluate("f => f.validity.valid")
+                lab.check(native == valid, f"native validation mismatch for {value}")
+                form_record["values"].append({"value":value,"expectedValid":valid,"actualValid":native})
+            page.screenshot(path=str(reports / (form_record["case"] + ".png")))
+            editor.locator("button[data-dismiss=modal]").click()
+            expect(editor).to_be_hidden()
+            after = node.api(f"config/folders/{lab.FOLDER}")
+            lab.check(before.get("weakHashMinSizeMiB") == after.get("weakHashMinSizeMiB"), "test modified actual server")
+            form_record["initial"] = expected
+            form_record["result"] = "PASS"
+        except Exception:
+            form_record["error"] = traceback.format_exc()
+            page.screenshot(path=str(reports / (form_record["case"] + "-FAIL.png")))
+        finally:
+            form_results.append(form_record)
+            print("FORM_CASE", json.dumps(form_record, ensure_ascii=False), flush=True)
         lab.check(not errors, f"uncaught browser errors: {errors}")
     finally:
         context.close()
@@ -276,7 +336,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     args.reports.mkdir(parents=True, exist_ok=True)
     args.assets = args.assets.resolve()
-    report = {"candidateSHA": os.environ["GITHUB_SHA"], "cases": []}
+    report = {"candidateSHA": os.environ["GITHUB_SHA"], "cases": [], "forms": []}
     nodes = []
     try:
         with sync_playwright() as pw:
@@ -290,7 +350,7 @@ def main():
                 node.start()
                 report["candidateVersion"] = node.api("system/version")
                 for language in ("en", "ru"):
-                    browser_page(browser, node, language, False, cases(), args.assets, args.reports, report["cases"])
+                    browser_page(browser, node, language, False, cases(), args.assets, args.reports, report["cases"], report["forms"])
                 node.stop()
                 nodes = []
                 nodes, old, stats = capture_old(args.work/"old", args.original.resolve(), args.assets, report)
@@ -304,7 +364,7 @@ def main():
                 pct = 100 * done / denominator if denominator else 0
                 for language in ("en", "ru"):
                     browser_page(browser, old, language, True, [("old-wire", stats, pct, "legacy")],
-                                 args.assets, args.reports, report["cases"])
+                                 args.assets, args.reports, report["cases"], report["forms"])
             finally:
                 browser.close()
     except Exception:
@@ -318,7 +378,10 @@ def main():
             (args.reports / ("-".join(log.relative_to(args.work).parts))).write_bytes(log.read_bytes())
     passed = sum(r["result"] == "PASS" for r in report["cases"])
     print(f"FINAL: real GUI {passed}/34 PASS", flush=True)
-    lab.check(not report.get("fatal") and passed == len(report["cases"]) == 34, "browser qualification incomplete")
+    form_pass = sum(r["result"] == "PASS" for r in report["forms"])
+    print(f"FINAL: actual threshold forms {form_pass}/4 PASS", flush=True)
+    lab.check(not report.get("fatal") and passed == len(report["cases"]) == 34 and
+              form_pass == len(report["forms"]) == 4, "browser qualification incomplete")
 
 
 if __name__ == "__main__":

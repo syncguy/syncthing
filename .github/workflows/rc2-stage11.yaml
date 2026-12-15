@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/stage11-pw"
-          "$RUNNER_TEMP/stage11-pw/bin/pip" install playwright==1.51.0
+          "$RUNNER_TEMP/stage11-pw/bin/pip" install playwright==1.56.0
           "$RUNNER_TEMP/stage11-pw/bin/python" -m playwright install chromium
           "$RUNNER_TEMP/stage11-pw/bin/pip" freeze | tee "$RUNNER_TEMP/stage11-browser/python-packages.txt"
       - name: Actual Chromium DOM, accessibility, EN/RU and original backend
@@ -66,6 +66,7 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/stage11-pw/bin/python" .github/scripts/rc2-stage11-browser.py --candidate "$RUNNER_TEMP/stage11-browser-bins/candidate" --original "$RUNNER_TEMP/stage11-browser-bins/original" --assets "$GITHUB_WORKSPACE/gui" --work "$RUNNER_TEMP/stage11-browser-work" --reports "$RUNNER_TEMP/stage11-browser" 2>&1 | tee "$RUNNER_TEMP/stage11-browser/browser.log"
           grep -Fx 'FINAL: real GUI 34/34 PASS' "$RUNNER_TEMP/stage11-browser/browser.log"
+          grep -Fx 'FINAL: actual threshold forms 4/4 PASS' "$RUNNER_TEMP/stage11-browser/browser.log"
       - name: Preserve DOM, AX and screenshot evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -159,16 +160,30 @@ jobs:
                   for rep in (1,2,3):
                       path = root / f"{family}-{kind}-{rep}.txt"
                       count = 0
+                      pending = None
+                      names = set()
                       for line in path.read_text().splitlines():
-                          if not line.startswith("Benchmark"):
-                              continue
                           parts = line.split()
-                          name = parts[0].rsplit("-",1)[0]
-                          metrics = {parts[i+1]:float(parts[i]) for i in range(2,len(parts),2)}
+                          if not parts:
+                              continue
+                          if parts[0].startswith("Benchmark"):
+                              assert pending is None, (path,pending,parts)
+                              pending = parts.pop(0).rsplit("-",1)[0]
+                          if pending is None or not parts or not parts[0].isdigit() or "ns/op" not in parts:
+                              continue
+                          assert len(parts) % 2 == 1 and int(parts[0]) > 0, (path,parts)
+                          metrics = {parts[i+1]:float(parts[i]) for i in range(1,len(parts),2)}
+                          required = {"ns/op","B/op","allocs/op"}
+                          if family == "progress":
+                              required |= {"mean-mutex-ns","p95-mutex-ns"}
+                          assert required <= metrics.keys(), (path,pending,metrics)
+                          assert pending not in names, (path,pending)
+                          names.add(pending)
                           for key, val in metrics.items():
-                              rows.setdefault((family,name,kind,key),[]).append(val)
+                              rows.setdefault((family,pending,kind,key),[]).append(val)
                           count += 1
-                      assert count == expected, (path,count)
+                          pending = None
+                      assert pending is None and count == expected, (path,count,pending)
           with (root/"summary.csv").open("w",newline="") as stream:
               w = csv.writer(stream)
               w.writerow(["family","case","revision","unit","min","median","max","samples"])

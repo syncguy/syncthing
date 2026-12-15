@@ -398,6 +398,13 @@ func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath str
 			return
 		}
 		if installed {
+			// Do not discard the restored bytes if archive consumption had an
+			// ambiguous outcome. Retain both generations for reconciliation.
+			if err := same(src, sourceFile, source); err != nil {
+				keepTemp = true
+				retErr = errors.Join(retErr, fmt.Errorf("restore rollback refused: source archive unconfirmed: %w", err))
+				return
+			}
 			info, err := dst.Lstat(filePath)
 			if err != nil || !dst.SameFile(fs.PhysicalFileInfo(info), fs.PhysicalFileInfo(prepared)) {
 				keepTemp = true

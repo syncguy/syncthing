@@ -163,10 +163,11 @@ func (j *restoreJournal) persist() error {
 	if err != nil {
 		return err
 	}
+	// A failed durable write may have committed. Stop further mutations.
+	j.saved = true
 	if err := j.save(data); err != nil {
 		return err
 	}
-	j.saved = true
 	return nil
 }
 

@@ -9,6 +9,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -129,6 +130,8 @@ type fileIndexReceipt struct {
 	installed        time.Time
 	journalKey       string
 	verifyGeneration bool
+	metadata         bool
+	resolved         bool // database worker only
 
 	reused, copied, pulled, origin, shifted, minBlocks int
 	sources                                            PullerSourcesV1
@@ -148,6 +151,7 @@ type renameIndexReceipt struct {
 }
 
 var nextFileIndexAttempt atomic.Uint64
+var fileIndexAttemptEpoch = rand.Text()
 
 type sendReceiveFolder struct {
 	*folder
@@ -1029,42 +1033,53 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 // and set the right attributes on it.
 func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
 	attemptID := nextFileIndexAttempt.Add(1)
+	indexStatus := "not_installed"
+	var journalKey string
 	f.evLogger.Log(events.ItemStarted, map[string]any{
-		"attemptID": attemptID,
-		"folder":    f.folderID,
-		"item":      source.Name,
-		"type":      "file",
-		"action":    "delete",
+		"attemptID":    attemptID,
+		"attemptEpoch": fileIndexAttemptEpoch,
+		"folder":       f.folderID,
+		"item":         source.Name,
+		"type":         "file",
+		"action":       "delete",
 	})
 	f.evLogger.Log(events.ItemStarted, map[string]any{
-		"attemptID": attemptID,
-		"folder":    f.folderID,
-		"item":      target.Name,
-		"type":      "file",
-		"action":    "update",
+		"attemptID":    attemptID,
+		"attemptEpoch": fileIndexAttemptEpoch,
+		"folder":       f.folderID,
+		"item":         target.Name,
+		"type":         "file",
+		"action":       "update",
 	})
 
 	defer func() {
+		if indexStatus != "pending" && journalKey != "" {
+			indexStatus = "install_unconfirmed"
+		}
 		if err != nil {
 			slog.Info("Failed to rename file", f.LogAttr(), target.LogAttr(), slog.String("from", source.Name), slogutil.Error(err))
 		} else {
 			slog.Info("Renamed file", f.LogAttr(), target.LogAttr(), slog.String("from", source.Name))
 		}
 		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"attemptID": attemptID,
-			"folder":    f.folderID,
-			"item":      source.Name,
-			"error":     events.Error(err),
-			"type":      "file",
-			"action":    "delete",
+			"attemptID":    attemptID,
+			"attemptEpoch": fileIndexAttemptEpoch,
+			"folder":       f.folderID,
+			"item":         source.Name,
+			"error":        events.Error(err),
+			"indexStatus":  indexStatus,
+			"type":         "file",
+			"action":       "delete",
 		})
 		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"attemptID": attemptID,
-			"folder":    f.folderID,
-			"item":      target.Name,
-			"error":     events.Error(err),
-			"type":      "file",
-			"action":    "update",
+			"attemptID":    attemptID,
+			"attemptEpoch": fileIndexAttemptEpoch,
+			"folder":       f.folderID,
+			"item":         target.Name,
+			"error":        events.Error(err),
+			"indexStatus":  indexStatus,
+			"type":         "file",
+			"action":       "update",
 		})
 	}()
 
@@ -1140,7 +1155,6 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		}
 		return statErr
 	}
-	var journalKey string
 	if f.ComputeWeakHashes() {
 		target = inheritWeakHints(target, cur)
 	}
@@ -1169,6 +1183,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 			return err
 		}
 		intent := installIntent{
+			AttemptID: attemptID, AttemptEpoch: fileIndexAttemptEpoch,
 			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName,
 			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source,
 				Archive: &installRenameArchive{SourceID: sourceID, Path: archiveName, URI: archiveFS.URI(), Type: archiveFS.Type(), At: now, CopyPending: true}},
@@ -1252,6 +1267,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 			return err
 		}
 		journalKey, err = f.persistInstallIntent(installIntent{
+			AttemptID: attemptID, AttemptEpoch: fileIndexAttemptEpoch,
 			Target: target, Basis: curTarget, HasBasis: ok, Temp: tempName, PreparedID: id,
 			Rename: &installCaseRename{SourceBasis: cur, SourceDeleted: source},
 		})
@@ -1280,6 +1296,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
 	if err = f.performFinishWithReceipt(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
 		if !receipt.installed.IsZero() {
+			indexStatus = "pending"
 			// The target job was submitted before deferred replacement
 			// cleanup failed. Resolve the other part without a tombstone.
 			dbUpdateChan <- dbUpdateJob{file: source, receipt: receipt, receiptOnly: true}
@@ -1287,6 +1304,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		return err
 	}
 
+	indexStatus = "pending"
 	dbUpdateChan <- dbUpdateJob{file: source, jobType: dbUpdateDeleteFile, receipt: receipt}
 
 	return nil
@@ -1391,13 +1409,13 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) (retErr error) {
 	attemptID := nextFileIndexAttempt.Add(1)
 	f.evLogger.Log(events.ItemStarted, map[string]any{
-		"folder": f.folderID, "item": file.Name, "type": "file", "action": "update", "attemptID": attemptID,
+		"folder": f.folderID, "item": file.Name, "type": "file", "action": "update", "attemptID": attemptID, "attemptEpoch": fileIndexAttemptEpoch,
 	})
 	defer func() {
 		if retErr != nil {
 			f.evLogger.Log(events.ItemFinished, map[string]any{
 				"folder": f.folderID, "item": file.Name, "type": "file", "action": "update",
-				"attemptID": attemptID, "indexStatus": "not_installed", "error": events.Error(retErr),
+				"attemptID": attemptID, "attemptEpoch": fileIndexAttemptEpoch, "indexStatus": "not_installed", "error": events.Error(retErr),
 			})
 		}
 	}()
@@ -1601,14 +1619,18 @@ func populateOffsets(blocks []protocol.BlockInfo) {
 func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
 	f.sl.Debug("Taking metadata shortcut", slogutil.FilePath(file.Name))
 
-	f.evLogger.Log(events.ItemStarted, map[string]string{
-		"folder": f.folderID,
-		"item":   file.Name,
-		"type":   "file",
-		"action": "metadata",
+	attemptID := nextFileIndexAttempt.Add(1)
+	f.evLogger.Log(events.ItemStarted, map[string]any{
+		"attemptID":    attemptID,
+		"attemptEpoch": fileIndexAttemptEpoch,
+		"folder":       f.folderID,
+		"item":         file.Name,
+		"type":         "file",
+		"action":       "metadata",
 	})
 
 	var err error
+	indexStatus := "not_installed"
 	defer func() {
 		if err != nil {
 			slog.Info("Failed to update file metadata", f.LogAttr(), file.LogAttr(), slogutil.Error(err))
@@ -1616,11 +1638,14 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 			slog.Info("Updated file metadata", f.LogAttr(), file.LogAttr())
 		}
 		f.evLogger.Log(events.ItemFinished, map[string]any{
-			"folder": f.folderID,
-			"item":   file.Name,
-			"error":  events.Error(err),
-			"type":   "file",
-			"action": "metadata",
+			"attemptID":    attemptID,
+			"attemptEpoch": fileIndexAttemptEpoch,
+			"indexStatus":  indexStatus,
+			"folder":       f.folderID,
+			"item":         file.Name,
+			"error":        events.Error(err),
+			"type":         "file",
+			"action":       "metadata",
 		})
 	}()
 
@@ -1672,7 +1697,7 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 		}
 	}
 
-	if err = f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()); err != nil {
+	if err = f.setInstalledMtime(file); err != nil {
 		f.newPullError(file.Name, fmt.Errorf("shortcut file (setting modification time): %w", err))
 		return
 	}
@@ -1680,7 +1705,10 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 	if f.ComputeWeakHashes() {
 		file = inheritWeakHints(file, curFile)
 	}
-	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateShortcutFile}
+	indexStatus = "pending"
+	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateShortcutFile, receipt: &fileIndexReceipt{
+		attemptID: attemptID, installed: time.Now(), metadata: true,
+	}}
 }
 
 // copierRoutine reads copierStates until the in channel closes and performs
@@ -2200,7 +2228,8 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			// Case-only rename records its pair before moving the source.
 			return nil
 		}
-		intent := installIntent{Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition}
+		intent := installIntent{AttemptID: receipt.attemptID, AttemptEpoch: fileIndexAttemptEpoch,
+			Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition}
 		if transition != nil {
 			intent.PreparedID = transition.TempID
 		} else if f.Type != config.FolderTypeReceiveEncrypted {
@@ -2374,7 +2403,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	// Record the updated file in the index.
 	if receipt != nil {
 		receipt.installed = time.Now()
-		f.sl.Info("File installed", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", "pending")
+		f.sl.Info("File installed", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "indexStatus", "pending")
 	}
 	dbUpdateChan <- dbUpdateJob{file: file, jobType: dbUpdateHandleFile, receipt: receipt}
 	return nil
@@ -2520,6 +2549,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				"action": "update",
 			}
 			event["attemptID"] = state.attemptID
+			event["attemptEpoch"] = fileIndexAttemptEpoch
 			event["indexStatus"] = "not_installed"
 			if err == nil && receipt != nil {
 				event["indexStatus"] = "pending"
@@ -2705,11 +2735,18 @@ func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt 
 		f.resolveRenameIndexReceipt(file, receipt.rename, status)
 		return
 	}
-	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), "sourcesV1", receipt.sources, slogutil.Error(err))
+	if receipt.resolved {
+		return
+	}
+	receipt.resolved = true
+	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), "sourcesV1", receipt.sources, slogutil.Error(err))
 	f.evLogger.Log(events.ItemIndexResult, map[string]any{
-		"folder": f.folderID, "item": file.Name, "attemptID": receipt.attemptID,
+		"folder": f.folderID, "item": file.Name, "attemptID": receipt.attemptID, "attemptEpoch": fileIndexAttemptEpoch,
 		"indexStatus": status, "error": events.Error(err), "sourcesV1": receipt.sources,
 	})
+	if receipt.metadata {
+		return
+	}
 	if status == "committed" || status == "committed_notify_failed" {
 		slog.Info("Synced file", f.LogAttr(), file.LogAttr(), slog.Group("blocks", slog.Int("local", receipt.reused+receipt.copied), slog.Int("download", receipt.pulled)))
 	}
@@ -2752,10 +2789,10 @@ func (f *sendReceiveFolder) resolveRenameIndexReceipt(file protocol.FileInfo, pa
 	} else if confirmed(source) || confirmed(target) {
 		result = "partial_commit"
 	}
-	f.sl.Info("Rename index result", "from", pair.source, "to", pair.target, "attemptID", pair.attemptID,
+	f.sl.Info("Rename index result", "from", pair.source, "to", pair.target, "attemptID", pair.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
 		"indexStatus", result, "sourceStatus", source, "targetStatus", target)
 	f.evLogger.Log(events.ItemIndexResult, map[string]any{
-		"folder": f.folderID, "item": pair.target, "from": pair.source, "attemptID": pair.attemptID,
+		"folder": f.folderID, "item": pair.target, "from": pair.source, "attemptID": pair.attemptID, "attemptEpoch": fileIndexAttemptEpoch,
 		"indexStatus": result, "sourceStatus": source, "targetStatus": target, "renamedBytes": pair.bytes,
 	})
 }

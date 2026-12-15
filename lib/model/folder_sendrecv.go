@@ -2221,6 +2221,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	}
 
 	var transition *installTypeTransition
+	var preserved *installPreservedBasis
 	// Persist the intent before the first mutation of the final path.
 	// The record survives a failed Update or process restart.
 	recordIntent := func() error {
@@ -2229,7 +2230,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			return nil
 		}
 		intent := installIntent{AttemptID: receipt.attemptID, AttemptEpoch: fileIndexAttemptEpoch,
-			Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition}
+			Target: file, Basis: curFile, HasBasis: hasCurFile, Temp: tempName, Transition: transition, Preserved: preserved}
 		if transition != nil {
 			intent.PreparedID = transition.TempID
 		} else if f.Type != config.FolderTypeReceiveEncrypted {
@@ -2311,17 +2312,57 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			transition = &installTypeTransition{BasisID: basisID, TempID: tempID}
 		}
 
+		conflict := !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile)
+		keepConflict := conflict && !isConflict(curFile.Name) && f.MaxConflicts != 0
+		keepArchive := !conflict && !curFile.IsDirectory() && !curFile.IsSymlink() && f.versioner != nil
+		conflictPath := ""
+		now := time.Now()
+		if keepConflict {
+			conflictPath = conflictName(curFile.Name, file.ModifiedBy.String())
+		}
+		// Plan the exact preserved object before any destructive operation.
+		// External versioners do not expose a durable archive location.
+		if receipt != nil && receipt.rename == nil && stat.IsRegular() &&
+			f.Type != config.FolderTypeReceiveEncrypted && (keepConflict || keepArchive) {
+			var archiveFS fs.Filesystem
+			var archivePath string
+			if keepConflict {
+				archiveFS, archivePath = f.mtimefs, conflictPath
+			} else {
+				archiveFS, archivePath, err = versioner.ReplacementArchiveLocation(f.versioner, curFile.Name, now)
+				if err != nil && f.Versioning.Type != "external" {
+					return err
+				}
+			}
+			if archiveFS != nil {
+				sourceID, err := fs.InstallObjectIdentity(f.mtimefs, file.Name, stat)
+				if err != nil {
+					return err
+				}
+				preserved = &installPreservedBasis{
+					Conflict: keepConflict, Path: archivePath, URI: archiveFS.URI(),
+					Type: archiveFS.Type(), At: now, SourceID: sourceID,
+				}
+				if previous, err := archiveFS.Lstat(archivePath); err == nil {
+					preserved.PreviousID, err = fs.InstallObjectIdentity(archiveFS, archivePath, previous)
+					if err != nil {
+						return err
+					}
+				} else if !fs.IsNotExist(err) {
+					return err
+				}
+			}
+		}
 		if err := recordIntent(); err != nil {
 			return err
 		}
-		conflict := !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile)
 		switch {
-		case conflict && !isConflict(curFile.Name) && f.MaxConflicts != 0:
-			finishOld, err = f.stageConflictForReplacement(curFile.Name, file.ModifiedBy.String(), scanChan)
-		case !conflict && !curFile.IsDirectory() && !curFile.IsSymlink() && f.versioner != nil:
+		case keepConflict:
+			finishOld, err = f.stageConflictForReplacement(curFile.Name, conflictPath, scanChan)
+		case keepArchive:
 			err = f.inWritableDir(func(name string) error {
 				var archiveErr error
-				finishOld, archiveErr = versioner.ArchiveForReplacement(f.versioner, name)
+				finishOld, archiveErr = versioner.ArchiveForReplacementAt(f.versioner, name, now, preserved != nil)
 				return archiveErr
 			}, curFile.Name)
 		case stat.IsRegular():
@@ -2442,8 +2483,7 @@ func (f *sendReceiveFolder) renameForInstallation(from, to string, existing fs.F
 
 // Retain a conflict until installation completes. If installation fails,
 // restore the old name only if no new item has appeared there.
-func (f *sendReceiveFolder) stageConflictForReplacement(name, lastModBy string, scanChan chan<- string) (func(bool) error, error) {
-	conflict := conflictName(name, lastModBy)
+func (f *sendReceiveFolder) stageConflictForReplacement(name, conflict string, scanChan chan<- string) (func(bool) error, error) {
 	if _, err := f.mtimefs.Lstat(conflict); !fs.IsNotExist(err) {
 		if err != nil {
 			return nil, err
@@ -2469,11 +2509,15 @@ func (f *sendReceiveFolder) stageConflictForReplacement(name, lastModBy string, 
 		metricFolderConflictsTotal.WithLabelValues(f.ID).Inc()
 		if f.MaxConflicts > -1 {
 			matches := existingConflicts(name, f.mtimefs)
-			if len(matches) > f.MaxConflicts {
+			// Never expire the just-preserved object while the install
+			// receipt may still be pending. Trim older copies instead.
+			matches = slices.DeleteFunc(matches, func(match string) bool { return match == conflict })
+			keep := max(0, f.MaxConflicts-1)
+			if len(matches) > keep {
 				slices.SortFunc(matches, func(a, b string) int {
 					return strings.Compare(b, a)
 				})
-				for _, match := range matches[f.MaxConflicts:] {
+				for _, match := range matches[keep:] {
 					if err := f.mtimefs.Remove(match); err != nil {
 						f.sl.Debug("Failed to remove extra conflict copy", slogutil.Error(err))
 					}

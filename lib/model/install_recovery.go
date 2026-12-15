@@ -573,9 +573,9 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 	}
 	stat, err := f.mtimefs.Lstat(target.Name)
 	if len(transition.Children) > 0 {
-		untouched, err := f.staleUntouchedDirectoryPlan(ctx, intent)
-		if err != nil {
-			return err
+		untouched, staleErr := f.staleUntouchedDirectoryPlan(ctx, intent)
+		if staleErr != nil {
+			return staleErr
 		}
 		if untouched {
 			f.SchedulePull()

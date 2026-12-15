@@ -166,8 +166,8 @@ jobs:
           $archive = Join-Path $sourceDir "syncthing-source-$version.tar.gz"
           $workspace = Get-Item -LiteralPath $env:GITHUB_WORKSPACE
           $root = $workspace.Name
-          tar.exe -czf $archive "--exclude=$root/.git" -C $workspace.Parent.FullName $root
-          if ($LASTEXITCODE -ne 0) { throw "Source archive creation failed" }
+          python .github/scripts/source-package.py --root "$env:GITHUB_WORKSPACE" --output "$archive" --prefix "$root" --require-generated | Tee-Object (Join-Path $sourceDir 'source-tree-verification.txt')
+          if ($LASTEXITCODE -ne 0) { throw "Source archive creation or Git tree verification failed" }
           $entries = @(tar.exe -tzf $archive)
           if ($LASTEXITCODE -ne 0) { throw "Source archive cannot be read" }
           foreach ($required in @('RELEASE', 'go.mod', 'go.sum', 'vendor/modules.txt', 'lib/api/auto/gui.files.go', 'cmd/infra/strelaypoolsrv/auto/gui.files.go', 'cmd/syncthing/main.go')) {

@@ -1156,6 +1156,9 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 			local:  protocol.NewConnection(device1, a, a, a, receiver, localInfo, protocol.CompressionNever, protocol.NewKeyGenerator()),
 			remote: protocol.NewConnection(myID, b, b, b, sender, remoteInfo, protocol.CompressionNever, protocol.NewKeyGenerator()),
 		}
+		if !p.local.Statistics().StartedAt.IsZero() || !p.remote.Statistics().StartedAt.IsZero() {
+			t.Fatal("unstarted connection reported a start time")
+		}
 		pairs = append(pairs, p)
 		receiver.AddConnection(p.local, protocol.Hello{})
 		sender.AddConnection(p.remote, protocol.Hello{})
@@ -1170,9 +1173,12 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 		return p.connections[myID] == primary.remote && len(p.foldersByConns[myID]) == 2
 	})
 	secondary := connect("secondary")
+	// Deliberately read Statistics concurrently with Start: this exposed a
+	// real race in publication of rawConnection.startTime.
 	wait("secondary TCP connection started", func() bool {
 		return !secondary.local.Statistics().StartedAt.IsZero() && !secondary.remote.Statistics().StartedAt.IsZero()
 	})
+	secondaryStarted := secondary.local.Statistics().StartedAt
 
 	receiver.mut.RLock()
 	incoming := receiver.deviceDownloads[device1]
@@ -1337,6 +1343,9 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 	})
 	if incoming.Has(firstFolder.ID, file.Name, version, 0) {
 		t.Fatal("promotion replayed a superseded version")
+	}
+	if !secondary.local.Statistics().StartedAt.Equal(secondaryStarted) {
+		t.Fatal("promotion changed the existing connection's start time")
 	}
 	t.Log("TCP primary promotion: exact replay PASS")
 	must(t, secondary.socket.Close())

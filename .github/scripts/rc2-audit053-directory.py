@@ -52,7 +52,7 @@ def run(root, binary, report):
         lab.wait("Q converges despite ignored child", lambda: d3.file_ready(dst, "Q", lab.NEW))
         lab.wait("P deferred because of ignored child", lambda:
                  any(e.get("path") == "P" and "ignored" in e.get("error", "")
-                     for e in dst.api(f"folder/errors?folder={lab.FOLDER}")["errors"]))
+                     for e in (dst.api(f"folder/errors?folder={lab.FOLDER}")["errors"] or [])))
         lab.check((dst.data / "P").is_dir(), "ignored child did not block type replacement")
         lab.check((dst.data / "P/secret").read_bytes() == control, "ignored bytes lost")
         lab.check((dst.data / "P2/x").read_bytes() == payload, "unrelated same-content path lost")

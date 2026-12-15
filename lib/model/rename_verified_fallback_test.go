@@ -673,3 +673,69 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestAudit048RenameGuardSurvivesReopen(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	cfg := f.FolderConfiguration
+	cfg.FilesystemType = config.FilesystemTypeBasic
+	cfg.Path = t.TempDir()
+	cfg.IgnorePerms = true
+	f.FolderConfiguration = cfg
+	f.ignores = ignore.New(cfg.Filesystem())
+	dbPath := t.TempDir()
+	database, err := sqlite.Open(dbPath)
+	must(t, err)
+	defer func() { must(t, database.Close()) }()
+	attach := func() {
+		f.db = database
+		m.sdb = database
+		f.mtimefs = cfg.Filesystem(fs.NewMtimeOption(database, cfg.ID))
+	}
+	attach()
+	const source = "old-image"
+	payload := []byte("old!")
+	writeFile(t, f.mtimefs, source, payload)
+	info, err := f.mtimefs.Lstat(source)
+	must(t, err)
+	basis, err := scanner.CreateFileInfo(info, source, f.mtimefs, false, false, f.XattrFilter)
+	must(t, err)
+	hash := sha256.Sum256(payload)
+	basis.RawBlockSize = protocol.MinBlockSize
+	basis.Blocks = []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}}
+	basis.BlocksHash = protocol.BlocksHash(basis.Blocks)
+	basis.Version = protocol.Vector{}.Update(myID.Short())
+	must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis}))
+	basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing indexed source")
+	}
+	target := basis
+	target.Name = "new-image"
+	must(t, f.protectRenameSource(basis, target))
+	modified := []byte("bad!")
+	writeFile(t, f.mtimefs, source, modified)
+	must(t, f.mtimefs.Chtimes(source, info.ModTime(), info.ModTime()))
+
+	must(t, database.Close())
+	database, err = sqlite.Open(dbPath)
+	must(t, err)
+	attach()
+	deleted := basis
+	deleted.Version = basis.Version.Copy()
+	deleted.SetDeleted(device1.Short())
+	if err := f.checkRenameSourceDeletion(t.Context(), deleted, basis, true); err == nil {
+		t.Fatal("reopened database lost source protection")
+	}
+	must(t, equalContents(f.mtimefs, source, modified))
+	guard, err := f.readRenameGuard(source)
+	must(t, err)
+	if guard == nil || guard.Target != target.Name {
+		t.Fatal("persistent guard missing")
+	}
+	// Returning the original bytes permits deletion without disabling the guard.
+	writeFile(t, f.mtimefs, source, payload)
+	must(t, f.mtimefs.Chtimes(source, info.ModTime(), info.ModTime()))
+	must(t, f.checkRenameSourceDeletion(t.Context(), deleted, basis, true))
+}

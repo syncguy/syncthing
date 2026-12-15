@@ -288,6 +288,8 @@ func (f *folder) Serve(ctx context.Context) error {
 
 		case <-f.versionCleanupTimer.C:
 			if _, _, healthErr := f.getState(); healthErr != nil {
+				// A blocked installation must not disable cleanup forever.
+				f.versionCleanupTimer.Reset(f.versionCleanupInterval)
 				continue
 			}
 			f.sl.DebugContext(ctx, "Doing version cleanup")
@@ -1081,6 +1083,13 @@ func (f *folder) scanTimerFired(ctx context.Context) error {
 }
 
 func (f *folder) versionCleanupTimerFired(ctx context.Context) {
+	defer f.versionCleanupTimer.Reset(f.versionCleanupInterval)
+	// Reconcile before acquiring the cleanup I/O grant: recovery acquires
+	// its own grant. An unresolved record protects the preserved archive.
+	if err := f.reconcileBeforeMutation(ctx); err != nil {
+		f.sl.WarnContext(ctx, "Deferring version cleanup: installation reconciliation pending", slogutil.Error(err))
+		return
+	}
 	f.setState(FolderCleanWaiting)
 
 	release, err := f.ioLimiter.AcquireWithContext(ctx, 1)
@@ -1095,7 +1104,6 @@ func (f *folder) versionCleanupTimerFired(ctx context.Context) {
 		f.sl.WarnContext(ctx, "Failed to clean versions", slogutil.Error(err))
 	}
 
-	f.versionCleanupTimer.Reset(f.versionCleanupInterval)
 }
 
 func (f *folder) WatchError() error {

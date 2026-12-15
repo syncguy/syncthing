@@ -145,7 +145,27 @@ jobs:
           $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
           if ($LASTEXITCODE -ne 0 -or $files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go') { throw "NOT TESTED: CGO SQLite driver not selected" }
           $files | Tee-Object -Append "$reports/environment.txt"
-          go test -p 2 -count=1 -v -timeout 12m -run '^TestAudit048WindowsPreservedBasisRecovery$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
+          go test -p 2 -count=1 -v -timeout 12m -run '^(TestAudit048WindowsPreservedBasisRecovery|TestAudit052WindowsDirectoryDependencyRecovery) ./lib/model 2>&1 | Tee-Object "$reports/native.log"
+          if ($LASTEXITCODE -ne 0) { throw "048-3 regression failed" }
+          foreach ($boundary in @('archive-before-install','conflict-before-install')) {
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestAudit048WindowsPreservedBasisRecovery/$boundary ")) { throw "Missing process boundary PASS: $boundary" }
+          }
+          foreach ($case in @('archive-missing','archive-replaced')) {
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestAudit048WindowsPreservedBasisRecovery/$case ")) { throw "Missing archive negative control: $case" }
+          }
+          if (@(Select-String -Path "$reports/native.log" -Pattern '^    AUDIT052 independent Q advanced, recovered image committed once').Count -lt 2 -and @(Select-String -Path "$reports/native.log" -Pattern 'AUDIT052 independent Q advanced, recovered image committed once').Count -ne 2) { throw "Missing Q progression evidence" }
+          if (-not (Select-String -Path "$reports/native.log" -Pattern 'STAGE10_EXIT after dependent-child-removed pid=')) { throw "Missing child-removal process exit" }
+          if (-not (Select-String -Path "$reports/native.log" -Pattern '^--- PASS: TestAudit052WindowsDirectoryDependencyRecovery ')) { throw "Missing dependency recovery PASS" }
+      - name: Preserve Windows evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: audit-048-3-native-${{ github.sha }}
+          path: ${{ runner.temp }}/audit048-3/
+          if-no-files-found: error
+          retention-days: 14
+ ./lib/model 2>&1 | Tee-Object "$reports/native.log"
           if ($LASTEXITCODE -ne 0) { throw "048-3 regression failed" }
           foreach ($boundary in @('archive-before-install','conflict-before-install')) {
             if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
@@ -157,5 +177,50 @@ jobs:
         with:
           name: audit-048-3-native-${{ github.sha }}
           path: ${{ runner.temp }}/audit048-3/
+          if-no-files-found: error
+          retention-days: 14
+
+  audit-052-rest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Build exact CI test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/audit052-rest"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/audit052-rest/source.txt"
+          go version | tee "$RUNNER_TEMP/audit052-rest/go-version.txt"
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/audit052-syncthing" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/audit052-syncthing" | tee "$RUNNER_TEMP/audit052-rest/binary-sha256.txt"
+      - name: Actual REST stale restore and runner reconciliation
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-audit052-rest.py" "$RUNNER_TEMP/audit052-syncthing" "$RUNNER_TEMP/audit052-rest-work" "$RUNNER_TEMP/audit052-rest" 2>&1 | tee "$RUNNER_TEMP/audit052-rest/test.log"
+          grep -Fx 'FINAL: Audit052REST PASS' "$RUNNER_TEMP/audit052-rest/test.log"
+      - name: Preserve REST evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: audit-052-rest-${{ github.sha }}
+          path: ${{ runner.temp }}/audit052-rest/
           if-no-files-found: error
           retention-days: 14

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -214,5 +215,78 @@ func TestRC2Stage10WindowsProcessRecovery(t *testing.T) {
 			}
 			t.Logf("STAGE10_RECOVER after %s parent pid=%d sequence=%d", at, os.Getpid(), after)
 		})
+	}
+}
+
+func TestRC2Stage10WindowsLockedInstall(t *testing.T) {
+	root := t.TempDir()
+	f, database := stage10NativeFolder(t, root)
+	const name = "image"
+	oldData, newData := []byte("old!"), []byte("new!")
+	writeFile(t, f.mtimefs, name, oldData)
+	info, err := f.mtimefs.Lstat(name)
+	must(t, err)
+	basis, err := scanner.CreateFileInfo(info, name, f.mtimefs, false, false, f.XattrFilter)
+	must(t, err)
+	oldHash := sha256.Sum256(oldData)
+	basis.RawBlockSize = protocol.MinBlockSize
+	basis.Blocks = []protocol.BlockInfo{{Size: len(oldData), Hash: oldHash[:]}}
+	basis.Version = protocol.Vector{}.Update(myID.Short())
+	must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis}))
+	basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing indexed basis")
+	}
+	temp := fs.TempName(name)
+	writeFile(t, f.mtimefs, temp, newData)
+	tempInfo, err := f.mtimefs.Lstat(temp)
+	must(t, err)
+	target := basis
+	target.Version = basis.Version.Copy().Update(device1.Short())
+	target.Sequence = 0
+	newHash := sha256.Sum256(newData)
+	target.Blocks = []protocol.BlockInfo{{Size: len(newData), Hash: newHash[:]}}
+	target.BlocksHash = protocol.BlocksHash(target.Blocks)
+	ptr, err := syscall.UTF16PtrFromString(filepath.Join(root, "files", name))
+	must(t, err)
+	// Real NTFS sharing violation: allow readers and writers, deny delete.
+	handle, err := syscall.CreateFile(ptr, syscall.GENERIC_READ, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+		nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	must(t, err)
+	locked := true
+	defer func() {
+		if locked {
+			syscall.CloseHandle(handle)
+		}
+	}()
+	jobs := make(chan dbUpdateJob, 1)
+	scans := make(chan string, 8)
+	receipt := &fileIndexReceipt{attemptID: 1}
+	err = f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, receipt, nil, tempInfo)
+	if err == nil || len(jobs) != 0 || receipt.journalKey == "" {
+		t.Fatalf("native lock did not block installation: %v, jobs=%d", err, len(jobs))
+	}
+	t.Logf("actual NTFS rename failure: %v", err)
+	must(t, equalContents(f.mtimefs, name, oldData))
+	must(t, equalContents(f.mtimefs, temp, newData))
+	must(t, syscall.CloseHandle(handle))
+	locked = false
+	must(t, f.reconcileBeforeMutation(t.Context()))
+	pending, err := f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("intent retained after verified rollback")
+	}
+	receipt = &fileIndexReceipt{attemptID: 2}
+	must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, receipt, nil, tempInfo))
+	close(jobs)
+	_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
+	must(t, err)
+	must(t, equalContents(f.mtimefs, name, newData))
+	local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok || !sameInstallGeneration(local, target) {
+		t.Fatal("retry did not install target generation")
 	}
 }

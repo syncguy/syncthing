@@ -38,6 +38,7 @@ jobs:
           git rev-parse HEAD | tee "$RUNNER_TEMP/stage10a/source.txt"
           go version | tee "$RUNNER_TEMP/stage10a/go-version.txt"
           go test -p 2 -race -count=3 -v -timeout 8m -run '^Test(RC2Stage10CancelOwnership|RollingCoordinator|RollingPolicy|RollingFinderDeadlineRemainder|RollingFinderBlockedDiagnostic|PullOwnership|FileContextCancellation)' ./lib/model 2>&1 | tee "$RUNNER_TEMP/stage10a/ownership.log"
+          test "$(grep -c '^--- PASS: TestRollingPolicyComparisonSameInput ' "$RUNNER_TEMP/stage10a/ownership.log")" = 3
           for phase in waiting frozen return; do
             test "$(grep -c "^    --- PASS: TestRC2Stage10CancelOwnership/$phase " "$RUNNER_TEMP/stage10a/ownership.log")" = 3
           done
@@ -67,7 +68,7 @@ jobs:
 
   group-10a-active-off:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       CGO_ENABLED: '0'
       GOMAXPROCS: '2'
@@ -120,6 +121,23 @@ jobs:
             exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
           ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-r-active-off.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/gated" "$RUNNER_TEMP/r-active-work" "$RUNNER_TEMP/r-active-reports" | tee "$RUNNER_TEMP/r-active-reports/matrix.log"
           grep -Fx 'FINAL: active OFF 2/2 PASS' "$RUNNER_TEMP/r-active-reports/matrix.log"
+      - name: Actual config OFF at waiting, frozen and remainder
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/rc2-stage10-off-boundaries.py --instrument
+          gofmt -w lib/model/rc2_stage10_off_gate.go lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go
+          git diff -- lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go > "$RUNNER_TEMP/r-active-reports/ownership-instrumentation.diff"
+          cp lib/model/rc2_stage10_off_gate.go "$RUNNER_TEMP/r-active-reports/ownership-gate.go.txt"
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/ownership-gated" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/r-active-bins/ownership-gated" | tee -a "$RUNNER_TEMP/r-active-reports/binary-sha256.txt"
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-off-boundaries.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/ownership-gated" "$RUNNER_TEMP/r-active-ownership-work" "$RUNNER_TEMP/r-active-reports/ownership" 2>&1 | tee "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
+          grep -Fx 'FINAL: config OFF ownership boundaries 3/3 PASS' "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
       - name: Preserve active OFF evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

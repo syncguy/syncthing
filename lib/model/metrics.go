@@ -12,6 +12,10 @@ import (
 )
 
 var (
+	metricRollingLogDropped = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: "syncthing", Subsystem: "model", Name: "rolling_log_dropped_total",
+		Help: "Finder diagnostic snapshots dropped when the bounded local log queue is full",
+	})
 	metricRollingDecisions = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "syncthing", Subsystem: "model", Name: "rolling_decisions_total",
 		Help: "Rolling Finder admission and outcome counts by bounded reason",

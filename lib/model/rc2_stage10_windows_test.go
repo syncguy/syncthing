@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,9 @@ type stage10CrashDB struct {
 }
 
 func (d *stage10CrashDB) PutKV(key string, data []byte) error {
+	if d.at == "archive-before-receipt" && strings.Contains(string(data), `"ArchiveID":`) {
+		stage10ExitAt(d.at)
+	}
 	err := d.DB.PutKV(key, data)
 	if err == nil && d.at == "putkv" {
 		stage10ExitAt(d.at)
@@ -73,7 +77,7 @@ func (f *stage10CrashFS) Rename(from, to string) error {
 		}
 	}
 	err := f.Filesystem.Rename(from, to)
-	if err == nil && f.at == "rename" && from == fs.TempName("image") && to == "image" {
+	if err == nil && (f.at == "rename" || f.at == "archive-after-install") && from == fs.TempName("image") && to == "image" {
 		stage10ExitAt(f.at)
 	}
 	return err
@@ -301,9 +305,9 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 	if root := os.Getenv("ST_AUDIT048_CHILD_ROOT"); root != "" {
 		at := os.Getenv("ST_AUDIT048_CHILD_BOUNDARY")
 		f, database := stage10NativeFolder(t, root)
-		if at == "archive-before-install" {
+		if kind := os.Getenv("ST_AUDIT048_CHILD_VERSIONER"); kind != "" {
 			cfg := f.FolderConfiguration
-			cfg.Versioning.Type = "simple"
+			cfg.Versioning.Type = kind
 			cfg.Versioning.Params = map[string]string{"keep": "5"}
 			f.FolderConfiguration = cfg
 			v, err := versioner.New(cfg)
@@ -357,11 +361,21 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 		name string
 		at   string
 		bad  string
+		kind string
 	}{
-		{"archive-before-install", "archive-before-install", ""},
-		{"conflict-before-install", "conflict-before-install", ""},
-		{"archive-missing", "archive-before-install", "missing"},
-		{"archive-replaced", "archive-before-install", "replaced"},
+		{"archive-before-install", "archive-before-install", "", "simple"},
+		{"conflict-before-install", "conflict-before-install", "", ""},
+		{"archive-missing", "archive-before-install", "missing", "simple"},
+		{"archive-replaced", "archive-before-install", "replaced", "simple"},
+		{"archive-equal-substitute", "archive-before-install", "equal", "simple"},
+		{"simple-before-receipt", "archive-before-receipt", "", "simple"},
+		{"simple-after-install", "archive-after-install", "", "simple"},
+		{"staggered-before-receipt", "archive-before-receipt", "", "staggered"},
+		{"staggered-before-install", "archive-before-install", "", "staggered"},
+		{"staggered-after-install", "archive-after-install", "", "staggered"},
+		{"trashcan-before-receipt", "archive-before-receipt", "", "trashcan"},
+		{"trashcan-before-install", "archive-before-install", "", "trashcan"},
+		{"trashcan-after-install", "archive-after-install", "", "trashcan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := tc.at
@@ -371,7 +385,7 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit048WindowsPreservedBasisRecovery$", "-test.v")
-			cmd.Env = append(os.Environ(), "ST_AUDIT048_CHILD_ROOT="+root, "ST_AUDIT048_CHILD_BOUNDARY="+at)
+			cmd.Env = append(os.Environ(), "ST_AUDIT048_CHILD_ROOT="+root, "ST_AUDIT048_CHILD_BOUNDARY="+at, "ST_AUDIT048_CHILD_VERSIONER="+tc.kind)
 			output, err := cmd.CombinedOutput()
 			t.Logf("child output:\n%s", output)
 			var exit *exec.ExitError
@@ -379,9 +393,9 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 				t.Fatalf("child did not reach requested boundary: %v", err)
 			}
 			f, database := stage10NativeFolder(t, root)
-			if at == "archive-before-install" {
+			if tc.kind != "" {
 				cfg := f.FolderConfiguration
-				cfg.Versioning.Type = "simple"
+				cfg.Versioning.Type = tc.kind
 				cfg.Versioning.Params = map[string]string{"keep": "5"}
 				f.FolderConfiguration = cfg
 				v, err := versioner.New(cfg)
@@ -394,9 +408,16 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			if !pending {
 				t.Fatal("fixture missing installation intent")
 			}
-			must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
-			if _, err := f.mtimefs.Lstat("image"); !fs.IsNotExist(err) {
-				t.Fatalf("fixture did not move old object: %v", err)
+			if at == "archive-after-install" {
+				must(t, equalContents(f.mtimefs, "image", []byte("new!")))
+				if _, err := f.mtimefs.Lstat(fs.TempName("image")); !fs.IsNotExist(err) {
+					t.Fatalf("fixture did not install target: %v", err)
+				}
+			} else {
+				must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
+				if _, err := f.mtimefs.Lstat("image"); !fs.IsNotExist(err) {
+					t.Fatalf("fixture did not move old object: %v", err)
+				}
 			}
 			retainedOld := func() bool {
 				found := false
@@ -436,8 +457,12 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 				}
 				// Preserve the original outside the versioner path.
 				must(t, os.Rename(archive, filepath.Join(root, "retained-old")))
-				if tc.bad == "replaced" {
-					must(t, os.WriteFile(archive, []byte("bad!"), 0o600))
+				replacement := []byte("bad!")
+				if tc.bad == "equal" {
+					replacement = []byte("old!")
+				}
+				if tc.bad != "missing" {
+					must(t, os.WriteFile(archive, replacement, 0o600))
 				}
 				before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 				must(t, err)
@@ -462,10 +487,10 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 				if string(data) != "old!" {
 					t.Fatal("retained basis changed")
 				}
-				if tc.bad == "replaced" {
+				if tc.bad != "missing" {
 					data, err = os.ReadFile(archive)
 					must(t, err)
-					if string(data) != "bad!" {
+					if string(data) != string(replacement) {
 						t.Fatal("substituted archive changed")
 					}
 				}

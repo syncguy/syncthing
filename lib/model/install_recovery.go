@@ -77,8 +77,9 @@ type installRenameArchive struct {
 // Recorded before removing a non-regular basis. The identities distinguish
 // the original directory/link, a prepared temporary, and an unrelated item.
 type installTypeTransition struct {
-	BasisID string
-	TempID  string
+	BasisID  string
+	TempID   string
+	Children []installDependentChild `json:",omitempty"`
 }
 
 func (f *folder) installIntentPrefix() string {
@@ -556,6 +557,34 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 		return err
 	}
 	stat, err := f.mtimefs.Lstat(target.Name)
+	if len(transition.Children) > 0 {
+		// The prepared file is the durable replacement for the explicitly
+		// recorded descendants. A restart must complete or retain that
+		// decision, not discard the journal while children may be missing.
+		if err := f.removeDirectoryDependencies(ctx, intent, func(deleted protocol.FileInfo) error {
+			committed, err := f.updateLocalsFromPullingResult([]protocol.FileInfo{deleted})
+			if !committed && err == nil {
+				return errors.New("dependent child deletion not committed")
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+		if err == nil && stat.IsDir() {
+			if err := f.checkInstallObject(target.Name, transition.BasisID); err != nil {
+				return err
+			}
+			// Remove only an empty directory; never recurse into an
+			// unrecorded or newly appeared object.
+			if err := inWritableDir(f.mtimefs.Remove, f.mtimefs, target.Name, f.IgnorePerms); err != nil {
+				return err
+			}
+			stat, err = f.mtimefs.Lstat(target.Name)
+			if !fs.IsNotExist(err) {
+				return errors.New("directory dependency basis removal not confirmed")
+			}
+		}
+	}
 	if err == nil && (stat.IsDir() || stat.IsSymlink()) {
 		// A known original non-regular object is still present. Nothing
 		// was installed at its name. Retry normally, preserving the temp

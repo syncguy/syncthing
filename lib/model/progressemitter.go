@@ -398,8 +398,21 @@ func (t *ProgressEmitter) temporaryIndexSubscribe(conn protocol.Connection, fold
 	if t.connections[id] == conn && slices.Equal(t.foldersByConns[id], folders) {
 		return
 	}
-	if t.connections[id] != conn && t.sentDownloadStates[id] != nil {
-		t.resetPeers[id] = true
+	if state := t.sentDownloadStates[id]; state != nil {
+		if t.connections[id] != conn {
+			t.resetPeers[id] = true
+		}
+		// Retire removed folders when the subscription changes, not
+		// when the next publication happens. A quick unsubscribe and
+		// resubscribe can otherwise hide the removal from the emitter.
+		// Keep Forget messages until Serve can send them before replay.
+		for _, folder := range state.folders() {
+			if !slices.Contains(folders, folder) {
+				for _, file := range state.cleanup(folder) {
+					t.rememberForgetLocked(id, folder, file)
+				}
+			}
+		}
 	}
 	t.connections[id] = conn
 	t.foldersByConns[id] = slices.Clone(folders)

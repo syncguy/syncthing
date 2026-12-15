@@ -55,6 +55,7 @@ type installPreservedBasis struct {
 	At         time.Time
 	SourceID   string
 	PreviousID string
+	ArchiveID  string `json:",omitempty"`
 }
 
 // installCaseRename records both index generations and, when applicable,
@@ -331,7 +332,15 @@ func (f *folder) recoverPreservedBasis(ctx context.Context, key string, intent i
 	if err != nil {
 		return err
 	}
-	if p.Conflict && archiveID != p.SourceID || p.PreviousID != "" && archiveID == p.PreviousID && archiveID != p.SourceID {
+	// The post-archive receipt identifies an actual copy, including a
+	// cross-volume copy. If the process exited before that receipt,
+	// only the original object identity proves a completed move.
+	expectedArchiveID := p.ArchiveID
+	if expectedArchiveID == "" {
+		expectedArchiveID = p.SourceID
+	}
+	if archiveID != expectedArchiveID || p.Conflict && archiveID != p.SourceID ||
+		p.PreviousID != "" && archiveID == p.PreviousID && archiveID != p.SourceID {
 		return errors.New("preserved old object identity unconfirmed")
 	}
 	if info == nil {

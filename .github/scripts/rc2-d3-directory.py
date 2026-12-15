@@ -39,11 +39,11 @@ def intent_keys(node):
                     "SELECT key FROM kv WHERE key LIKE ?", (prefix + "%",)))
     return sorted(keys)
 
-def TestPullDirectoryToFileIntent(root, binary, report, threshold):
+def TestPullDirectoryToFileIntent(root, binary, report, threshold, audit_same_content=False):
     nodes = []
     old_child = b"known child before type transition"
     old_q, new_q = b"independent Q generation one", b"independent Q generation two"
-    new_p = b"replacement file with distinct strong hash"
+    new_p = old_child if audit_same_content else b"replacement file with distinct strong hash"
     try:
         for i in range(2):
             nodes.append(lab.Node(root, i, "mod", binary))
@@ -82,6 +82,27 @@ def TestPullDirectoryToFileIntent(root, binary, report, threshold):
                     and "installation state ambiguous" in dst.since(mark)):
                 return "blocked"
             return None
+        if audit_same_content:
+            # Independent Q must advance even when the same-hash P remains pending.
+            (src.data / "Q").write_bytes(new_q)
+            src.api(f"db/scan?folder={lab.FOLDER}", "POST")
+            lab.wait("source Q generation indexed", lambda: file_ready(src, "Q", new_q))
+            lab.wait("destination Q converges", lambda: file_ready(dst, "Q", new_q))
+            try:
+                lab.wait("same-hash directory replacement", lambda: file_ready(dst, "P", new_p), 75)
+            except Exception:
+                report["childRetained"] = (dst.data / "P/x").is_file() and (dst.data / "P/x").read_bytes() == old_child
+                report["need"] = dst.api(f"db/status?folder={lab.FOLDER}")["needTotalItems"]
+                report["pendingKeys"] = intent_keys(dst)
+                if report["childRetained"] and report["need"] > 0 and not report["pendingKeys"]:
+                    raise AssertionError("048-1: same-hash descendant retained; P remains needed despite independent Q convergence")
+                raise
+            lab.wait("destination need empty", lambda: dst.api(f"db/status?folder={lab.FOLDER}")["needTotalItems"] == 0)
+            lab.check(not intent_keys(dst), "successful transition left pending intent")
+            lab.check(not (dst.data / "P/x").exists(), "old child survived replacement")
+            lab.check(file_info(dst, "P/x").get("deleted") is True, "child tombstone absent")
+            report["result"] = "PASS"
+            return
         result = lab.wait("replacement converged or durable recovery block", destination_result, 75)
         report["transition"] = result
         # Q is a later independent generation, not an item in the failed batch.
@@ -120,13 +141,14 @@ def main():
     for name in ("binary", "work", "reports"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--threshold", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--audit-same-content", action="store_true")
     args = parser.parse_args()
     root, reports = args.work.resolve(), args.reports.resolve()
     root.mkdir(parents=True, exist_ok=False)
     reports.mkdir(parents=True, exist_ok=True)
     report = {"test": "TestPullDirectoryToFileIntent", "result": "FAIL", "threshold": args.threshold}
     try:
-        TestPullDirectoryToFileIntent(root, args.binary.resolve(), report, args.threshold)
+        TestPullDirectoryToFileIntent(root, args.binary.resolve(), report, args.threshold, args.audit_same_content)
     except Exception:
         report["result"] = "FAIL"
         report["error"] = traceback.format_exc()

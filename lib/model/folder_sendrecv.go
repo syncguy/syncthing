@@ -352,6 +352,9 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	if dbErr != nil {
 		return changed, dbErr
 	}
+	if err == nil {
+		err = f.reconcileRenameGuards()
+	}
 	// A failed installation may have produced no DB job. Do not start a
 	// second iteration over a path whose durable intent is unresolved.
 	if err == nil {
@@ -415,7 +418,7 @@ loop:
 				// files to delete inside them before we get to that point.
 				dirDeletions = append(dirDeletions, file)
 			case file.IsSymlink():
-				f.deleteFile(file, dbUpdateChan, scanChan)
+				f.deleteFile(file, dbUpdateChan, scanChan, ctx)
 			default:
 				df, ok, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 				if err != nil {
@@ -431,7 +434,7 @@ loop:
 					key := string(df.BlocksHash)
 					buckets[key] = append(buckets[key], df)
 				} else {
-					f.deleteFileWithCurrent(file, df, ok, dbUpdateChan, scanChan)
+					f.deleteFileWithCurrent(file, df, ok, dbUpdateChan, scanChan, ctx)
 				}
 			}
 
@@ -527,13 +530,13 @@ nextFile:
 					continue
 				}
 				desired := fileDeletions[candidate.Name]
-				delete(fileDeletions, candidate.Name)
 				// Keep the existing case-only handling temporarily, only
 				// when both spellings refer to the same physical name.
 				// This branch requires its own journal qualification.
 				if strings.EqualFold(candidate.Name, fi.Name) {
 					var caseErr *fs.CaseConflictError
 					if _, err := f.mtimefs.Lstat(fi.Name); errors.As(err, &caseErr) && caseErr.Real == candidate.Name {
+						delete(fileDeletions, candidate.Name)
 						if err := f.renameFile(ctx, candidate, desired, fi, dbUpdateChan, scanChan); err != nil {
 							f.newPullError(fileName, err)
 						}
@@ -541,6 +544,13 @@ nextFile:
 						continue nextFile
 					}
 				}
+				// Persist protection before the ordinary target can be
+				// installed. A later iteration or process must not forget
+				// the local source just because this target left Need.
+				if err := f.protectRenameSource(candidate, fi); err != nil {
+					return nil, nil, err
+				}
+				delete(fileDeletions, candidate.Name)
 			}
 		}
 
@@ -583,7 +593,7 @@ func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions 
 		default:
 		}
 
-		f.deleteFile(file, dbUpdateChan, scanChan)
+		f.deleteFile(file, dbUpdateChan, scanChan, ctx)
 	}
 
 	// Process in reverse order to delete depth first
@@ -941,16 +951,16 @@ func (f *sendReceiveFolder) deleteDir(file protocol.FileInfo, dbUpdateChan chan<
 }
 
 // deleteFile attempts to delete the given file
-func (f *sendReceiveFolder) deleteFile(file protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+func (f *sendReceiveFolder) deleteFile(file protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, contexts ...context.Context) {
 	cur, hasCur, err := f.model.sdb.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
 	if err != nil {
 		f.newPullError(file.Name, fmt.Errorf("delete file: %w", err))
 		return
 	}
-	f.deleteFileWithCurrent(file, cur, hasCur, dbUpdateChan, scanChan)
+	f.deleteFileWithCurrent(file, cur, hasCur, dbUpdateChan, scanChan, contexts...)
 }
 
-func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, contexts ...context.Context) {
 	// Used in the defer closure below, updated by the function body. Take
 	// care not declare another err.
 	var err error
@@ -984,6 +994,13 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 		})
 	}()
 
+	ctx := context.Background()
+	if len(contexts) != 0 {
+		ctx = contexts[0]
+	}
+	if err = f.checkRenameSourceDeletion(ctx, file, cur, hasCur); err != nil {
+		return
+	}
 	if err = f.checkToBeDeleted(file, cur, hasCur, scanChan); err != nil {
 		if fs.IsNotExist(err) || fs.IsErrCaseConflict(err) {
 			err = nil

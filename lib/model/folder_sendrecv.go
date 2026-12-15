@@ -2662,7 +2662,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 			f.sl.DebugContext(ctx, "Closing temp file", slogutil.FilePath(state.file.Name))
 			if state.verifyGeneration {
 				trace := state.rollingTraceSnapshot()
-				status := "complete"
+				status := "captured"
 				if trace == "" {
 					status = "UNKNOWN"
 				}

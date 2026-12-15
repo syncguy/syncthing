@@ -11,6 +11,16 @@ on:
       - 'lib/model/devicedownloadstate*.go'
       - 'lib/model/sentdownloadstate.go'
       - 'lib/model/model.go'
+      - 'lib/model/rollingdiagnostic.go'
+      - 'lib/model/rollingcoordinator*.go'
+      - 'lib/model/rollingtarget.go'
+      - 'lib/model/sharedpullerstate*.go'
+      - 'lib/model/metrics.go'
+      - 'lib/model/indexreceipt*.go'
+      - 'lib/model/rollingfinder*.go'
+      - 'lib/model/install_recovery*.go'
+      - 'lib/model/folder_sendrecv.go'
+      - 'lib/model/rename_verified_fallback_test.go'
   workflow_dispatch:
 
 permissions:
@@ -129,8 +139,8 @@ jobs:
           cp .github/scripts/rolling-db-gc_test.go internal/db/sqlite/rolling_r_db_gc_test.go
           gofmt -w lib/model/rolling_r_qualification_test.go internal/db/sqlite/rolling_r_db_gc_test.go
           git diff --exit-code
-          go test -p 2 -race -count=3 -v -timeout 8m -run '^Test(RollingQualification|RollingCoordinator|IndexReceipt|InstallRecovery|InstallReplacement|PullGeneration|FileContextCancellation|ProgressEmitterTCPFolderLifecycle)' ./lib/model 2>&1 | tee "$RUNNER_TEMP/r-faults/model.log"
-          for name in RollingQualificationFolderContextCancellation RollingQualificationWriteFailure RollingCoordinatorTimeout RollingCoordinatorReadyCompetitor IndexReceiptReusedAndZeroThroughCommit InstallRecoverySQLiteRestart InstallReplacementRollback PullGenerationAfterCommit ProgressEmitterTCPFolderLifecycle; do
+          go test -p 2 -race -count=3 -v -timeout 8m -run '^Test(RollingQualification|RollingCoordinator|IndexReceipt|InstallRecovery|InstallReplacement|PullGeneration|FileContextCancellation|ProgressEmitterTCPFolderLifecycle|RollingFinderWriteDeadline|RollingFinderDeadlineRemainder|RollingFinderBlockedDiagnostic|RollingFinderHeartbeat|PullCaseOnlyRenameRecovery)' ./lib/model 2>&1 | tee "$RUNNER_TEMP/r-faults/model.log"
+          for name in RollingQualificationFolderContextCancellation RollingQualificationWriteFailure RollingCoordinatorTimeout RollingCoordinatorReadyCompetitor IndexReceiptReusedAndZeroThroughCommit InstallRecoverySQLiteRestart InstallReplacementRollback PullGenerationAfterCommit ProgressEmitterTCPFolderLifecycle IndexReceiptMetadataFailure IndexReceiptRenamePair IndexReceiptSources RollingFinderWriteDeadline RollingFinderDeadlineRemainder RollingFinderBlockedDiagnostic RollingFinderHeartbeat PullCaseOnlyRenameRecovery; do
             test "$(grep -c "^--- PASS: Test${name} " "$RUNNER_TEMP/r-faults/model.log")" -eq 3
           done
           go test -p 2 -race -count=50 -v -timeout 5m -run '^TestProgressEmitterBlockedSendDisable$' ./lib/model | tee "$RUNNER_TEMP/r-faults/progress-replay.log"

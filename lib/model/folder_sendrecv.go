@@ -2476,6 +2476,42 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		if err != nil {
 			return fmt.Errorf("preparing old item for replacement: %w", err)
 		}
+		if preserved != nil {
+			// Seal the identity of the actual preserved object before
+			// installing the target. Cross-volume copies get a new ID.
+			archiveFS := f.mtimefs
+			if !preserved.Conflict {
+				var archivePath string
+				archiveFS, archivePath, err = versioner.ReplacementArchiveLocation(f.versioner, curFile.Name, now)
+				if err != nil {
+					return err
+				}
+				if archivePath != preserved.Path || archiveFS.URI() != preserved.URI || archiveFS.Type() != preserved.Type {
+					return errors.New("preserved archive location changed")
+				}
+			}
+			info, err := archiveFS.Lstat(preserved.Path)
+			if err != nil {
+				return err
+			}
+			if !info.IsRegular() || info.Size() != curFile.Size {
+				return errors.New("preserved archive geometry changed")
+			}
+			preserved.ArchiveID, err = fs.InstallObjectIdentity(archiveFS, preserved.Path, info)
+			if err != nil {
+				return err
+			}
+			if preserved.Conflict && preserved.ArchiveID != preserved.SourceID ||
+				preserved.PreviousID != "" && preserved.ArchiveID == preserved.PreviousID && preserved.ArchiveID != preserved.SourceID {
+				return errors.New("preserved archive identity unconfirmed")
+			}
+			if err := checkTemp(tempName); err != nil {
+				return err
+			}
+			if err := recordIntent(); err != nil {
+				return err
+			}
+		}
 	} else if !fs.IsNotExist(err) {
 		return fmt.Errorf("checking existing file: %w", err)
 	} else {

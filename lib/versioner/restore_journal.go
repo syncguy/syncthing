@@ -288,7 +288,15 @@ func RestoreWithJournal(ctx context.Context, v Versioner, path string, version t
 // Never remove a substituted file, guess an archive by time, or overwrite
 // a third object. Incomplete cross-volume copies without a sealed ID are
 // deliberately ambiguous.
-func RecoverRestore(ctx context.Context, v Versioner, path string, data []byte) error {
+func RecoverRestore(ctx context.Context, v Versioner, path string, data []byte, committed ...func() error) error {
+	confirm := func() error {
+		for _, fn := range committed {
+			if err := fn(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	_, src, dst, tagger, supported := builtinRestoreFS(v)
 	if !supported {
 		return errors.New("restore journal requires its original built-in versioner")
@@ -399,12 +407,15 @@ func RecoverRestore(ctx context.Context, v Versioner, path string, data []byte) 
 	// selected archive and only after proving the previous working copy.
 	if r.Trash && r.Current != nil && !r.Current.Link {
 		if backup == nil && sameRestoreObject(selected, r.Current, backupID) {
-			return nil // trashcan swap already completed
+			return confirm() // trashcan swap already completed
 		}
 		if !selectedOK || !backupOK {
 			return errors.New("ambiguous trashcan restore; retained journal and copies")
 		}
-		return src.Rename(r.Backup, r.Selected)
+		if err := src.Rename(r.Backup, r.Selected); err != nil {
+			return err
+		}
+		return confirm()
 	}
 	if r.Current != nil && !r.Current.Link && !backupOK {
 		return errors.New("restore old version is unconfirmed")
@@ -421,7 +432,9 @@ func RecoverRestore(ctx context.Context, v Versioner, path string, data []byte) 
 		}
 	}
 	if r.Current != nil && r.Current.Link && backup != nil {
-		return dst.Remove(r.Backup)
+		if err := dst.Remove(r.Backup); err != nil {
+			return err
+		}
 	}
-	return nil
+	return confirm()
 }

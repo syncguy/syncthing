@@ -132,6 +132,7 @@ type fileIndexReceipt struct {
 	verifyGeneration  bool
 	dependencyContext context.Context // live finisher context, not persisted
 	metadata          bool
+	cleanupArchive    bool
 	resolved          bool // database worker only
 
 	reused, copied, pulled, origin, shifted, minBlocks int
@@ -355,6 +356,9 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	}
 	if err == nil {
 		err = f.reconcileRenameGuards()
+	}
+	if err == nil {
+		err = f.reconcileReplacementCleanup()
 	}
 	// A failed installation may have produced no DB job. Do not start a
 	// second iteration over a path whose durable intent is unresolved.
@@ -2336,6 +2340,13 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 	var installed bool
 	defer func() {
 		if finishOld != nil {
+			if !installed && preserved != nil && !preserved.Conflict &&
+				preserved.ArchiveID != "" && preserved.ArchiveID != preserved.SourceID {
+				// A cross-volume rollback would create a new identity not
+				// covered by the durable install intent. Keep both proven
+				// objects for normal recovery instead.
+				return
+			}
 			retErr = errors.Join(retErr, finishOld(installed))
 		}
 	}()
@@ -2594,6 +2605,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 
 	// Record the updated file in the index.
 	if receipt != nil {
+		receipt.cleanupArchive = preserved != nil && !preserved.Conflict
 		receipt.installed = time.Now()
 		f.sl.Info("File installed", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "indexStatus", "pending")
 	}
@@ -2852,6 +2864,13 @@ func (f *sendReceiveFolder) dbUpdaterRoutine(dbUpdateChan <-chan dbUpdateJob, sc
 				}
 			}
 			if committed && status == "committed" && receipt != nil && receipt.journalKey != "" {
+				if receipt.cleanupArchive {
+					if cleanupErr := f.recordReplacementCleanup(files[i].Name); cleanupErr != nil {
+						fail(cleanupErr)
+						err = errors.Join(err, cleanupErr)
+						continue
+					}
+				}
 				if clearErr := f.db.DeleteKV(receipt.journalKey); clearErr != nil {
 					fail(clearErr)
 					err = errors.Join(err, clearErr)

@@ -2901,9 +2901,17 @@ func (m *model) RestoreFolderVersions(folder string, versions map[string]time.Ti
 				continue
 			}
 			key := restoreIntentKey(folder, path)
+			gate := m.sourceObservationGate(folder)
+			gate.Lock()
 			pending, err := versioner.RestoreWithJournal(ctx, ver, path, version,
 				func(data []byte) error { return m.sdb.PutKV(key, data) },
-				func() error { return m.sdb.DeleteKV(key) })
+				func() error {
+					if err := invalidateRestoredPath(m.sdb, folder, path); err != nil {
+						return err
+					}
+					return m.sdb.DeleteKV(key)
+				})
+			gate.Unlock()
 			if err != nil {
 				restoreErrors[file] = err
 				if pending {

@@ -167,6 +167,11 @@ func (f *folder) recoverInstallIntents(ctx context.Context) error {
 // The original attempt's usage counters must never be replayed: a commit
 // with a failed notification or journal deletion may already be counted.
 func (f *folder) completeInstallRecovery(key string, intent installIntent, status string) error {
+	if status == "recovered_committed" && intent.Preserved != nil && !intent.Preserved.Conflict {
+		if err := f.recordReplacementCleanup(intent.Target.Name); err != nil {
+			return err
+		}
+	}
 	if err := f.db.DeleteKV(key); err != nil {
 		return err
 	}

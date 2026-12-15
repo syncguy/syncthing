@@ -15,6 +15,7 @@ import (
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/versioner"
 )
 
@@ -24,6 +25,21 @@ func restoreIntentPrefix(folder string) string {
 
 func restoreIntentKey(folder, path string) string {
 	return restoreIntentPrefix(folder) + base64.RawURLEncoding.EncodeToString([]byte(path))
+}
+
+// Invalidate the current indexed generation before clearing a committed
+// restore intent. The runner excludes concurrent index-changing operations;
+// MustRescan survives a process exit before the scheduled scan runs.
+func invalidateRestoredPath(database db.DB, folderID, path string) error {
+	basis, ok, err := database.GetDeviceFile(folderID, protocol.LocalDeviceID, path)
+	if err != nil || !ok {
+		return err
+	}
+	if basis.IsDeleted() || basis.IsInvalid() || basis.Type != protocol.FileInfoTypeFile {
+		return nil
+	}
+	basis.SetMustRescan()
+	return database.Update(folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis})
 }
 
 func (f *folder) recoverRestoreIntents(ctx context.Context) error {
@@ -59,7 +75,9 @@ func (f *folder) recoverRestoreIntents(ctx context.Context) error {
 		err = func() error {
 			defer release()
 			defer f.lockSourceMutation()()
-			if err := versioner.RecoverRestore(ctx, f.versioner, path, entry.Value); err != nil {
+			if err := versioner.RecoverRestore(ctx, f.versioner, path, entry.Value, func() error {
+				return invalidateRestoredPath(f.db, f.folderID, path)
+			}); err != nil {
 				return err
 			}
 			return f.db.DeleteKV(entry.Key)

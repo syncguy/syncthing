@@ -66,6 +66,19 @@ func ArchiveForReplacementAt(v Versioner, path string, now time.Time, deferClean
 	}
 }
 
+// CleanReplacementVersions applies the normal per-file retention policy
+// after the model has released every installation/restore dependency.
+func CleanReplacementVersions(v Versioner, path string) {
+	switch v := v.(type) {
+	case *versionerWithErrorContext:
+		CleanReplacementVersions(v.Versioner, path)
+	case simple:
+		cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+	case *staggered:
+		cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+	}
+}
+
 // ReplacementArchiveLocation identifies the exact archive before any move.
 // External versioners do not expose such a location.
 func ReplacementArchiveLocation(v Versioner, path string, now time.Time) (fs.Filesystem, string, error) {

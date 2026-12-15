@@ -126,13 +126,13 @@ type dbUpdateJob struct {
 // fileIndexReceipt contains only scalar accounting data, never the pull state
 // or its buffers. An installed file is not a confirmed index update.
 type fileIndexReceipt struct {
-	attemptID        uint64
-	installed        time.Time
-	journalKey       string
-	verifyGeneration bool
+	attemptID         uint64
+	installed         time.Time
+	journalKey        string
+	verifyGeneration  bool
 	dependencyContext context.Context // live finisher context, not persisted
-	metadata         bool
-	resolved         bool // database worker only
+	metadata          bool
+	resolved          bool // database worker only
 
 	reused, copied, pulled, origin, shifted, minBlocks int
 	sources                                            PullerSourcesV1
@@ -675,6 +675,11 @@ func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<
 			return
 		}
 
+		if err := f.checkRenameSourceDeletion(context.Background(), file, curFile, hasCurFile); err != nil {
+			f.newPullError(file.Name, fmt.Errorf("handling dir: %w", err))
+			return
+		}
+
 		// Remove it to replace with the dir.
 		if !curFile.IsSymlink() && file.InConflictWith(curFile) {
 			// The new file has been changed in conflict with the existing one. We
@@ -898,6 +903,9 @@ func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, s
 		return err
 	}
 	if err := f.scanIfItemChanged(file.Name, info, curFile, hasCurFile, false, scanChan); err != nil {
+		return err
+	}
+	if err := f.checkRenameSourceDeletion(context.Background(), file, curFile, hasCurFile); err != nil {
 		return err
 	}
 	// Remove it to replace with the symlink. This also handles the
@@ -1695,6 +1703,10 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 		return
 	}
 
+	if err = f.checkRenameSourceDeletion(context.Background(), file, curFile, true); err != nil {
+		f.newPullError(file.Name, fmt.Errorf("shortcut file (checking protected source): %w", err))
+		return
+	}
 	if !f.IgnorePerms && !file.NoPermissions {
 		if err = f.mtimefs.Chmod(file.Name, fs.FileMode(file.Permissions&0o777)); err != nil {
 			f.newPullError(file.Name, fmt.Errorf("shortcut file (setting permissions): %w", err))

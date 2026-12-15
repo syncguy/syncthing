@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/syncthing/syncthing/internal/db"
+	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -30,13 +31,15 @@ import (
 // moving the old file and removed only after a confirmed index update or
 // verified rollback. A crash can leave a record, not a fabricated tombstone.
 type installIntent struct {
-	Target     protocol.FileInfo
-	Basis      protocol.FileInfo
-	HasBasis   bool
-	Temp       string
-	Transition *installTypeTransition `json:",omitempty"`
-	PreparedID string                 `json:",omitempty"`
-	Rename     *installCaseRename     `json:",omitempty"`
+	AttemptID    uint64                 `json:",omitempty"`
+	AttemptEpoch string                 `json:",omitempty"`
+	Target       protocol.FileInfo
+	Basis        protocol.FileInfo
+	HasBasis     bool
+	Temp         string
+	Transition   *installTypeTransition `json:",omitempty"`
+	PreparedID   string                 `json:",omitempty"`
+	Rename       *installCaseRename     `json:",omitempty"`
 }
 
 // installCaseRename records both index generations and, when applicable,
@@ -142,6 +145,29 @@ func (f *folder) recoverInstallIntents(ctx context.Context) error {
 	}
 }
 
+// Recovery resolves durable installation state, not a second transfer.
+// The original attempt's usage counters must never be replayed: a commit
+// with a failed notification or journal deletion may already be counted.
+func (f *folder) completeInstallRecovery(key string, intent installIntent, status string) error {
+	if err := f.db.DeleteKV(key); err != nil {
+		return err
+	}
+	if intent.AttemptID != 0 && intent.AttemptEpoch != "" {
+		data := map[string]any{
+			"folder": f.folderID, "item": intent.Target.Name, "attemptID": intent.AttemptID,
+			"attemptEpoch": intent.AttemptEpoch, "indexStatus": status, "recovery": true,
+			"accountingReplayed": false,
+		}
+		if intent.Rename != nil {
+			data["from"] = intent.Rename.SourceBasis.Name
+		}
+		f.evLogger.Log(events.ItemIndexResult, data)
+		f.sl.Info("File index recovery result", "file", intent.Target.Name, "attemptID", intent.AttemptID,
+			"attemptEpoch", intent.AttemptEpoch, "indexStatus", status, "accountingReplayed", false)
+	}
+	return nil
+}
+
 func sameInstallGeneration(a, b protocol.FileInfo) bool {
 	// SQLite computes BlocksHash on Update. Compare the canonical value,
 	// not the representation supplied by the sender.
@@ -169,7 +195,7 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		if err := f.notifyRecoveredIndex(local); err != nil {
 			return err
 		}
-		return f.db.DeleteKV(key)
+		return f.completeInstallRecovery(key, intent, "recovered_committed")
 	}
 	if ok != intent.HasBasis || (ok && !sameInstallGeneration(local, intent.Basis)) {
 		return errors.New("local index generation changed; manual reconciliation required")
@@ -194,7 +220,7 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		if !committed || err != nil {
 			return err
 		}
-		return f.db.DeleteKV(key)
+		return f.completeInstallRecovery(key, intent, "recovered_committed")
 	}
 
 	// A verified old file (e.g. successful D2 rollback) can safely be
@@ -206,12 +232,12 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 			return err
 		}
 		if matches {
-			return f.db.DeleteKV(key)
+			return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
 		}
 	} else if !intent.HasBasis || intent.Basis.IsDeleted() {
 		if _, err := f.mtimefs.Lstat(target.Name); fs.IsNotExist(err) {
 			if info, err := f.mtimefs.Lstat(intent.Temp); err == nil && info.IsRegular() {
-				return f.db.DeleteKV(key)
+				return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
 			}
 		}
 	}
@@ -303,7 +329,7 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 				return err
 			}
 		}
-		return f.db.DeleteKV(key)
+		return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
 	}
 	if r.Archive != nil {
 		if r.Archive.CopyPending {
@@ -368,7 +394,7 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 			return err
 		}
 	}
-	return f.db.DeleteKV(key)
+	return f.completeInstallRecovery(key, intent, "recovered_committed")
 }
 
 func (f *folder) checkInstallObject(name, expected string) error {
@@ -418,7 +444,7 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 		if err := f.checkInstallObject(intent.Temp, transition.TempID); err != nil {
 			return err
 		}
-		return f.db.DeleteKV(key)
+		return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
 	}
 	if err != nil && !fs.IsNotExist(err) {
 		return err
@@ -484,7 +510,7 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 	if !committed || err != nil {
 		return err
 	}
-	return f.db.DeleteKV(key)
+	return f.completeInstallRecovery(key, intent, "recovered_committed")
 }
 
 // A timestamp may still be the temporary object's physical timestamp

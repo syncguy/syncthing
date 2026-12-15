@@ -1960,9 +1960,10 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 
 // Implements protocol.RequestResponse
 type requestResponse struct {
-	data   []byte
-	closed chan struct{}
-	once   sync.Once
+	data    []byte
+	closed  chan struct{}
+	once    sync.Once
+	release func()
 }
 
 func newRequestResponse(size int) *requestResponse {
@@ -1979,6 +1980,9 @@ func (r *requestResponse) Data() []byte {
 func (r *requestResponse) Close() {
 	r.once.Do(func() {
 		protocol.BufferPool.Put(r.data)
+		if r.release != nil {
+			r.release()
+		}
 		close(r.closed)
 	})
 }
@@ -2123,18 +2127,13 @@ func (m *model) Request(conn protocol.Connection, req *protocol.Request) (out pr
 // in reverse order.
 func newLimitedRequestResponse(size int, limiters ...*semaphore.Semaphore) *requestResponse {
 	multi := semaphore.MultiSemaphore(limiters)
-	release, err := multi.AcquireWithContext(context.Background(), size)
+	release, err := multi.AcquireFullWithContext(context.Background(), size)
 	if err != nil {
 		panic(err) // a background context cannot be cancelled
 	}
 
 	res := newRequestResponse(size)
-
-	go func() {
-		res.Wait()
-		release()
-	}()
-
+	res.release = release
 	return res
 }
 

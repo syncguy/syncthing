@@ -193,3 +193,62 @@ func TestMultiSemaphoreCancellationRollback(t *testing.T) {
 		t.Fatal("failed acquisition leaked prefix or released foreign grant")
 	}
 }
+
+// Full allocations keep their actual debt across disable, resize and release,
+// independently of the compatibility API's capacity-clamped grants.
+func TestFullAllocationDebt(t *testing.T) {
+	s := New(0)
+	first, err := s.AcquireFullWithContext(t.Context(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.AcquireFullWithContext(t.Context(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetCapacity(4)
+	if s.Available() != 0 {
+		t.Fatal("unlimited allocation debt lost")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := s.AcquireFullWithContext(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("grant despite outstanding debt: %v", err)
+	}
+	first()
+	if s.Available() != 2 {
+		t.Fatal("wrong partial release")
+	}
+	second()
+	s.SetCapacity(1)
+	large, err := s.AcquireFullWithContext(t.Context(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetCapacity(4)
+	if s.Available() != 1 {
+		t.Fatal("oversized allocation debt lost")
+	}
+	large()
+	if s.Available() != 4 {
+		t.Fatal("allocation debt leaked")
+	}
+}
+
+func TestFullAllocationMultiCancellation(t *testing.T) {
+	a, b := New(0), New(1)
+	held, err := b.AcquireFullWithContext(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := (MultiSemaphore{a, nil, b}).AcquireFullWithContext(ctx, 3); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected acquisition result: %v", err)
+	}
+	a.SetCapacity(4)
+	if a.Available() != 4 || b.Available() != 0 {
+		t.Fatal("partial acquisition leaked debt or released another owner")
+	}
+	held()
+}

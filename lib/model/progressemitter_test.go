@@ -9,9 +9,11 @@ package model
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/protocol"
+	protocolmocks "github.com/syncthing/syncthing/lib/protocol/mocks"
 )
 
 var timeout = 100 * time.Millisecond
@@ -1048,5 +1051,239 @@ func TestProgressEmitterRegistrationCadence(t *testing.T) {
 			t.Error("idle emitter continued scheduling ticks")
 		default:
 		}
+	})
+}
+
+// Exercise production ClusterConfig, model lifecycle, progress emitter and
+// receiver over real BEP TCP connections. No data requests or real backup
+// files are needed: only the synthetic accepted-block state is registered.
+func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	w, firstFolder := newDefaultCfgWrapper(t)
+	otherFolder := newFolderConfig()
+	otherFolder.ID = "m3-other"
+	setFolder(t, w, otherFolder)
+	waiter, err := w.Modify(func(cfg *config.Configuration) {
+		cfg.Options.ProgressUpdateIntervalS = 1
+		cfg.Options.TempIndexMinBlocks = 0
+	})
+	must(t, err)
+	waiter.Wait()
+
+	peerCfg := w.RawCopy()
+	for i := range peerCfg.Folders {
+		// Each model must own its own independent test filesystem.
+		peerCfg.Folders[i].Path = newFolderConfig().Path
+	}
+	peerW := config.Wrap("", peerCfg, device1, events.NoopLogger)
+	go peerW.Serve(ctx)
+
+	receiver := setupModel(t, w)
+	defer cleanupModel(receiver)
+	sender := newModel(t, peerW, device1, nil)
+	sender.ServeBackground()
+	defer cleanupModel(sender)
+	<-sender.started
+	sender.ScanFolders()
+
+	type tcpPair struct {
+		socket net.Conn
+		local  protocol.Connection
+		remote protocol.Connection
+	}
+	var pairs []tcpPair
+	defer func() {
+		for _, p := range pairs {
+			_ = p.socket.Close()
+		}
+	}()
+	wait := func(what string, predicate func() bool) {
+		t.Helper()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for !predicate() {
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				t.Fatalf("timeout waiting for %s", what)
+			}
+		}
+	}
+	connect := func(id string) tcpPair {
+		t.Helper()
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		must(t, err)
+		defer listener.Close()
+		a, err := (&net.Dialer{}).DialContext(ctx, "tcp4", listener.Addr().String())
+		must(t, err)
+		t.Cleanup(func() { a.Close() })
+		b, err := listener.Accept()
+		must(t, err)
+		t.Cleanup(func() { b.Close() })
+		localInfo := new(protocolmocks.ConnectionInfo)
+		localInfo.ConnectionIDReturns(id + "-receiver")
+		remoteInfo := new(protocolmocks.ConnectionInfo)
+		remoteInfo.ConnectionIDReturns(id + "-sender")
+		p := tcpPair{
+			socket: a,
+			local:  protocol.NewConnection(device1, a, a, a, receiver, localInfo, protocol.CompressionNever, protocol.NewKeyGenerator()),
+			remote: protocol.NewConnection(myID, b, b, b, sender, remoteInfo, protocol.CompressionNever, protocol.NewKeyGenerator()),
+		}
+		pairs = append(pairs, p)
+		receiver.AddConnection(p.local, protocol.Hello{})
+		sender.AddConnection(p.remote, protocol.Hello{})
+		return p
+	}
+
+	primary := connect("primary")
+	wait("initial primary subscription", func() bool {
+		p := sender.progressEmitter
+		p.mut.Lock()
+		defer p.mut.Unlock()
+		return p.connections[myID] == primary.remote && len(p.foldersByConns[myID]) == 2
+	})
+	secondary := connect("secondary")
+	wait("secondary TCP connection started", func() bool {
+		return !secondary.local.Statistics().StartedAt.IsZero() && !secondary.remote.Statistics().StartedAt.IsZero()
+	})
+
+	receiver.mut.RLock()
+	incoming := receiver.deviceDownloads[device1]
+	receiver.mut.RUnlock()
+	if incoming == nil {
+		t.Fatal("missing incoming state")
+	}
+
+	const size = protocol.MinBlockSize
+	version := (protocol.Vector{}).Update(device1.Short())
+	file := protocol.FileInfo{
+		Name: "image", Size: 2*size + 17, RawBlockSize: size, Version: version,
+		Blocks: []protocol.BlockInfo{
+			{Size: size, Hash: []byte{1}},
+			{Offset: size, Size: size, Hash: []byte{2}},
+			{Offset: 2 * size, Size: 17, Hash: []byte{3}},
+		},
+	}
+	register := func(folder string, fi protocol.FileInfo) *sharedPullerState {
+		t.Helper()
+		state := newSharedPullerState(fi, nil, folder, "", fi.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+		state.startProducer()
+		if !state.acceptCopy(fi.Blocks[0], pullerNativeOther) || !state.acceptCopy(fi.Blocks[2], pullerNativeOther) {
+			t.Fatal(state.failed())
+		}
+		sender.progressEmitter.Register(state)
+		return state
+	}
+	a := register(firstFolder.ID, file)
+	defer sender.progressEmitter.Deregister(a)
+	b := register(otherFolder.ID, file)
+	defer sender.progressEmitter.Deregister(b)
+
+	hasExact := func(folder string, v protocol.Vector) bool {
+		return incoming.GetBlockCounts(folder)[file.Name] == 2 &&
+			incoming.Has(folder, file.Name, v, 0) &&
+			!incoming.Has(folder, file.Name, v, 1) &&
+			incoming.Has(folder, file.Name, v, 2)
+	}
+	wait("initial full progress", func() bool {
+		return hasExact(firstFolder.ID, version) && hasExact(otherFolder.ID, version)
+	})
+	comp, err := receiver.Completion(device1, firstFolder.ID)
+	must(t, err)
+	if !comp.NeedBytesEstimated || comp.Map()["needBytesEstimated"] != true {
+		t.Fatal("remote progress with a short tail must be marked estimated")
+	}
+	aggregate, err := receiver.Completion(device1, "")
+	must(t, err)
+	if !aggregate.NeedBytesEstimated {
+		t.Fatal("aggregate lost the estimate marker")
+	}
+	local, err := receiver.Completion(myID, firstFolder.ID)
+	must(t, err)
+	if local.NeedBytesEstimated {
+		t.Fatal("local completion must not be marked as remote estimate")
+	}
+
+	subscribed := func(folder string) bool {
+		p := sender.progressEmitter
+		p.mut.Lock()
+		defer p.mut.Unlock()
+		return slices.Contains(p.foldersByConns[myID], folder)
+	}
+	assertPrimary := func() {
+		t.Helper()
+		receiver.mut.RLock()
+		same := receiver.deviceDownloads[device1] == incoming && receiver.connections[primary.local.ConnectionID()] == primary.local
+		receiver.mut.RUnlock()
+		if !same || !hasExact(otherFolder.ID, version) {
+			t.Fatal("other folder or original connection was lost")
+		}
+	}
+	for _, mode := range []string{"pause", "unshare", "remove"} {
+		switch mode {
+		case "pause":
+			pauseFolder(t, w, firstFolder.ID, true)
+		case "unshare":
+			changed := firstFolder
+			changed.Devices = nil
+			setFolder(t, w, changed)
+		case "remove":
+			cfg := w.RawCopy()
+			cfg.Folders = slices.DeleteFunc(cfg.Folders, func(f config.FolderConfiguration) bool { return f.ID == firstFolder.ID })
+			replace(t, w, cfg)
+		}
+		wait(mode+" invalidation and ClusterConfig", func() bool {
+			return len(incoming.GetBlockCounts(firstFolder.ID)) == 0 && !subscribed(firstFolder.ID)
+		})
+		assertPrimary()
+		// A late message on the still-live primary must not recreate state.
+		late := &protocol.DownloadProgress{Folder: firstFolder.ID, Updates: []protocol.FileDownloadProgressUpdate{{
+			Name: file.Name, Version: version, UpdateType: protocol.FileDownloadProgressUpdateTypeAppend,
+			BlockSize: size, BlockIndexes: []int{1},
+		}}}
+		must(t, receiver.DownloadProgress(primary.local, late))
+		if len(incoming.GetBlockCounts(firstFolder.ID)) != 0 {
+			t.Fatalf("%s accepted stale progress", mode)
+		}
+		setFolder(t, w, firstFolder)
+		wait(mode+" full replay without reconnect", func() bool {
+			return subscribed(firstFolder.ID) && hasExact(firstFolder.ID, version)
+		})
+		assertPrimary()
+		t.Logf("%s: scoped invalidation and full replay PASS", mode)
+	}
+
+	// Change the version before promotion. Exact block positions and version
+	// must survive a real primary disconnect and replay on the second TCP link.
+	file.Version = version.Update(device1.Short())
+	next := register(firstFolder.ID, file)
+	defer sender.progressEmitter.Deregister(next)
+	wait("replacement version", func() bool {
+		return hasExact(firstFolder.ID, file.Version) && !incoming.Has(firstFolder.ID, file.Name, version, 0)
+	})
+	must(t, primary.socket.Close())
+	wait("secondary promoted and complete replay", func() bool {
+		receiver.mut.RLock()
+		handler, ok := receiver.getIndexHandlerRLocked(secondary.local)
+		same := receiver.deviceDownloads[device1] == incoming
+		receiver.mut.RUnlock()
+		p := sender.progressEmitter
+		p.mut.Lock()
+		promoted := p.connections[myID] == secondary.remote
+		p.mut.Unlock()
+		return ok && handler != nil && same && promoted &&
+			hasExact(firstFolder.ID, file.Version) && hasExact(otherFolder.ID, version)
+	})
+	if incoming.Has(firstFolder.ID, file.Name, version, 0) {
+		t.Fatal("promotion replayed a superseded version")
+	}
+	t.Log("TCP primary promotion: exact replay PASS")
+	must(t, secondary.socket.Close())
+	wait("TCP connections closed", func() bool {
+		receiver.mut.RLock()
+		defer receiver.mut.RUnlock()
+		return len(receiver.deviceConnIDs[device1]) == 0
 	})
 }

@@ -323,3 +323,57 @@ func TestTrashcanCleanMaxSize(t *testing.T) {
 		})
 	}
 }
+
+// A stale UI version selection must not archive or remove the current file.
+func TestAudit048MissingVersionPreservesCurrent(t *testing.T) {
+	for _, kind := range []string{"simple", "staggered", "trashcan"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := config.FolderConfiguration{
+				FilesystemType: config.FilesystemTypeBasic,
+				Path:           t.TempDir(),
+				Versioning: config.VersioningConfiguration{
+					Type:   kind,
+					FSType: config.FilesystemTypeBasic,
+					FSPath: t.TempDir(),
+					Params: map[string]string{"keep": "5"},
+				},
+			}
+			folder := cfg.Filesystem()
+			archive := fs.NewFilesystem(fs.FilesystemTypeBasic, cfg.Versioning.FSPath)
+			v, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const name = "image"
+			writeFile(t, folder, name, "archived")
+			if err := v.Archive(name); err != nil {
+				t.Fatal(err)
+			}
+			versions, err := v.GetVersions()
+			if err != nil || len(versions[name]) != 1 {
+				t.Fatalf("fixture version missing: %v %v", versions, err)
+			}
+			stamp := versions[name][0].VersionTime
+			entries, err := archive.DirNames(".")
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("fixture archive: %v %v", entries, err)
+			}
+			if err := archive.Remove(entries[0]); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, folder, name, "current")
+			if err := v.Restore(name, stamp); err == nil {
+				t.Error("048-4: stale version restore falsely reported success")
+			}
+			if _, err := folder.Lstat(name); err != nil {
+				t.Errorf("048-4: current file removed during failed restore: %v", err)
+			} else if got := readFile(t, folder, name); got != "current" {
+				t.Errorf("048-4: current file changed: %q", got)
+			}
+			entries, err = archive.DirNames(".")
+			if err != nil || len(entries) != 0 {
+				t.Errorf("048-4: failed restore changed archive: %v %v", entries, err)
+			}
+		})
+	}
+}

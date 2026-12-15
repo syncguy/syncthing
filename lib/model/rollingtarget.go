@@ -40,7 +40,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 				dispatchedBytes += int64(block.Size)
 			}
 		}
-		queueRollingLog(f.sl, "Rolling Adler-32 outcome", "file", s.file.Name, "attempt", s.attemptID,
+		queueRollingLog(f.sl, "Rolling Adler-32 outcome", "file", s.file.Name, "attempt", s.attemptID, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
 			"reason", reason, "targets", len(pending), "reservedPrefix", prefix, "searchTargets", searched,
 			"unmatched", len(remainder), "dispatched", sent, "discarded", len(remainder)-sent,
 			"remainderBytes", remainingBytes, "dispatchedBytes", dispatchedBytes, "discardedBytes", remainingBytes-dispatchedBytes,

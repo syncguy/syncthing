@@ -51,6 +51,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	if !s.hasCurFile || s.curFile.IsInvalid() || s.curFile.IsDeleted() || s.curFile.Type != protocol.FileInfoTypeFile {
 		sent := 0
 		for _, block := range pending {
+			s.recordRollingReason(block, traceInapplicable, false)
 			if !dispatchPull(ctx, s, block, pulls) {
 				break
 			}
@@ -99,6 +100,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			return false
 		}
 		reserved = ticket
+		s.recordRollingReason(pending[index], traceReserved, false)
 		return true
 	}
 	p.claim = func(deadline time.Time) bool {
@@ -143,6 +145,9 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			return rollingDiagnosticReason(err, "file_failed")
 		}
 		if err := f.revalidateRolling(ctx, s); err != nil {
+			for _, block := range pending[first:] {
+				s.recordRollingReason(block, traceInterrupted, true)
+			}
 			s.fail(err)
 			retireGrant()
 			outcome(failedReason(err), first, 0, pending[first:], 0)
@@ -195,6 +200,9 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		case rollingTaken:
 			return true
 		case rollingGone:
+			for _, block := range pending[p.next:] {
+				s.recordRollingReason(block, traceInterrupted, true)
+			}
 			s.fail(ctx.Err())
 			outcome(p.reason, p.next, 0, pending[p.next:], 0)
 			return false
@@ -204,6 +212,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			returnStart := time.Now()
 			sent := 0
 			for _, block := range pending[p.next:] {
+				s.recordRollingReason(block, rollingAdmissionTrace(p.reason), true)
 				if !dispatchPull(ctx, s, block, pulls) {
 					break
 				}

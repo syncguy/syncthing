@@ -40,6 +40,21 @@ type installIntent struct {
 	Transition   *installTypeTransition `json:",omitempty"`
 	PreparedID   string                 `json:",omitempty"`
 	Rename       *installCaseRename     `json:",omitempty"`
+	Preserved    *installPreservedBasis `json:",omitempty"`
+}
+
+// installPreservedBasis records the exact destination of a displaced old
+// regular file before archive/conflict handling changes the working path.
+// SourceID proves a same-volume move; the indexed SHA list also verifies
+// copies and detects substitution. A pre-existing archive is not proof.
+type installPreservedBasis struct {
+	Conflict   bool
+	Path       string
+	URI        string
+	Type       fs.FilesystemType
+	At         time.Time
+	SourceID   string
+	PreviousID string
 }
 
 // installCaseRename records both index generations and, when applicable,
@@ -205,6 +220,10 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		return f.recoverTypeTransition(ctx, key, intent)
 	}
 
+	if intent.Preserved != nil {
+		return f.recoverPreservedBasis(ctx, key, intent)
+	}
+
 	// The verified target must match both the strong blocks and the
 	// applicable metadata. Encrypted data has opaque tokens, not SHA-256;
 	// fail closed rather than try to hash it as plaintext.
@@ -242,6 +261,120 @@ func (f *folder) recoverInstallIntent(ctx context.Context, key string, intent in
 		}
 	}
 	return errors.New("installation state ambiguous; retained intent blocks scan and pull")
+}
+
+// Recover an interrupted ordinary archive/conflict replacement. Preserve
+// all objects on an uncertain path; never infer success from a filename.
+func (f *folder) recoverPreservedBasis(ctx context.Context, key string, intent installIntent) error {
+	p, basis, target := intent.Preserved, intent.Basis, intent.Target
+	if !intent.HasBasis || basis.IsDeleted() || basis.IsInvalid() || basis.Type != protocol.FileInfoTypeFile ||
+		len(basis.Encrypted) != 0 || len(target.Encrypted) != 0 || intent.PreparedID == "" ||
+		p.SourceID == "" || p.Path == "" || p.Path == target.Name && p.Conflict {
+		return errors.New("invalid preserved basis intent")
+	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(target.Name)); err != nil {
+		return err
+	}
+	// An intact original under its original identity means the destructive
+	// step was not performed or was already rolled back.
+	info, err := f.mtimefs.Lstat(target.Name)
+	if err == nil {
+		id, err := fs.InstallObjectIdentity(f.mtimefs, target.Name, info)
+		if err != nil {
+			return err
+		}
+		if id == p.SourceID {
+			matches, err := f.matchesInstallFile(ctx, basis)
+			if err != nil {
+				return err
+			}
+			if !matches {
+				return errors.New("preserved basis rollback contents changed")
+			}
+			return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
+		}
+		if id != intent.PreparedID {
+			return errors.New("preserved basis recovery: unrelated destination retained")
+		}
+	} else if !fs.IsNotExist(err) {
+		return err
+	}
+	archiveFS := f.mtimefs
+	if p.Conflict {
+		if p.URI != archiveFS.URI() || p.Type != archiveFS.Type() ||
+			filepath.Dir(p.Path) != filepath.Dir(target.Name) || !isConflict(p.Path) {
+			return errors.New("conflict preservation location changed")
+		}
+	} else {
+		if f.versioner == nil {
+			return errors.New("versioner missing during preserved basis recovery")
+		}
+		var path string
+		var err error
+		archiveFS, path, err = versioner.ReplacementArchiveLocation(f.versioner, basis.Name, p.At)
+		if err != nil {
+			return err
+		}
+		if path != p.Path || archiveFS.URI() != p.URI || archiveFS.Type() != p.Type {
+			return errors.New("preserved archive location changed")
+		}
+	}
+	if err := osutil.TraversesSymlink(archiveFS, filepath.Dir(p.Path)); err != nil {
+		return err
+	}
+	archiveInfo, err := verifyCaseRenameContent(ctx, f.ID, archiveFS, p.Path, basis)
+	if err != nil {
+		return fmt.Errorf("preserved old file unconfirmed: %w", err)
+	}
+	archiveID, err := fs.InstallObjectIdentity(archiveFS, p.Path, archiveInfo)
+	if err != nil {
+		return err
+	}
+	if p.Conflict && archiveID != p.SourceID || p.PreviousID != "" && archiveID == p.PreviousID && archiveID != p.SourceID {
+		return errors.New("preserved old object identity unconfirmed")
+	}
+	if info == nil {
+		// The old file is proven preserved and the original name absent.
+		// Verify the prepared target again before completing this move.
+		if err := f.checkInstallObject(intent.Temp, intent.PreparedID); err != nil {
+			return err
+		}
+		prepared, err := verifyCaseRenameContent(ctx, f.ID, f.mtimefs, intent.Temp, target)
+		if err != nil {
+			return err
+		}
+		if err := f.checkInstallObject(intent.Temp, intent.PreparedID); err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(f.mtimefs, intent.Temp, prepared); err != nil {
+			return err
+		}
+		if err := checkTempSnapshot(archiveFS, p.Path, archiveInfo); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		receiver := &sendReceiveFolder{folder: f}
+		if err := receiver.renameForInstallation(intent.Temp, target.Name, nil); err != nil {
+			return err
+		}
+	}
+	matches, err := f.matchesInstalledTarget(ctx, intent)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return errors.New("preserved basis recovery: installed target unconfirmed")
+	}
+	committed, err := f.updateLocalsFromPullingResult([]protocol.FileInfo{target})
+	if !committed || err != nil {
+		return err
+	}
+	if p.Conflict {
+		f.ScheduleScan()
+	}
+	return f.completeInstallRecovery(key, intent, "recovered_committed")
 }
 
 // Recovery must see the exact spelling, not merely the same path on a

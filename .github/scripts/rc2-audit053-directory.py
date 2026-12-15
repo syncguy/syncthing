@@ -15,6 +15,11 @@ d3 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(d3)
 lab = d3.lab
 
+diag_spec = importlib.util.spec_from_file_location(
+    "diagnostics", Path(__file__).with_name("rc2-audit053-diagnostics.py"))
+diagnostics = importlib.util.module_from_spec(diag_spec)
+diag_spec.loader.exec_module(diagnostics)
+
 
 def run(root, binary, report):
     nodes = []
@@ -43,6 +48,9 @@ def run(root, binary, report):
         (dst.data / "P/secret").write_bytes(control)
         dst.api(f"db/scan?folder={lab.FOLDER}", "POST")
         mark = dst.mark()
+        events_endpoint = "events?events=ItemIndexResult&timeout=1"
+        prior_events = dst.api(events_endpoint + "&since=0")
+        since = max((event["id"] for event in prior_events), default=0)
         shutil.rmtree(src.data / "P")
         (src.data / "P").write_bytes(payload)
         (src.data / "Q").write_bytes(lab.NEW)
@@ -68,6 +76,44 @@ def run(root, binary, report):
         lab.check(actual_shifted > 0, "configured ON without a real Finder match")
         report["activeFinderShifted"] = actual_shifted
         report["ignoredPreflight"] = "PASS"
+
+        def trace_records():
+            rows = []
+            for line in dst.since(mark).splitlines():
+                if "Rolling Adler-32 positions" not in line or "file=Q " not in line:
+                    continue
+                row = {"folder": lab.FOLDER, "item": "Q"}
+                for field in ("attemptID", "attemptEpoch", "traceStatus", "traceV1",
+                              "blocks", "blockSize", "size"):
+                    match = re.search(r"\b" + field + r'=("[^"]*"|\S+)', line)
+                    if not match:
+                        continue
+                    value = match.group(1).strip('"')
+                    row[field] = int(value) if field in ("attemptID", "blocks", "blockSize", "size") else value
+                rows.append(row)
+            return rows
+
+        traces = lab.wait("position trace for Q", trace_records)
+        events = dst.api(events_endpoint + f"&since={since}")
+        receipts = [event["data"] for event in events
+                    if event.get("type") == "ItemIndexResult" and event["data"].get("item") == "Q"]
+        confirmed = [x for x in receipts if x.get("indexStatus") == "committed"]
+        lab.check(len(confirmed) == 1, f"missing or duplicate Q receipt: {receipts}")
+        width = confirmed[0]["sourcesV1"]["finderShifted"]["bytes"] // confirmed[0]["sourcesV1"]["finderShifted"]["blocks"]
+        legacy = []
+        for i in range(len(lab.NEW) // width):
+            block = lab.NEW[i * width:(i + 1) * width]
+            offset = lab.OLD.find(block)
+            if offset >= 0 and offset != i * width:
+                legacy.append(i)
+        lab.check(len(legacy) == 15, f"independent synthetic oracle changed: {legacy}")
+        attribution = diagnostics.classify(traces, receipts, diagnostics.key(confirmed[0]), legacy)
+        lab.check(attribution["status"] == "PASS", f"incomplete attribution: {attribution}")
+        lab.check(attribution["categories"].get("confirmed_finder", 0) == actual_shifted,
+                  "Finder log and correlated trace disagree")
+        lab.check(diagnostics.classify([], receipts, diagnostics.key(confirmed[0]), legacy)["status"] == "UNKNOWN",
+                  "missing trace was interpreted as zero")
+        report["attribution"] = attribution
 
         # Remove only the intentionally created ignored fixture, not a
         # product file; the ordinary retry must now finish the transition.

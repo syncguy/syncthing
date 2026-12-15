@@ -178,7 +178,8 @@ func TestAudit053DirectoryPreparationFailure(t *testing.T) {
 	}
 	target := get(child)
 	target.Name = parent
-	target.Version = get(parent).Version.Copy().Update(device1.Short())
+	parentBasis := get(parent)
+	target.Version = parentBasis.Version.Copy().Update(device1.Short())
 	target.Sequence = 4
 	if !f.WeakHashEnabled(target.Size) {
 		t.Fatal("fixture below configured threshold")
@@ -211,7 +212,8 @@ func TestAudit053DirectoryPreparationFailure(t *testing.T) {
 	}
 	for _, name := range []string{child, second} {
 		must(t, equalContents(f.mtimefs, name, modified))
-		if get(name).IsDeleted() {
+		local := get(name)
+		if local.IsDeleted() {
 			t.Fatal("unprepared replacement deleted a descendant index")
 		}
 	}

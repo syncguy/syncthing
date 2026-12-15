@@ -210,6 +210,21 @@ func (w *lockedWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
 	return w.fd.WriteAt(p, off)
 }
 
+// writeBeforeDeadline acquires the writer lock before checking the optional
+// search context. Once admitted, a write is never interrupted by its deadline.
+// The caller distinguishes an unstarted optional write from a failed write.
+func (w *lockedWriterAt) writeBeforeDeadline(ctx context.Context, p []byte, off int64) (started bool, err error) {
+	w.mut.RLock()
+	defer w.mut.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return false, context.DeadlineExceeded
+	}
+	return true, writeExactAt(w.fd, p, off)
+}
+
 // SyncClose ensures that no more writes are happening before going ahead and
 // syncing and closing the fd, thus needs to acquire a write-lock.
 func (w *lockedWriterAt) SyncClose(fsync bool) error {

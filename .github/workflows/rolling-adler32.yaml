@@ -125,6 +125,11 @@ jobs:
       - name: Test protocol, scanner, SQLite, model and configuration
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore
+      - name: Inventory semaphore call sites
+        shell: bash
+        run: |
+          set -o pipefail
+          git grep -nE 'semaphore\.|\.(Take|Give|TakeWithContext|AcquireWithContext|AcquireFullWithContext|SetCapacity)\(' -- '*.go' ':!vendor/**' ':!**/*_test.go' ':!lib/semaphore/**'
       - name: Check concurrent puller state
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash

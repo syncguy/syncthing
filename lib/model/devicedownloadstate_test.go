@@ -9,6 +9,7 @@ package model
 import (
 	"testing"
 
+	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -129,5 +130,85 @@ func TestDeviceDownloadStateReplayAndReset(t *testing.T) {
 	appendBlocks(2)
 	if s.Has("folder", "target", v, 0) || !s.Has("folder", "target", v, 2) || s.BytesDownloaded("folder") != protocol.MinBlockSize {
 		t.Fatal("previous generation survived reset")
+	}
+}
+
+// A folder's incoming temporary availability must not survive a local
+// pause, unshare or removal, nor should clearing it affect another folder.
+func TestDeviceDownloadStateFolderLifecycle(t *testing.T) {
+	for _, mode := range []string{"pause", "unshare", "remove"} {
+		t.Run(mode, func(t *testing.T) {
+			w, fcfg := newDefaultCfgWrapper(t)
+			other := newFolderConfig()
+			other.ID = "other"
+			setFolder(t, w, other)
+			m, conn := setupModelWithConnectionFromWrapper(t, w)
+			defer cleanupModel(m)
+			must(t, m.ClusterConfig(conn, &protocol.ClusterConfig{
+				Folders: []protocol.Folder{
+					{ID: fcfg.ID, Devices: []protocol.Device{{ID: myID}, {ID: device1}}},
+					{ID: other.ID, Devices: []protocol.Device{{ID: myID}, {ID: device1}}},
+				},
+			}))
+			m.mut.RLock()
+			state := m.deviceDownloads[device1]
+			m.mut.RUnlock()
+			v := (protocol.Vector{}).Update(device1.Short())
+			send := func(folder string, indexes ...int) {
+				t.Helper()
+				must(t, m.DownloadProgress(conn, &protocol.DownloadProgress{
+					Folder: folder,
+					Updates: []protocol.FileDownloadProgressUpdate{{
+						Name: "image", Version: v, UpdateType: protocol.FileDownloadProgressUpdateTypeAppend,
+						BlockSize: protocol.MinBlockSize, BlockIndexes: indexes,
+					}},
+				}))
+			}
+			send(fcfg.ID, 0, 2)
+			send(other.ID, 1, 3)
+			if !state.Has(fcfg.ID, "image", v, 2) || !state.Has(other.ID, "image", v, 3) {
+				t.Fatal("fixture did not accept incoming progress")
+			}
+			switch mode {
+			case "pause":
+				pauseFolder(t, w, fcfg.ID, true)
+			case "unshare":
+				unshared := fcfg
+				unshared.Devices = nil
+				setFolder(t, w, unshared)
+			case "remove":
+				waiter, err := w.Modify(func(cfg *config.Configuration) {
+					for i := range cfg.Folders {
+						if cfg.Folders[i].ID == fcfg.ID {
+							cfg.Folders = append(cfg.Folders[:i], cfg.Folders[i+1:]...)
+							break
+						}
+					}
+				})
+				must(t, err)
+				waiter.Wait()
+			}
+			if state.Has(fcfg.ID, "image", v, 0) || state.BytesDownloaded(fcfg.ID) != 0 {
+				t.Error("obsolete folder progress survived configuration change")
+			}
+			send(fcfg.ID, 5)
+			if state.Has(fcfg.ID, "image", v, 5) || state.BytesDownloaded(fcfg.ID) != 0 {
+				t.Error("inactive folder retained incoming progress")
+			}
+			if !state.Has(other.ID, "image", v, 1) || !state.Has(other.ID, "image", v, 3) ||
+				state.BytesDownloaded(other.ID) != 2*protocol.MinBlockSize {
+				t.Fatal("unaffected folder lost progress")
+			}
+			if mode == "pause" {
+				pauseFolder(t, w, fcfg.ID, false)
+			} else {
+				setFolder(t, w, fcfg)
+			}
+			send(fcfg.ID, 6)
+			if !state.Has(fcfg.ID, "image", v, 6) || state.Has(fcfg.ID, "image", v, 0) ||
+				state.BytesDownloaded(fcfg.ID) != protocol.MinBlockSize {
+				t.Error("reactivated folder did not start a fresh progress generation")
+			}
+		})
 	}
 }

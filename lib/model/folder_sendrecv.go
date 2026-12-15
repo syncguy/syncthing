@@ -1528,6 +1528,9 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 
 	s.checkTempObject = true
 	s.tempInitial = tempInfo
+	if verifyGeneration {
+		s.enableRollingTrace()
+	}
 	if collectWeak && hasMissingWeakHashes(file.Blocks) {
 		s.collectWeak = true
 		s.weakHashes = make([]uint32, len(file.Blocks))
@@ -1849,6 +1852,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				continue
 			}
 
+			state.recordRollingReason(block, traceInapplicable, false)
 			if !dispatchPull(ctx, state.sharedPullerState, block, pullChan) {
 				break blocks
 			}
@@ -2656,6 +2660,17 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 	for state := range in {
 		if closed, err := state.finalClose(); closed {
 			f.sl.DebugContext(ctx, "Closing temp file", slogutil.FilePath(state.file.Name))
+			if state.verifyGeneration {
+				trace := state.rollingTraceSnapshot()
+				status := "complete"
+				if trace == "" {
+					status = "UNKNOWN"
+				}
+				queueRollingLog(f.sl, "Rolling Adler-32 positions", "file", state.file.Name,
+					"attemptID", state.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
+					"traceStatus", status, "traceV1", trace, "blocks", len(state.file.Blocks),
+					"blockSize", state.file.BlockSize(), "size", state.file.Size)
+			}
 
 			f.queue.Done(state.file.Name)
 			// A committed file must no longer contribute completed temporary

@@ -127,7 +127,7 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 			limiter := m.connRequestLimiters[device1]
 			m.mut.RUnlock()
 			global := m.globalRequestLimiter
-			global.SetCapacity(8192)
+			globalCapacity := global.Available()
 			request := func(c protocol.Connection, size int) protocol.RequestResponse {
 				t.Helper()
 				hash := sha256.Sum256(payload[:size])
@@ -153,13 +153,13 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 			case "two-connections":
 				first := request(conn, 768)
 				second := request(other, 768)
-				assert(512, 6656)
+				assert(512, globalCapacity-1536)
 				m.Closed(conn, protocol.ErrTimeout)
 				m.Closed(other, protocol.ErrTimeout)
 				reconnected := newFakeConnection(device1, m)
 				m.AddConnection(reconnected, protocol.Hello{})
 				third := request(reconnected, 512)
-				assert(0, 6144)
+				assert(0, globalCapacity-2048)
 				first.Close()
 				second.Close()
 				third.Close()
@@ -168,10 +168,11 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 				first := request(conn, 768)
 				second := request(other, 768)
 				change(2)
-				assert(512, 6656)
+				assert(512, globalCapacity-1536)
 				first.Close()
 				second.Close()
 			case "disabled-global":
+				globalCapacity = 8192
 				global.SetCapacity(0)
 				first := request(conn, 768)
 				second := request(other, 768)
@@ -183,9 +184,10 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 				change(1)
 				first := request(conn, 3072)
 				change(4)
-				assert(1024, 5120)
+				assert(1024, globalCapacity-3072)
 				first.Close()
 			case "oversized-global":
+				globalCapacity = 8192
 				change(4)
 				global.SetCapacity(1024)
 				first := request(other, 3072)
@@ -195,14 +197,14 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			release, err := (semaphore.MultiSemaphore{limiter, global}).AcquireWithContext(ctx, 8192)
+			release, err := (semaphore.MultiSemaphore{limiter, global}).AcquireWithContext(ctx, globalCapacity)
 			must(t, err)
 			release()
 			wantDevice := 2048
 			if mode == "oversized-device" || mode == "oversized-global" {
 				wantDevice = 4096
 			}
-			assert(wantDevice, 8192)
+			assert(wantDevice, globalCapacity)
 		})
 	}
 }

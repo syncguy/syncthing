@@ -353,8 +353,18 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 		t.Fatal("selected process exit boundary was not reached")
 	}
 
-	for _, at := range []string{"archive-before-install", "conflict-before-install"} {
-		t.Run(at, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   string
+		bad  string
+	}{
+		{"archive-before-install", "archive-before-install", ""},
+		{"conflict-before-install", "conflict-before-install", ""},
+		{"archive-missing", "archive-before-install", "missing"},
+		{"archive-replaced", "archive-before-install", "replaced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := tc.at
 			root := t.TempDir()
 			exe, err := os.Executable()
 			must(t, err)
@@ -410,6 +420,59 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			if !retainedOld() {
 				t.Fatal("fixture missing preserved old bytes")
 			}
+			if tc.bad != "" {
+				var archive string
+				must(t, filepath.WalkDir(filepath.Join(root, "files", ".stversions"), func(path string, entry os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if !entry.IsDir() {
+						archive = path
+					}
+					return nil
+				}))
+				if archive == "" {
+					t.Fatal("no archive to invalidate")
+				}
+				// Preserve the original outside the versioner path.
+				must(t, os.Rename(archive, filepath.Join(root, "retained-old")))
+				if tc.bad == "replaced" {
+					must(t, os.WriteFile(archive, []byte("bad!"), 0o600))
+				}
+				before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				for i := 0; i < 2; i++ {
+					if err := f.reconcileBeforeMutation(t.Context()); err == nil {
+						t.Fatal("unconfirmed archive accepted")
+					}
+				}
+				must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
+				if _, err := f.mtimefs.Lstat("image"); !fs.IsNotExist(err) {
+					t.Fatalf("unexpected installed file: %v", err)
+				}
+				pending, err := f.hasInstallIntents()
+				must(t, err)
+				after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				if !pending || after != before {
+					t.Fatal("ambiguous archive changed intent or sequence")
+				}
+				data, err := os.ReadFile(filepath.Join(root, "retained-old"))
+				must(t, err)
+				if string(data) != "old!" {
+					t.Fatal("retained basis changed")
+				}
+				if tc.bad == "replaced" {
+					data, err = os.ReadFile(archive)
+					must(t, err)
+					if string(data) != "bad!" {
+						t.Fatal("substituted archive changed")
+					}
+				}
+				return
+			}
+			beforeRecovery, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
 			if err := f.reconcileBeforeMutation(t.Context()); err != nil {
 				t.Fatalf("048-3: recovery could not resolve intact preserved basis and prepared target: %v", err)
 			}
@@ -441,9 +504,45 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			must(t, f.reconcileBeforeMutation(t.Context()))
 			after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
 			must(t, err)
-			if after != before {
-				t.Fatal("048-3: recovery not idempotent")
+			if after != before || before != beforeRecovery+1 {
+				t.Fatal("048-3: recovery did not commit exactly once")
 			}
+
+			// Process independent Q through the real puller, with a
+			// controlled BEP response rather than a second TCP process.
+			q := local
+			q.Name = "Q"
+			q.Version = protocol.Vector{}.Update(device1.Short())
+			q.Sequence = 1
+			qData := []byte("next")
+			qHash := sha256.Sum256(qData)
+			q.Blocks = []protocol.BlockInfo{{Size: len(qData), Hash: qHash[:]}}
+			q.BlocksHash = protocol.BlocksHash(q.Blocks)
+			conn := addFakeConn(&testModel{model: f.model, t: t}, device1, f.ID)
+			conn.RequestCalls(func(context.Context, *protocol.Request) ([]byte, error) {
+				return qData, nil
+			})
+			must(t, f.model.Index(conn, &protocol.Index{Folder: f.ID, Files: []protocol.FileInfo{q}}))
+			scans := make(chan string, 32)
+			_, err = f.pullerIteration(t.Context(), scans)
+			must(t, err)
+			must(t, equalContents(f.mtimefs, "Q", qData))
+			qLocal, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, "Q")
+			must(t, err)
+			if !ok || !sameInstallGeneration(qLocal, q) || conn.RequestCallCount() == 0 {
+				t.Fatal("048-3: independent Q did not advance")
+			}
+			image, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, "image")
+			must(t, err)
+			if !ok || image.Sequence != local.Sequence {
+				t.Fatal("048-3: duplicate commit of recovered image")
+			}
+			pending, err = f.hasInstallIntents()
+			must(t, err)
+			if pending {
+				t.Fatal("048-3: pending intent after Q")
+			}
+			t.Log("AUDIT052 independent Q advanced, recovered image committed once")
 		})
 	}
 }

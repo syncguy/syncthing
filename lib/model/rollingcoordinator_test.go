@@ -149,7 +149,11 @@ func TestRollingCoordinatorTimeout(t *testing.T) {
 	assertRollingMode(t, c, p, rollingDirect)
 	c.mu.Lock()
 	reason := p.reason
+	wait, drain := p.decisionAt.Sub(p.publishedAt), p.drainTime
 	c.mu.Unlock()
+	if wait != rollingDrainTimeout || drain != rollingDrainTimeout {
+		t.Fatalf("wrong admission timing: wait=%v drain=%v", wait, drain)
+	}
 	if reason != "drain_timeout" {
 		t.Fatalf("reason=%q", reason)
 	}

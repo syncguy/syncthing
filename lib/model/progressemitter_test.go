@@ -976,7 +976,7 @@ func TestProgressEmitterFolderResubscribe(t *testing.T) {
 					t.Error("subscription change disturbed second peer")
 				}
 				if update.folder != "F" {
-					continue
+					t.Fatalf("uncertain F batch disturbed unrelated folder %s", update.folder)
 				}
 				for _, msg := range update.updates {
 					if !msg.Version.Equal(version) {
@@ -1191,19 +1191,21 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 			{Offset: 2 * size, Size: 17, Hash: []byte{3}},
 		},
 	}
-	register := func(folder string, fi protocol.FileInfo) *sharedPullerState {
+	register := func(folder string, fi protocol.FileInfo, positions ...int) *sharedPullerState {
 		t.Helper()
 		state := newSharedPullerState(fi, nil, folder, "", fi.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
 		state.startProducer()
-		if !state.acceptCopy(fi.Blocks[0], pullerNativeOther) || !state.acceptCopy(fi.Blocks[2], pullerNativeOther) {
-			t.Fatal(state.failed())
+		for _, position := range positions {
+			if !state.acceptCopy(fi.Blocks[position], pullerNativeOther) {
+				t.Fatal(state.failed())
+			}
 		}
 		sender.progressEmitter.Register(state)
 		return state
 	}
-	a := register(firstFolder.ID, file)
-	defer sender.progressEmitter.Deregister(a)
-	b := register(otherFolder.ID, file)
+	a := register(firstFolder.ID, file, 0, 2)
+	defer func() { sender.progressEmitter.Deregister(a) }()
+	b := register(otherFolder.ID, file, 0, 2)
 	defer sender.progressEmitter.Deregister(b)
 
 	hasExact := func(folder string, v protocol.Vector) bool {
@@ -1272,7 +1274,39 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 		if len(incoming.GetBlockCounts(firstFolder.ID)) != 0 {
 			t.Fatalf("%s accepted stale progress", mode)
 		}
-		setFolder(t, w, firstFolder)
+		if mode == "pause" {
+			// The old attempt ended while the receiver was paused. The
+			// receiver must not retain its old positions, even when the
+			// next attempt has the very same version.
+			sender.progressEmitter.Deregister(a)
+			setFolder(t, w, firstFolder)
+			wait("empty attempt after resume", func() bool {
+				p := sender.progressEmitter
+				p.mut.Lock()
+				defer p.mut.Unlock()
+				_, pending := p.lastUI[progressKey{firstFolder.ID, file.Name}]
+				return !pending && p.sendCancel == nil && slices.Contains(p.foldersByConns[myID], firstFolder.ID) && len(incoming.GetBlockCounts(firstFolder.ID)) == 0
+			})
+			assertPrimary()
+			a = register(firstFolder.ID, file, 2)
+			wait("short tail is the only available position", func() bool {
+				return incoming.GetBlockCounts(firstFolder.ID)[file.Name] == 1 &&
+					!incoming.Has(firstFolder.ID, file.Name, version, 0) &&
+					!incoming.Has(firstFolder.ID, file.Name, version, 1) &&
+					incoming.Has(firstFolder.ID, file.Name, version, 2)
+			})
+			comp, err := receiver.Completion(device1, firstFolder.ID)
+			must(t, err)
+			if !comp.NeedBytesEstimated || incoming.BytesDownloaded(firstFolder.ID) != size {
+				t.Fatal("a 17-byte remote tail is a nominal-block estimate, not exact bytes")
+			}
+			assertPrimary()
+			sender.progressEmitter.Deregister(a)
+			a = register(firstFolder.ID, file, 0, 2)
+			t.Log("pause: empty attempt and isolated short-tail replay PASS")
+		} else {
+			setFolder(t, w, firstFolder)
+		}
 		wait(mode+" full replay without reconnect", func() bool {
 			return subscribed(firstFolder.ID) && hasExact(firstFolder.ID, version)
 		})
@@ -1283,7 +1317,7 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 	// Change the version before promotion. Exact block positions and version
 	// must survive a real primary disconnect and replay on the second TCP link.
 	file.Version = version.Copy().Update(device1.Short())
-	next := register(firstFolder.ID, file)
+	next := register(firstFolder.ID, file, 0, 2)
 	defer sender.progressEmitter.Deregister(next)
 	wait("replacement version", func() bool {
 		return hasExact(firstFolder.ID, file.Version) && !incoming.Has(firstFolder.ID, file.Name, version, 0)

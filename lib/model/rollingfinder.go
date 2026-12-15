@@ -148,7 +148,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		if partialTarget {
 			partial = 1
 		}
-		queueRollingLog(f.sl, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", state.attemptID,
+		queueRollingLog(f.sl, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", state.attemptID, "attemptID", state.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
 			"reason", reason, "phase", phase, "error", stopErr, "pending", len(blocks),
 			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
 			"processed", processed, "unmatched", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
@@ -275,7 +275,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		now:  time.Now,
 		last: time.Now(),
 		emit: func(bytes, delta int64, elapsed time.Duration) {
-			queueRollingLog(f.sl, "Rolling Adler-32 progress", "file", state.file.Name, "attempt", state.attemptID,
+			queueRollingLog(f.sl, "Rolling Adler-32 progress", "file", state.file.Name, "attempt", state.attemptID, "attemptID", state.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
 				"phase", phase, "readBytes", bytes, "bytesPerSecond", float64(delta)/elapsed.Seconds(),
 				"matched", matched, "pending", len(blocks)-processed, "elapsedMs", time.Since(start).Milliseconds())
 		},

@@ -1928,7 +1928,6 @@ func (m *model) Closed(conn protocol.Connection, err error) {
 		delete(m.promotedConnID, deviceID)
 		delete(m.progressFolders, deviceID)
 		delete(m.progressReadyConnID, deviceID)
-		delete(m.connRequestLimiters, deviceID)
 		delete(m.helloMessages, deviceID)
 		delete(m.remoteFolderStates, deviceID)
 		delete(m.deviceDownloads, deviceID)
@@ -3078,10 +3077,16 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 			sr := stats.NewDeviceStatisticsReference(db.NewTyped(m.sdb, "devicestats/"+deviceID.String()))
 			m.mut.Lock()
 			m.deviceStatRefs[deviceID] = sr
+			m.setConnRequestLimitersLocked(toCfg)
 			m.mut.Unlock()
 			continue
 		}
 		delete(fromDevices, deviceID)
+		if toCfg.MaxRequestKiB != fromCfg.MaxRequestKiB {
+			m.mut.Lock()
+			m.setConnRequestLimitersLocked(toCfg)
+			m.mut.Unlock()
+		}
 		if fromCfg.Paused == toCfg.Paused {
 			continue
 		}
@@ -3100,11 +3105,6 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 			m.evLogger.Log(events.DeviceResumed, map[string]string{"device": deviceID.String()})
 		}
 
-		if toCfg.MaxRequestKiB != fromCfg.MaxRequestKiB {
-			m.mut.Lock()
-			m.setConnRequestLimitersLocked(toCfg)
-			m.mut.Unlock()
-		}
 	}
 
 	// Clean up after removed devices
@@ -3112,6 +3112,7 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 	m.mut.Lock()
 	for deviceID := range fromDevices {
 		delete(m.deviceStatRefs, deviceID)
+		delete(m.connRequestLimiters, deviceID)
 		removedDevices = append(removedDevices, deviceID)
 		delete(clusterConfigDevices, deviceID)
 	}
@@ -3156,13 +3157,20 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 }
 
 func (m *model) setConnRequestLimitersLocked(cfg config.DeviceConfiguration) {
-	// Touches connRequestLimiters which is protected by the mutex.
-	// 0: default, <0: no limiting
+	// The limiter belongs to the configured device, not a connection.
+	// Preserve outstanding grants across reconnects and capacity changes.
+	// 0: default, <0: no limiting.
+	capacity := 0
 	switch {
 	case cfg.MaxRequestKiB > 0:
-		m.connRequestLimiters[cfg.DeviceID] = semaphore.New(1024 * cfg.MaxRequestKiB)
+		capacity = 1024 * cfg.MaxRequestKiB
 	case cfg.MaxRequestKiB == 0:
-		m.connRequestLimiters[cfg.DeviceID] = semaphore.New(1024 * defaultPullerPendingKiB)
+		capacity = 1024 * defaultPullerPendingKiB
+	}
+	if limiter := m.connRequestLimiters[cfg.DeviceID]; limiter != nil {
+		limiter.SetCapacity(capacity)
+	} else {
+		m.connRequestLimiters[cfg.DeviceID] = semaphore.New(capacity)
 	}
 }
 

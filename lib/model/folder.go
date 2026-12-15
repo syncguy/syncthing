@@ -1550,7 +1550,10 @@ func (f *folder) reconcileBeforeMutation(ctx context.Context) error {
 	if err := f.retryIndexNotification(); err != nil {
 		return err
 	}
-	return f.recoverInstallIntents(ctx)
+	if err := f.recoverInstallIntents(ctx); err != nil {
+		return err
+	}
+	return f.reconcileRenameGuards()
 }
 
 func (f *folder) handleForcedRescans(ctx context.Context) error {

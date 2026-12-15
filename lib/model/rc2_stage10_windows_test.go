@@ -155,14 +155,6 @@ func TestRC2Stage10WindowsProcessRecovery(t *testing.T) {
 		f.mtimefs = &stage10CrashFS{Filesystem: f.mtimefs, at: at}
 		jobs := make(chan dbUpdateJob, 1)
 		scans := make(chan string, 8)
-		if at == "cross-volume-live-failure" {
-			fault := errors.New("injected live installation failure")
-			f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: temp, to: name, fault: fault}
-			if err := f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo); !errors.Is(err, fault) {
-				t.Fatalf("expected live installation failure: %v", err)
-			}
-			stage10ExitAt(at)
-		}
 		must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo))
 		close(jobs)
 		_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
@@ -359,6 +351,14 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 		f.mtimefs = &stage10CrashFS{Filesystem: f.mtimefs, at: at}
 		jobs := make(chan dbUpdateJob, 1)
 		scans := make(chan string, 8)
+		if at == "cross-volume-live-failure" {
+			fault := errors.New("injected live installation failure")
+			f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: temp, to: name, fault: fault}
+			if err := f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo); !errors.Is(err, fault) {
+				t.Fatalf("expected live installation failure: %v", err)
+			}
+			stage10ExitAt(at)
+		}
 		must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo))
 		close(jobs)
 		_, err = f.dbUpdaterRoutine(jobs, scans, func() {})

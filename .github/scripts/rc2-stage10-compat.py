@@ -19,7 +19,9 @@ def run_pair(root, versions, mode, binaries, report):
     try:
         for i, version in enumerate(versions):
             kind = "orig" if version == "O" else "mod"
-            nodes.append(lab.Node(root, i, kind, binaries[version]))
+            node = lab.Node(root, i, kind, binaries[version])
+            node.require_rolling_metrics = version == "R"
+            nodes.append(node)
         for node in nodes:
             node.configure(nodes, mode)
             if not mode:
@@ -43,7 +45,9 @@ def run_pair(root, versions, mode, binaries, report):
                 if version == "O":
                     lab.check(vector["nonzero"] == 0, "O retained unexpected weak field")
             if not mode:
-                lab.check(phase["nodes"][1]["finderReadBytes"] == 0, "R OFF performed Finder read")
+                if versions[1] == "R":
+                    lab.check(phase["nodes"][1]["offEvidence"]["status"] == "PASS", "R OFF counter evidence missing")
+                lab.check(phase["nodes"][1]["finderReadBytes"] == 0, "OFF log reported Finder read")
                 lab.check(phase["nodes"][1]["requests"] == len(phase["nodes"][1]["local"]["sizes"]),
                           "OFF must use normal pull on deliberately shifted fixture")
         for node in reversed(nodes):

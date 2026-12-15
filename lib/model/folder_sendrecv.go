@@ -1342,7 +1342,7 @@ func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target 
 		bytes:  target.Size, outcomes: make(map[string]string, 2), journalKey: journalKey, finishArchive: finishSource,
 	}
 	receipt := &fileIndexReceipt{attemptID: attemptID, rename: pair}
-	if err = f.performFinishWithReceipt(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
+	if err = f.performFinishSourceLocked(target, curTarget, ok, tempName, dbUpdateChan, scanChan, receipt, nil, verified); err != nil {
 		if !receipt.installed.IsZero() {
 			indexStatus = "pending"
 			// The target job was submitted before deferred replacement
@@ -2273,10 +2273,14 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 	return f.performFinishWithReceipt(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, nil, nil)
 }
 
-func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) (retErr error) {
-	if receipt == nil || receipt.rename == nil {
-		defer f.lockSourceMutation()()
-	}
+func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) error {
+	defer f.lockSourceMutation()()
+	return f.performFinishSourceLocked(file, curFile, hasCurFile, tempName, dbUpdateChan, scanChan, receipt, beforeInstall, tempInfo...)
+}
+
+// performFinishSourceLocked requires the caller to hold the source mutation
+// gate. Rename and recovery already hold it across the entire transaction.
+func (f *sendReceiveFolder) performFinishSourceLocked(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) (retErr error) {
 	checkTemp := func(path string) error {
 		if len(tempInfo) == 0 {
 			return nil

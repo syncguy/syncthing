@@ -183,6 +183,7 @@ class Node:
     def __init__(self, root, number, kind, binary):
         self.name = f"n{number}"
         self.kind = kind
+        self.require_rolling_metrics = kind == "mod"
         self.binary = binary
         self.home = root / self.name / "home"
         self.data = root / self.name / "files"
@@ -353,7 +354,7 @@ class Node:
         return {"node":self.name, "local":local[0], "rows":rows}
 
     def rolling_metrics(self):
-        if self.kind != "mod":
+        if not self.require_rolling_metrics:
             return None
         try:
             if self.proc is None or self.proc.poll() is not None:
@@ -438,8 +439,10 @@ def phase(nodes, data, label, report):
             finder_reads = sum(int(v) for v in re.findall(r'Rolling Adler-32 diagnostic \(.*?\bactualReadBytes=(\d+)', log))
             measured = rolling_delta(rolling_before[i], n.rolling_metrics())
             s["finderMetrics"] = measured
-            if n.kind == "mod" and n.configured_threshold == 0:
+            if n.require_rolling_metrics and n.configured_threshold == 0:
                 s["offEvidence"] = off_evidence(measured, finder_reads, shifted)
+            elif not n.require_rolling_metrics:
+                s["finderMetrics"] = {"status": "NOT TESTED", "reason": "historical or original binary; candidate counters not required"}
             # Prove that the two fixture generations share no aligned block SHA.
             blocksize = s["local"]["sizes"][0]
             if label == "generation2":

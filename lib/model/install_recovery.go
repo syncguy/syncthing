@@ -511,7 +511,7 @@ func (f *folder) recoverCaseRename(ctx context.Context, key string, intent insta
 		}
 		jobs := make(chan dbUpdateJob, 1)
 		scans := make(chan string, 1)
-		if err := receiver.performFinishWithReceipt(intent.Target, intent.Basis, intent.HasBasis, intent.Temp, jobs, scans, nil, nil, snapshot); err != nil {
+		if err := receiver.performFinishSourceLocked(intent.Target, intent.Basis, intent.HasBasis, intent.Temp, jobs, scans, nil, nil, snapshot); err != nil {
 			return err
 		}
 	}

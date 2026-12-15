@@ -234,3 +234,82 @@ func TestReplacementArchiveCopyFaults(t *testing.T) {
 		}
 	}
 }
+
+type auditRestoreFaultFS struct {
+	fs.Filesystem
+	phase, name string
+	fault       error
+}
+
+func (f *auditRestoreFaultFS) Lstat(name string) (fs.FileInfo, error) {
+	if f.phase == "lookup" && name == f.name {
+		return nil, f.fault
+	}
+	return f.Filesystem.Lstat(name)
+}
+
+func (f *auditRestoreFaultFS) Open(name string) (fs.File, error) {
+	if f.phase == "copy" && name == f.name {
+		return nil, f.fault
+	}
+	return f.Filesystem.Open(name)
+}
+
+func (f *auditRestoreFaultFS) Rename(from, to string) error {
+	if f.phase == "install" && from == fs.TempName(to+".restore") {
+		return f.fault
+	}
+	return f.Filesystem.Rename(from, to)
+}
+
+func TestAudit048RestoreFaultRetainsBothVersions(t *testing.T) {
+	for _, mode := range []string{"lookup", "copy", "install"} {
+		t.Run(mode, func(t *testing.T) {
+			root := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			archive := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			const name = "image"
+			stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+			tagged := TagFilename(name, stamp.In(time.Local).Format(TimeFormat))
+			for _, item := range []struct {
+				filesystem fs.Filesystem
+				name       string
+				data       []byte
+			}{
+				{root, name, []byte("current image")},
+				{archive, tagged, []byte("previous image")},
+			} {
+				if err := fs.WriteFile(item.filesystem, item.name, item.data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fault := errors.New("injected restore failure")
+			v := simple{folderFs: root, versionsFs: archive, keep: 5}
+			if mode == "install" {
+				v.folderFs = &auditRestoreFaultFS{Filesystem: root, phase: mode, name: name, fault: fault}
+			} else {
+				v.versionsFs = &auditRestoreFaultFS{Filesystem: archive, phase: mode, name: tagged, fault: fault}
+			}
+			if err := v.Restore(name, stamp); !errors.Is(err, fault) {
+				t.Fatalf("expected original error, got %v", err)
+			}
+			for _, item := range []struct {
+				filesystem fs.Filesystem
+				name       string
+				want       string
+			}{
+				{root, name, "current image"},
+				{archive, tagged, "previous image"},
+			} {
+				fd, err := item.filesystem.Open(item.name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(fd)
+				closeErr := fd.Close()
+				if err != nil || closeErr != nil || string(data) != item.want {
+					t.Fatalf("restore failure changed %s: %q, %v, %v", item.name, data, err, closeErr)
+				}
+			}
+		})
+	}
+}

@@ -1104,11 +1104,20 @@ type Statistics struct {
 }
 
 func (c *rawConnection) Statistics() Statistics {
+	// Start publishes startTime before closing started. Until then, the
+	// connection has no published start time. Do not take startStopMut:
+	// Statistics may be called while the model holds its own lock.
+	var startedAt time.Time
+	select {
+	case <-c.started:
+		startedAt = c.startTime
+	default:
+	}
 	return Statistics{
 		At:            time.Now().Truncate(time.Second),
 		InBytesTotal:  c.cr.Tot(),
 		OutBytesTotal: c.cw.Tot(),
-		StartedAt:     c.startTime,
+		StartedAt:     startedAt,
 	}
 }
 

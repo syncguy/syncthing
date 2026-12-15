@@ -2894,8 +2894,20 @@ func (m *model) RestoreFolderVersions(folder string, versions map[string]time.Ti
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := ver.Restore(file, version); err != nil {
+			path, err := fs.Canonicalize(osutil.NativeFilename(file))
+			if err != nil || path == "." {
+				restoreErrors[file] = errors.New("invalid restore path")
+				continue
+			}
+			key := restoreIntentKey(folder, path)
+			pending, err := versioner.RestoreWithJournal(ctx, ver, path, version,
+				func(data []byte) error { return m.sdb.PutKV(key, data) },
+				func() error { return m.sdb.DeleteKV(key) })
+			if err != nil {
 				restoreErrors[file] = err
+				if pending {
+					return fmt.Errorf("manual restore requires reconciliation: %w", err)
+				}
 			} else {
 				restored = true
 			}

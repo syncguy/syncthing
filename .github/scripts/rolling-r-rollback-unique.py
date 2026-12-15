@@ -33,6 +33,7 @@ def execute(root, binaries, report):
         report["before"] = receiver.snapshot(lab.NEW, expected=True, integrity=True)
         lab.check(not receiver.rows(THIRD), "unexpected third generation in existing home")
         receiver.kind, receiver.binary = "orig", binaries["orig"]
+        receiver.require_rolling_metrics = False
         receiver.start()
         lab.all_connected(nodes)
         lab.wait("original opens existing file", lambda: receiver.ready(lab.NEW))
@@ -44,6 +45,7 @@ def execute(root, binaries, report):
         receiver.stop()
         report["originalNew"] = receiver.snapshot(THIRD, expected=False, integrity=True)
         receiver.kind, receiver.binary = "mod", binaries["mod"]
+        receiver.require_rolling_metrics = True
         receiver.start()
         lab.all_connected(nodes)
         lab.wait("modified reopens unique generation", lambda: receiver.ready(THIRD))

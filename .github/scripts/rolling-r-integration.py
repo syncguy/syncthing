@@ -531,6 +531,7 @@ def case(root, topology, mode, binaries, report):
             receiver.stop()
             before = receiver.snapshot(OLD, integrity=True)
             receiver.kind, receiver.binary = "orig", binaries["orig"]
+            receiver.require_rolling_metrics = False
             receiver.start()
             all_connected(nodes)
             wait("downgrade existing file", lambda: receiver.ready(OLD))
@@ -538,6 +539,7 @@ def case(root, topology, mode, binaries, report):
             receiver.stop()
             old_reader = receiver.snapshot(NEW, integrity=True)
             receiver.kind, receiver.binary = "mod", binaries["mod"]
+            receiver.require_rolling_metrics = True
             receiver.start()
             all_connected(nodes)
             wait("reupgrade existing file", lambda: receiver.ready(NEW))

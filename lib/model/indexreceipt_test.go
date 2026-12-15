@@ -8,6 +8,7 @@ package model
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -64,7 +65,17 @@ func TestIndexReceiptSources(t *testing.T) {
 	defer sub.Unsubscribe()
 	sources := PullerSourcesV1{Temp: PullerSource{Blocks: 1, Bytes: 131072}, Zero: PullerSource{Blocks: 1, Bytes: 17}}
 	receipt := &fileIndexReceipt{attemptID: 42, installed: time.Now(), reused: 1, copied: 1, origin: 1, minBlocks: 1, sources: sources}
+	blockStatsMut.Lock()
+	before := blockStats["reused"]
+	blockStatsMut.Unlock()
 	f.resolveIndexReceipt(protocol.FileInfo{Name: "image"}, receipt, "committed", nil)
+	f.resolveIndexReceipt(protocol.FileInfo{Name: "image"}, receipt, "committed", nil)
+	blockStatsMut.Lock()
+	delta := blockStats["reused"] - before
+	blockStatsMut.Unlock()
+	if delta != 1 {
+		t.Fatalf("duplicate receipt accounted more than once: %d", delta)
+	}
 	ev, err := sub.Poll(time.Second)
 	must(t, err)
 	data := ev.Data.(map[string]any)
@@ -73,71 +84,103 @@ func TestIndexReceiptSources(t *testing.T) {
 	}
 }
 
+type receiptFinishBarrierLogger struct {
+	events.Logger
+	beforeFinish func()
+}
+
+func (l receiptFinishBarrierLogger) Log(kind events.EventType, data any) {
+	if kind == events.ItemFinished {
+		l.beforeFinish()
+	}
+	l.Logger.Log(kind, data)
+}
+
 func TestIndexReceiptReusedAndZeroThroughCommit(t *testing.T) {
 	const width = protocol.MinBlockSize
 	for _, disabled := range []bool{false, true} {
-		m, f := setupSendReceiveFolder(t)
-		f.DisableSparseFiles = true
-		f.DisableFsync = true
-		f.WeakHashMinSizeMiB = 0
-		emitter := f.model.progressEmitter
-		emitter.mut.Lock()
-		emitter.disabled = disabled
-		emitter.mut.Unlock()
-		sub := m.evLogger.Subscribe(events.ItemStarted | events.ItemFinished | events.ItemIndexResult)
-		defer sub.Unsubscribe()
-		payload := append(make([]byte, width), bytes.Repeat([]byte{0xff}, width)...)
-		blocks, err := scanner.Blocks(t.Context(), bytes.NewReader(payload), width, int64(len(payload)), nil)
-		must(t, err)
-		file := protocol.FileInfo{Name: "image", Size: int64(len(payload)), RawBlockSize: width, Blocks: blocks, Permissions: 0o644, Version: protocol.Vector{}.Update(device1.Short())}
-		writeFile(t, f.mtimefs, fs.TempName(file.Name), bytes.Repeat([]byte{0xff}, 2*width))
-		copies := make(chan copyBlocksState, 1)
-		pulls := make(chan pullBlockState, 2)
-		finish := make(chan *sharedPullerState, 1)
-		jobs := make(chan dbUpdateJob, 1)
-		scans := make(chan string, 2)
-		must(t, f.handleFile(t.Context(), file, copies))
-		close(copies)
-		f.copierRoutine(t.Context(), copies, pulls, finish)
-		close(pulls)
-		f.pullerRoutine(t.Context(), pulls, finish)
-		close(finish)
-		f.finisherRoutine(t.Context(), finish, jobs, scans)
-		close(jobs)
-		if emitter.BytesCompleted(f.folderID) != 0 {
-			t.Fatal("temporary progress survived index job publication")
-		}
-		count, err := f.dbUpdaterRoutine(jobs, scans, func() {})
-		must(t, err)
-		if count != 1 {
-			t.Fatalf("committed=%d", count)
-		}
-		var attemptID uint64
-		for _, kind := range []events.EventType{events.ItemStarted, events.ItemFinished, events.ItemIndexResult} {
-			ev, err := sub.Poll(time.Second)
-			must(t, err)
-			if ev.Type != kind {
-				t.Fatalf("event %v want %v", ev.Type, kind)
-			}
-			data := ev.Data.(map[string]any)
-			if kind == events.ItemStarted {
-				attemptID = data["attemptID"].(uint64)
-			}
-			if attemptID == 0 || data["attemptID"] != attemptID {
-				t.Fatalf("uncorrelated event: %v", data)
-			}
-			if kind == events.ItemIndexResult {
-				sources := data["sourcesV1"].(PullerSourcesV1)
-				want := PullerSourcesV1{Temp: PullerSource{Blocks: 1, Bytes: width}, Zero: PullerSource{Blocks: 1, Bytes: width}}
-				if data["indexStatus"] != "committed" || sources != want {
-					t.Fatalf("wrong receipt: %v", data)
+		for _, fast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disabled=%t/terminal-first=%t", disabled, fast), func(t *testing.T) {
+				m, f := setupSendReceiveFolder(t)
+				t.Cleanup(m.evCancel)
+				f.DisableSparseFiles = true
+				f.DisableFsync = true
+				f.WeakHashMinSizeMiB = 0
+				emitter := f.model.progressEmitter
+				emitter.mut.Lock()
+				emitter.disabled = disabled
+				emitter.mut.Unlock()
+				sub := m.evLogger.Subscribe(events.ItemStarted | events.ItemFinished | events.ItemIndexResult)
+				defer sub.Unsubscribe()
+				payload := append(make([]byte, width), bytes.Repeat([]byte{0xff}, width)...)
+				blocks, err := scanner.Blocks(t.Context(), bytes.NewReader(payload), width, int64(len(payload)), nil)
+				must(t, err)
+				file := protocol.FileInfo{Name: "image", Size: int64(len(payload)), RawBlockSize: width, Blocks: blocks, Permissions: 0o644, Version: protocol.Vector{}.Update(device1.Short())}
+				writeFile(t, f.mtimefs, fs.TempName(file.Name), bytes.Repeat([]byte{0xff}, 2*width))
+				copies := make(chan copyBlocksState, 1)
+				pulls := make(chan pullBlockState, 2)
+				finish := make(chan *sharedPullerState, 1)
+				jobs := make(chan dbUpdateJob, 1)
+				scans := make(chan string, 2)
+				must(t, f.handleFile(t.Context(), file, copies))
+				close(copies)
+				f.copierRoutine(t.Context(), copies, pulls, finish)
+				close(pulls)
+				f.pullerRoutine(t.Context(), pulls, finish)
+				close(finish)
+				commit := func() {
+					close(jobs)
+					count, err := f.dbUpdaterRoutine(jobs, scans, func() {})
+					must(t, err)
+					if count != 1 {
+						t.Fatalf("committed=%d", count)
+					}
 				}
-			}
-		}
-		local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
-		must(t, err)
-		if !ok || !local.Version.Equal(file.Version) {
-			t.Fatal("installed generation missing")
+				if fast {
+					f.evLogger = receiptFinishBarrierLogger{Logger: f.evLogger, beforeFinish: commit}
+				}
+				f.finisherRoutine(t.Context(), finish, jobs, scans)
+				if emitter.BytesCompleted(f.folderID) != 0 {
+					t.Fatal("temporary progress survived index job publication")
+				}
+				if !fast {
+					commit()
+				}
+				var attemptID uint64
+				kinds := []events.EventType{events.ItemStarted, events.ItemFinished, events.ItemIndexResult}
+				if fast {
+					kinds[1], kinds[2] = kinds[2], kinds[1]
+				}
+				for _, kind := range kinds {
+					ev, err := sub.Poll(time.Second)
+					must(t, err)
+					if ev.Type != kind {
+						t.Fatalf("event %v want %v", ev.Type, kind)
+					}
+					data := ev.Data.(map[string]any)
+					if kind == events.ItemStarted {
+						attemptID = data["attemptID"].(uint64)
+					}
+					if attemptID == 0 || data["attemptID"] != attemptID || data["attemptEpoch"] != fileIndexAttemptEpoch {
+						t.Fatalf("uncorrelated event: %v", data)
+					}
+					if kind == events.ItemFinished && data["indexStatus"] != "pending" {
+						t.Fatalf("wrong pending receipt: %v", data)
+					}
+					if kind == events.ItemIndexResult {
+						sources := data["sourcesV1"].(PullerSourcesV1)
+						want := PullerSourcesV1{Temp: PullerSource{Blocks: 1, Bytes: width}, Zero: PullerSource{Blocks: 1, Bytes: width}}
+						if data["indexStatus"] != "committed" || sources != want {
+							t.Fatalf("wrong receipt: %v", data)
+						}
+					}
+				}
+				local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, file.Name)
+				must(t, err)
+				if !ok || !local.Version.Equal(file.Version) {
+					t.Fatal("installed generation missing")
+				}
+			})
 		}
 	}
 }

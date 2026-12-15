@@ -311,72 +311,193 @@ func dupDirTree(srcFs, dstFs fs.Filesystem, path string) error {
 	return nil
 }
 
-func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath string, versionTime time.Time, tagger fileTagger) error {
-	tag := versionTime.In(time.Local).Truncate(time.Second).Format(TimeFormat)
-	taggedFilePath := tagger(filePath, tag)
-
-	// If the something already exists where we are restoring to, archive existing file for versioning
-	// remove if it's a symlink, or fail if it's a directory
-	if info, err := dst.Lstat(filePath); err == nil {
-		switch {
-		case info.IsDir():
-			return ErrDirectory
-		case info.IsSymlink():
-			// Remove existing symlinks (as we don't want to archive them)
-			if err := dst.Remove(filePath); err != nil {
-				return fmt.Errorf("removing existing symlink: %w", err)
-			}
-		case info.IsRegular():
-			if err := archiveFile(method, dst, src, filePath, tagger); err != nil {
-				return fmt.Errorf("archiving existing file: %w", err)
-			}
-		default:
-			panic("bug: unknown item type")
-		}
-	} else if !fs.IsNotExist(err) {
+// Restore only a pre-existing requested version. In particular, a version
+// created while saving the current file must never satisfy the lookup.
+func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath string, versionTime time.Time, tagger fileTagger) (retErr error) {
+	filePath = osutil.NativeFilename(filePath)
+	versionTime = versionTime.Truncate(time.Second)
+	tagged := tagger(filePath, versionTime.In(time.Local).Format(TimeFormat))
+	trash := tagged == filePath
+	sourceFile := tagged
+	source, err := src.Lstat(sourceFile)
+	if err != nil && !fs.IsNotExist(err) {
 		return err
 	}
-
-	filePath = osutil.NativeFilename(filePath)
-
-	// Try and find a file that has the correct mtime
-	sourceFile := ""
-	sourceMtime := time.Time{}
-	if info, err := src.Lstat(taggedFilePath); err == nil && info.IsRegular() {
-		sourceFile = taggedFilePath
-		sourceMtime = info.ModTime()
-	} else if err == nil {
-		l.Debugln("restore:", taggedFilePath, "not regular")
-	} else {
-		l.Debugln("restore:", taggedFilePath, err.Error())
-	}
-
-	// Check for untagged file
-	if sourceFile == "" {
-		info, err := src.Lstat(filePath)
-		if err == nil && info.IsRegular() && info.ModTime().Truncate(time.Second).Equal(versionTime) {
-			sourceFile = filePath
-			sourceMtime = info.ModTime()
+	if !trash && (fs.IsNotExist(err) || !source.IsRegular()) {
+		sourceFile = filePath
+		source, err = src.Lstat(sourceFile)
+		if err != nil && !fs.IsNotExist(err) {
+			return err
 		}
-
 	}
-
-	if sourceFile == "" {
+	if fs.IsNotExist(err) || !source.IsRegular() ||
+		(sourceFile == filePath && !source.ModTime().Truncate(time.Second).Equal(versionTime)) {
 		return errNotFound
 	}
 
-	// Check that the target location of where we are supposed to restore does not exist.
-	// This should have been taken care of by the first few lines of this function.
-	if _, err := dst.Lstat(filePath); err == nil {
-		return errFileAlreadyExists
-	} else if !fs.IsNotExist(err) {
+	// Never remove a current object while a source lookup, copy or metadata
+	// operation can still fail. Prepare an exclusive, synchronized copy.
+	current, err := dst.Lstat(filePath)
+	if err != nil && !fs.IsNotExist(err) {
+		return err
+	}
+	if current != nil && current.IsDir() {
+		return ErrDirectory
+	}
+	if current != nil && !current.IsRegular() && !current.IsSymlink() {
+		return errors.New("unsupported restore destination type")
+	}
+	if err := dst.MkdirAll(filepath.Dir(filePath), fs.ModePerm); err != nil {
+		return err
+	}
+	temp := fs.TempName(filePath + ".restore")
+	if err := osutil.CopyNoReplace(method, src, dst, sourceFile, temp); err != nil {
+		return fmt.Errorf("preparing restore: %w", err)
+	}
+	prepared, err := dst.Lstat(temp)
+	if err != nil {
+		return err
+	}
+	// Cleanup only the object this attempt created. If rollback is
+	// ambiguous, keep every remaining copy for reconciliation.
+	keepTemp := false
+	defer func() {
+		if !keepTemp {
+			if info, err := dst.Lstat(temp); err == nil && dst.SameFile(fs.PhysicalFileInfo(info), fs.PhysicalFileInfo(prepared)) {
+				retErr = errors.Join(retErr, dst.Remove(temp))
+			}
+		}
+	}()
+	if !prepared.IsRegular() || prepared.Size() != source.Size() {
+		return errors.New("restore copy geometry changed")
+	}
+	if err := dst.Chtimes(temp, source.ModTime(), source.ModTime()); err != nil {
+		return err
+	}
+	same := func(filesystem fs.Filesystem, name string, expected fs.FileInfo) error {
+		info, err := filesystem.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !filesystem.SameFile(fs.PhysicalFileInfo(info), fs.PhysicalFileInfo(expected)) ||
+			info.Size() != expected.Size() || !info.ModTime().Equal(expected.ModTime()) {
+			return errors.New("restore object changed")
+		}
+		return nil
+	}
+	if err := same(src, sourceFile, source); err != nil {
 		return err
 	}
 
-	_ = dst.MkdirAll(filepath.Dir(filePath), fs.ModePerm)
-	err := osutil.RenameOrCopy(method, src, dst, sourceFile, filePath)
-	_ = dst.Chtimes(filePath, sourceMtime, sourceMtime)
-	return err
+	var finishOld func(bool) error
+	var installed bool
+	// On failure move only the prepared target away, then restore the
+	// exact previous object. Never overwrite a third object during rollback.
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if installed {
+			info, err := dst.Lstat(filePath)
+			if err != nil || !dst.SameFile(fs.PhysicalFileInfo(info), fs.PhysicalFileInfo(prepared)) {
+				keepTemp = true
+				retErr = errors.Join(retErr, errors.New("restore rollback refused: target identity changed"))
+				return
+			}
+			if _, err := dst.Lstat(temp); !fs.IsNotExist(err) {
+				keepTemp = true
+				retErr = errors.Join(retErr, errors.New("restore rollback refused: temporary occupied"))
+				return
+			}
+			if err := dst.Rename(filePath, temp); err != nil {
+				keepTemp = true
+				retErr = errors.Join(retErr, fmt.Errorf("moving failed restore aside: %w", err))
+				return
+			}
+		}
+		if finishOld != nil {
+			if err := finishOld(false); err != nil {
+				keepTemp = true
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
+	now := time.Now()
+	backup := ""
+	if current != nil {
+		if err := same(dst, filePath, current); err != nil {
+			return err
+		}
+		if current.IsSymlink() {
+			linkBackup := fs.TempName(filePath + ".restore-link")
+			if _, err := dst.Lstat(linkBackup); !fs.IsNotExist(err) {
+				return errFileAlreadyExists
+			}
+			if err := dst.Rename(filePath, linkBackup); err != nil {
+				return err
+			}
+			finishOld = func(success bool) error {
+				if err := same(dst, linkBackup, current); err != nil {
+					return err
+				}
+				if success {
+					return dst.Remove(linkBackup)
+				}
+				if _, err := dst.Lstat(filePath); !fs.IsNotExist(err) {
+					return errFileAlreadyExists
+				}
+				return dst.Rename(linkBackup, filePath)
+			}
+		} else {
+			archiveTagger := tagger
+			if trash {
+				archiveTagger = func(name, _ string) string { return fs.TempName(name) }
+				backup = fs.TempName(filePath)
+			} else {
+				// The selected archive may have been created this second.
+				// Never overwrite it or mistake the current file for it.
+				if tagger(filePath, now.Format(TimeFormat)) == sourceFile {
+					now = now.Add(time.Second)
+				}
+			}
+			finishOld, err = prepareReplacementArchiveAt(method, dst, src, filePath, archiveTagger, nil, now)
+			if err != nil {
+				return fmt.Errorf("archiving current file: %w", err)
+			}
+		}
+	}
+	if _, err := dst.Lstat(filePath); !fs.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		return errFileAlreadyExists
+	}
+	if err := dst.Rename(temp, filePath); err != nil {
+		return fmt.Errorf("installing restored file: %w", err)
+	}
+	installed = true
+	if err := same(src, sourceFile, source); err != nil {
+		return err
+	}
+	if backup != "" {
+		// Trashcan keeps one version. Only replace the requested archive
+		// after the working copy has been successfully installed.
+		if err := src.Rename(backup, filePath); err != nil {
+			return fmt.Errorf("finishing trashcan restore: %w", err)
+		}
+	} else {
+		if err := src.Remove(sourceFile); err != nil {
+			return fmt.Errorf("removing restored archive: %w", err)
+		}
+	}
+	// The new working file and archive are committed. Link cleanup must
+	// not trigger a rollback after consuming the requested version.
+	if finishOld != nil {
+		if err := finishOld(true); err != nil {
+			slog.Warn("Restore committed; retained backup", slogutil.Error(err))
+		}
+	}
+	return nil
 }
 
 func versionerFsFromFolderCfg(cfg config.FolderConfiguration) (versionsFs fs.Filesystem) {

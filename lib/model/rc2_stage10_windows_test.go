@@ -27,6 +27,7 @@ import (
 	"github.com/syncthing/syncthing/lib/ignore"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
+	"github.com/syncthing/syncthing/lib/versioner"
 )
 
 const stage10Exit = 77
@@ -66,6 +67,11 @@ type stage10CrashFS struct {
 }
 
 func (f *stage10CrashFS) Rename(from, to string) error {
+	if (f.at == "archive-before-install" || f.at == "conflict-before-install") && from == fs.TempName("image") && to == "image" {
+		if _, err := f.Filesystem.Lstat(to); fs.IsNotExist(err) {
+			stage10ExitAt(f.at)
+		}
+	}
 	err := f.Filesystem.Rename(from, to)
 	if err == nil && f.at == "rename" && from == fs.TempName("image") && to == "image" {
 		stage10ExitAt(f.at)
@@ -288,5 +294,156 @@ func TestRC2Stage10WindowsLockedInstall(t *testing.T) {
 	must(t, err)
 	if !ok || !sameInstallGeneration(local, target) {
 		t.Fatal("retry did not install target generation")
+	}
+}
+
+func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
+	if root := os.Getenv("ST_AUDIT048_CHILD_ROOT"); root != "" {
+		at := os.Getenv("ST_AUDIT048_CHILD_BOUNDARY")
+		f, database := stage10NativeFolder(t, root)
+		if at == "archive-before-install" {
+			cfg := f.FolderConfiguration
+			cfg.Versioning.Type = "simple"
+			cfg.Versioning.Params = map[string]string{"keep": "5"}
+			f.FolderConfiguration = cfg
+			v, err := versioner.New(cfg)
+			must(t, err)
+			f.versioner = v
+		}
+		f.MaxConflicts = 5
+		oldData, newData := []byte("old!"), []byte("new!")
+		const name = "image"
+		writeFile(t, f.mtimefs, name, oldData)
+		info, err := f.mtimefs.Lstat(name)
+		must(t, err)
+		basis, err := scanner.CreateFileInfo(info, name, f.mtimefs, false, false, f.XattrFilter)
+		must(t, err)
+		h := sha256.Sum256(oldData)
+		basis.RawBlockSize = protocol.MinBlockSize
+		basis.Blocks = []protocol.BlockInfo{{Size: len(oldData), Hash: h[:]}}
+		basis.Version = protocol.Vector{}.Update(myID.Short())
+		must(t, database.Update(f.folderID, protocol.LocalDeviceID, []protocol.FileInfo{basis}))
+		basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+		must(t, err)
+		if !ok {
+			t.Fatal("basis missing")
+		}
+		temp := fs.TempName(name)
+		writeFile(t, f.mtimefs, temp, newData)
+		tempInfo, err := f.mtimefs.Lstat(temp)
+		must(t, err)
+		target := basis
+		target.Version = basis.Version.Copy().Update(device1.Short())
+		if at == "conflict-before-install" {
+			target.Version = protocol.Vector{}.Update(device1.Short())
+		}
+		target.Sequence = 0
+		target.ModifiedS -= 3600
+		hNew := sha256.Sum256(newData)
+		target.Blocks = []protocol.BlockInfo{{Size: len(newData), Hash: hNew[:]}}
+		target.BlocksHash = protocol.BlocksHash(target.Blocks)
+		f.db = &stage10CrashDB{DB: database, at: at}
+		f.mtimefs = &stage10CrashFS{Filesystem: f.mtimefs, at: at}
+		jobs := make(chan dbUpdateJob, 1)
+		scans := make(chan string, 8)
+		must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo))
+		close(jobs)
+		_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
+		must(t, err)
+		t.Fatal("selected process exit boundary was not reached")
+	}
+
+	for _, at := range []string{"archive-before-install", "conflict-before-install"} {
+		t.Run(at, func(t *testing.T) {
+			root := t.TempDir()
+			exe, err := os.Executable()
+			must(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit048WindowsPreservedBasisRecovery$", "-test.v")
+			cmd.Env = append(os.Environ(), "ST_AUDIT048_CHILD_ROOT="+root, "ST_AUDIT048_CHILD_BOUNDARY="+at)
+			output, err := cmd.CombinedOutput()
+			t.Logf("child output:\n%s", output)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != stage10Exit {
+				t.Fatalf("child did not reach requested boundary: %v", err)
+			}
+			f, database := stage10NativeFolder(t, root)
+			if at == "archive-before-install" {
+				cfg := f.FolderConfiguration
+				cfg.Versioning.Type = "simple"
+				cfg.Versioning.Params = map[string]string{"keep": "5"}
+				f.FolderConfiguration = cfg
+				v, err := versioner.New(cfg)
+				must(t, err)
+				f.versioner = v
+			}
+			f.MaxConflicts = 5
+			pending, err := f.hasInstallIntents()
+			must(t, err)
+			if !pending {
+				t.Fatal("fixture missing installation intent")
+			}
+			must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
+			if _, err := f.mtimefs.Lstat("image"); !fs.IsNotExist(err) {
+				t.Fatalf("fixture did not move old object: %v", err)
+			}
+			retainedOld := func() bool {
+				found := false
+				must(t, filepath.WalkDir(filepath.Join(root, "files"), func(path string, entry os.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					if !entry.IsDir() {
+						data, err := os.ReadFile(path)
+						if err != nil {
+							return err
+						}
+						if string(data) == "old!" {
+							found = true
+						}
+					}
+					return nil
+				}))
+				return found
+			}
+			if !retainedOld() {
+				t.Fatal("fixture missing preserved old bytes")
+			}
+			if err := f.reconcileBeforeMutation(t.Context()); err != nil {
+				t.Fatalf("048-3: recovery could not resolve intact preserved basis and prepared target: %v", err)
+			}
+			if !retainedOld() {
+				t.Fatal("048-3: old bytes lost during recovery")
+			}
+			local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, "image")
+			must(t, err)
+			if !ok || local.IsDeleted() || len(local.Blocks) != 1 {
+				t.Fatal("048-3: missing recovered index")
+			}
+			oldHash, newHash := sha256.Sum256([]byte("old!")), sha256.Sum256([]byte("new!"))
+			switch string(local.Blocks[0].Hash) {
+			case string(oldHash[:]):
+				must(t, equalContents(f.mtimefs, "image", []byte("old!")))
+				must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
+			case string(newHash[:]):
+				must(t, equalContents(f.mtimefs, "image", []byte("new!")))
+			default:
+				t.Fatal("048-3: unexpected indexed bytes")
+			}
+			pending, err = f.hasInstallIntents()
+			must(t, err)
+			if pending {
+				t.Fatal("048-3: resolvable recovery retained intent")
+			}
+			before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
+			must(t, f.reconcileBeforeMutation(t.Context()))
+			after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+			must(t, err)
+			if after != before {
+				t.Fatal("048-3: recovery not idempotent")
+			}
+		})
 	}
 }

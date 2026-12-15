@@ -31,8 +31,8 @@ import (
 // moving the old file and removed only after a confirmed index update or
 // verified rollback. A crash can leave a record, not a fabricated tombstone.
 type installIntent struct {
-	AttemptID    uint64                 `json:",omitempty"`
-	AttemptEpoch string                 `json:",omitempty"`
+	AttemptID    uint64 `json:",omitempty"`
+	AttemptEpoch string `json:",omitempty"`
 	Target       protocol.FileInfo
 	Basis        protocol.FileInfo
 	HasBasis     bool

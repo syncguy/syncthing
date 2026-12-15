@@ -39,9 +39,8 @@
         <!-- Size/Progress -->
         <td class="col-xs-4">
           <div ng-if="f.type == 'progress' && f.action == 'sync' && progress[neededFolder] && progress[neededFolder][f.name]">
-            <div ng-init="rhTip = false" ng-mouseenter="rhTip = true" ng-mouseleave="rhTip = false">
+            <div rh-progress-tip>
               <div class="progress" role="progressbar" tabindex="0" aria-valuemin="0" aria-valuemax="100"
-                   ng-focus="rhTip = true" ng-blur="rhTip = false" ng-click="rhTip = true" ng-keydown="$event.keyCode === 27 && rhTip && $event.stopPropagation(); $event.keyCode === 27 && (rhTip = false)"
                    ng-attr-aria-label="{{'Progress' | translate}}: {{f.name}}"
                    ng-attr-aria-valuenow="{{progress[neededFolder][f.name].donePercent}}"
                    ng-attr-aria-valuetext="{{'Progress' | translate}}: {{progress[neededFolder][f.name].donePercent | number:2}}%; {{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}; {{'Downloaded' | translate}}: {{progress[neededFolder][f.name].exactSources ? ((progress[neededFolder][f.name].networkBytes | binary) + 'B') : ((progress[neededFolder][f.name].pulled | number:2) + '% (' + ('By block count' | translate) + ')')}}{{progress[neededFolder][f.name].invalidSources ? '; ' + ('Incomplete progress data' | translate) : ''}}"

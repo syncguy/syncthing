@@ -410,7 +410,7 @@
             <div class="col-md-6 form-group" ng-if="currentFolder.type != 'receiveencrypted' && currentFolder.type != 'sendonly'" ng-class="{'has-error': folderEditor.weakHashMinSizeMiB.$invalid && folderEditor.weakHashMinSizeMiB.$dirty}">
               <label for="weakHashMinSizeMiB" translate>Rolling Adler-32 minimum file size</label>
               <div class="input-group">
-                <input name="weakHashMinSizeMiB" id="weakHashMinSizeMiB" class="form-control text-right" type="number" ng-model="currentFolder.weakHashMinSizeMiB" required="" aria-required="true" min="0" max="8796093022207" step="1" aria-describedby="weakHashMinSizeHelp" />
+                <input name="weakHashMinSizeMiB" id="weakHashMinSizeMiB" class="form-control text-right" type="number" ng-model="currentFolder.weakHashMinSizeMiB" required="" aria-required="true" min="0" max="8796093022207" step="1" ng-pattern="/^[0-9]+$/" aria-describedby="weakHashMinSizeHelp" />
                 <div class="input-group-addon">MiB</div>
               </div>
               <div id="weakHashMinSizeHelp" class="help-block">

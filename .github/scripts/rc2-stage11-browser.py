@@ -20,6 +20,8 @@ spec.loader.exec_module(lab)
 
 TEMPLATE = "syncthing/transfer/neededFilesModalView.html"
 CONTROLLER = "syncthing/core/syncthingController.js"
+TOOLTIP = "syncthing/core/tooltipDirective.js"
+FOLDER_EDITOR = "syncthing/folder/editFolderModalView.html"
 EXACT = {
     "total": 2, "reused": 1, "copiedFromOrigin": 1, "copiedFromOriginShifted": 1,
     "copiedFromElsewhere": 0, "pulled": 0, "pulling": 0, "bytesTotal": 100,
@@ -164,7 +166,7 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
         expect(page.locator("html")).to_have_attribute("lang", language, timeout=10000)
         version = page.evaluate("angular.element(document.documentElement).scope().version.version")
         lab.check(version == ("v2.2.0" if old else "v2.2.0-rh"), "wrong GUI backend")
-        for asset in (TEMPLATE, CONTROLLER):
+        for asset in (TEMPLATE, CONTROLLER, TOOLTIP, FOLDER_EDITOR):
             response = page.request.get(url + "/" + asset)
             lab.check(response.ok, "missing asset " + asset)
             actual_hash = lab.sha(response.body())

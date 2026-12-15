@@ -9,6 +9,8 @@ on:
       - 'lib/model/rc2_stage11_cost_test.go'
       - 'internal/db/sqlite/rc2_stage11_cost_test.go'
       - 'gui/default/syncthing/transfer/neededFilesModalView.html'
+      - 'gui/default/syncthing/core/tooltipDirective.js'
+      - 'gui/default/syncthing/folder/editFolderModalView.html'
       - '.github/workflows/rolling-r-qualification.yaml'
       - '.github/workflows/rc2-d3-regressions.yaml'
       - '.github/scripts/rolling-r-*'

@@ -113,6 +113,94 @@ func TestPullRenameVerifiedFallback(t *testing.T) {
 	must(t, equalContents(f.mtimefs, destination, expected))
 }
 
+func TestAudit048RenameRetainsModifiedSource(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	f.WeakHashMinSizeMiB = 0
+	f.BlockIndexing = true
+	const source, destination = "old-image", "new-image"
+	expected, modified := []byte("old!"), []byte("bad!")
+	writeFile(t, f.mtimefs, source, expected)
+	must(t, f.scanSubdirs(t.Context(), nil))
+	basis, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+	must(t, err)
+	if !ok || len(basis.BlocksHash) == 0 {
+		t.Fatal("missing source block index")
+	}
+	info, err := f.mtimefs.Lstat(source)
+	must(t, err)
+	writeFile(t, f.mtimefs, source, modified)
+	must(t, f.mtimefs.Chtimes(source, info.ModTime(), info.ModTime()))
+
+	conn := addFakeConn(m, device1, f.ID)
+	target := basis
+	target.Name = destination
+	target.Version = protocol.Vector{}.Update(device1.Short())
+	target.Sequence = 2
+	deleted := basis
+	deleted.Version = basis.Version.Copy()
+	deleted.SetDeleted(device1.Short())
+	deleted.Sequence = 1
+	must(t, m.Index(conn, &protocol.Index{Folder: f.ID, Files: []protocol.FileInfo{deleted, target}}))
+
+	fail := errors.New("injected network failure")
+	conn.RequestCalls(func(context.Context, *protocol.Request) ([]byte, error) {
+		return nil, fail
+	})
+	scans := make(chan string, 32)
+	_, err = f.pullerIteration(t.Context(), scans)
+	must(t, err)
+	must(t, equalContents(f.mtimefs, source, modified))
+	if _, err := f.mtimefs.Lstat(destination); !fs.IsNotExist(err) {
+		t.Fatalf("unverified target installed: %v", err)
+	}
+	local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+	must(t, err)
+	if !ok || !sameInstallGeneration(local, basis) {
+		t.Fatal("deferred deletion lost source index")
+	}
+	pending, err := f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("failed block transfer began installation")
+	}
+	if conn.RequestCallCount() == 0 {
+		t.Fatal("ordinary verified transfer did not request replacement bytes")
+	}
+	conn.RequestCalls(func(context.Context, *protocol.Request) ([]byte, error) {
+		return expected, nil
+	})
+	_, err = f.pullerIteration(t.Context(), scans)
+	must(t, err)
+	must(t, equalContents(f.mtimefs, destination, expected))
+	must(t, equalContents(f.mtimefs, source, modified))
+	local, ok, err = f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, destination)
+	must(t, err)
+	if !ok || !sameInstallGeneration(local, target) {
+		t.Fatal("verified target not committed")
+	}
+	// Continue the actual pull without restoring old indexed bytes.
+	for i := 0; i < 3; i++ {
+		_, err = f.pullerIteration(t.Context(), scans)
+		must(t, err)
+	}
+	must(t, equalContents(f.mtimefs, destination, expected))
+	retained := equalContents(f.mtimefs, source, modified) == nil
+	for _, name := range existingConflicts(source, f.mtimefs) {
+		if equalContents(f.mtimefs, name, modified) == nil {
+			retained = true
+		}
+	}
+	if !retained {
+		t.Fatal("048-2: verified destination installed but locally modified source bytes lost")
+	}
+	pending, err = f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("048-2: installation left pending intent")
+	}
+}
+
 // The old case-only shortcut trusted the index even when the actual
 // source had changed without a detectable size or timestamp change.
 func TestPullCaseOnlyRenameRejectsChangedSource(t *testing.T) {

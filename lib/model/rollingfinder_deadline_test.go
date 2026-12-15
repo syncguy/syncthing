@@ -120,17 +120,15 @@ func TestRollingFinderWriteDeadline(t *testing.T) {
 			defer cancel()
 			done := rollingWriteAsync(ctx, f, &lockedWriterAt{fd: fd})
 			<-fd.entered
-			time.Sleep(time.Second)
-			if ctx.Err() != context.DeadlineExceeded {
-				t.Fatal("deadline did not expire during write")
-			}
-			select {
-			case <-done:
-				t.Fatal("started write abandoned")
-			default:
-			}
+			// Wait for the deadline callback itself, not a competing
+			// timer scheduled at the same virtual instant.
+			<-ctx.Done()
+			expired := ctx.Err() == context.DeadlineExceeded
 			close(fd.proceed)
 			res := <-done
+			if !expired {
+				t.Fatal("deadline did not expire during write")
+			}
 			if !res.started || res.err != nil || fd.calls != 1 || f.writeLimiter.Available() != 1 {
 				t.Fatalf("started write not completed: %+v", res)
 			}
@@ -235,8 +233,9 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 				} else {
 					synctest.Wait()
 				}
-				time.Sleep(time.Second)
+				time.Sleep(time.Second + time.Nanosecond)
 				if started {
+					synctest.Wait()
 					close(fd.proceed)
 				}
 				synctest.Wait()

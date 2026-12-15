@@ -12,10 +12,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 )
 
@@ -83,6 +85,12 @@ func (f *sendReceiveFolder) checkRenameSourceDeletion(ctx context.Context, desir
 	if err != nil || guard == nil {
 		return err
 	}
+	if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(desired.Name)); err != nil {
+		if deletionPathAbsent(err) {
+			return nil
+		}
+		return err
+	}
 	if !hasCurrent || current.IsDeleted() || current.IsInvalid() || current.Type != protocol.FileInfoTypeFile {
 		if hasCurrent && current.MustRescan() {
 			f.ScheduleForceRescan(current)
@@ -141,8 +149,12 @@ func (f *folder) reconcileRenameGuards() error {
 		}
 		clear := false
 		if ok && local.IsDeleted() {
-			_, err := f.mtimefs.Lstat(name)
-			clear = fs.IsNotExist(err)
+			if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(name)); err != nil {
+				clear = deletionPathAbsent(err)
+			} else {
+				_, err := f.mtimefs.Lstat(name)
+				clear = fs.IsNotExist(err)
+			}
 		} else if ok && !local.IsInvalid() && !sameInstallGeneration(local, guard.Basis) {
 			global, found, err := f.db.GetGlobalFile(f.folderID, name)
 			if err != nil {

@@ -1553,6 +1553,9 @@ func (f *folder) reconcileBeforeMutation(ctx context.Context) error {
 	if err := f.recoverInstallIntents(ctx); err != nil {
 		return err
 	}
+	if err := f.recoverRestoreIntents(ctx); err != nil {
+		return err
+	}
 	return f.reconcileRenameGuards()
 }
 

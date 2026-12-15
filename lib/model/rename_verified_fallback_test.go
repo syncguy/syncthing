@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/db/sqlite"
 	"github.com/syncthing/syncthing/lib/config"
+	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
 	"github.com/syncthing/syncthing/lib/ignore"
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -181,10 +183,24 @@ func (f *caseRenameCrashFS) Rename(from, to string) error {
 	return f.Filesystem.Rename(from, to)
 }
 
+type caseRenameSecondUpdateFaultDB struct {
+	db.DB
+	calls int
+	fault error
+}
+
+func (d *caseRenameSecondUpdateFaultDB) Update(folder string, device protocol.DeviceID, files []protocol.FileInfo, opts ...db.UpdateOption) error {
+	d.calls++
+	if d.calls == 2 {
+		return d.fault
+	}
+	return d.DB.Update(folder, device, files, opts...)
+}
+
 // Use native paths and a reopened SQLite database. Linux exercises the
 // same two-spelling state machine, Windows additionally exercises aliasing.
 func TestPullCaseOnlyRenameRecovery(t *testing.T) {
-	modes := []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes"}
+	modes := []string{"before-move", "temporary", "mtime", "before-update", "after-update", "partial-index", "partial-updater", "wrong-bytes"}
 	for _, prefix := range []string{"versioned-", "staggered-", "trashcan-"} {
 		for _, mode := range []string{"temporary", "mtime", "before-update", "after-update", "partial-index", "wrong-bytes", "missing-archive", "before-journal", "copy-id-journal", "copy-ready-journal", "copy-created-no-id", "copy-created-with-id", "copy-source-missing", "copy-foreign-object"} {
 			modes = append(modes, prefix+mode)
@@ -402,6 +418,51 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 				}
 			}
 			attach()
+			var partialID uint64
+			var partialSub events.Subscription
+			if mode == "partial-updater" {
+				partialSub = m.evLogger.Subscribe(events.ItemIndexResult)
+				defer partialSub.Unsubscribe()
+				first, second := <-jobs, <-jobs
+				if first.file.Name != destination || second.file.Name != source {
+					t.Fatal("unexpected production rename job order")
+				}
+				// The first real SQLite batch ends with the target. The
+				// second batch fails before updating the source tombstone.
+				batched := make(chan dbUpdateJob, 1001)
+				for i := 0; i < 999; i++ {
+					batched <- dbUpdateJob{file: protocol.FileInfo{Name: fmt.Sprintf("filler-%04d", i), Type: protocol.FileInfoTypeDirectory, Version: protocol.Vector{}.Update(myID.Short())}, jobType: dbUpdateHandleDir}
+				}
+				batched <- first
+				batched <- second
+				close(batched)
+				f.DisableFsync = true
+				faultDB := &caseRenameSecondUpdateFaultDB{DB: database, fault: fault}
+				f.db = faultDB
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				count, err := f.dbUpdaterRoutine(batched, scans, cancel)
+				if !errors.Is(err, fault) || ctx.Err() != context.Canceled || faultDB.calls != 2 || count != 1000 {
+					t.Fatalf("wrong partial updater boundary: count=%d calls=%d err=%v", count, faultDB.calls, err)
+				}
+				ev, err := partialSub.Poll(time.Second)
+				must(t, err)
+				data := ev.Data.(map[string]any)
+				partialID = data["attemptID"].(uint64)
+				if partialID == 0 || data["indexStatus"] != "partial_commit" || data["targetStatus"] != "committed" || data["sourceStatus"] != "commit_unconfirmed" {
+					t.Fatalf("wrong partial receipt: %v", data)
+				}
+				local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, source)
+				must(t, err)
+				if !ok || !sameInstallGeneration(local, basis) {
+					t.Fatal("source was not retained after failed second batch")
+				}
+				local, ok, err = database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, destination)
+				must(t, err)
+				if !ok || !sameInstallGeneration(local, target) {
+					t.Fatal("first batch did not commit target")
+				}
+			}
 			if mode == "before-update" || mode == "after-update" {
 				close(jobs)
 				f.db = &installCommitFaultDB{DB: database, mode: mode, fault: fault}
@@ -444,6 +505,15 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			f.pendingIndexNotification = nil
 			f.lastNotifiedSequence = 0
 			err = f.reconcileBeforeMutation(t.Context())
+			if mode == "partial-updater" {
+				must(t, err)
+				ev, err := partialSub.Poll(time.Second)
+				must(t, err)
+				data := ev.Data.(map[string]any)
+				if data["attemptID"] != partialID || data["attemptEpoch"] != fileIndexAttemptEpoch || data["indexStatus"] != "recovered_committed" || data["accountingReplayed"] != false {
+					t.Fatalf("uncorrelated partial recovery: %v", data)
+				}
+			}
 			bad := mode == "wrong-bytes" || mode == "missing-archive"
 			if (err != nil) != bad {
 				t.Fatalf("recovery error=%v, ambiguous=%t", err, bad)
@@ -500,7 +570,7 @@ func TestPullCaseOnlyRenameRecovery(t *testing.T) {
 			switch mode {
 			case "temporary", "mtime", "before-update":
 				want += 2
-			case "partial-index":
+			case "partial-index", "partial-updater":
 				want++
 			}
 			if after != want {

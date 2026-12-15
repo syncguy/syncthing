@@ -61,3 +61,46 @@ func TestRollingPolicyFairness(t *testing.T) {
 		t.Fatalf("bumped tie: %d", got)
 	}
 }
+
+func TestRollingPolicyComparisonSameInput(t *testing.T) {
+	const mib = int64(1 << 20)
+	offers := []rollingPolicyOffer{
+		{folder: "A", serial: 1, targetBytes: 1000 * mib, eligibleBytes: 10 * mib, scanBytes: 1000 * mib},
+		{folder: "B", serial: 2, targetBytes: 1000 * mib, eligibleBytes: 10 * mib, scanBytes: 100 * mib},
+		{folder: "C", serial: 3, targetBytes: 1000 * mib, eligibleBytes: 500 * mib, scanBytes: 1000 * mib},
+	}
+	// P0 accepts every valid offer. The 98% baseline ignores scan length.
+	// P1 must retain B despite its small remaining target fraction.
+	wantP1 := []bool{false, true, true}
+	var p0, cutoff, p1 int
+	for i, offer := range offers {
+		p0++
+		if 100*offer.eligibleBytes > 2*offer.targetBytes {
+			cutoff++
+		}
+		value, ok := rollingPolicyValue(offer)
+		if ok != wantP1[i] {
+			t.Fatalf("folder=%s eligible=%t want=%t", offer.folder, ok, wantP1[i])
+		}
+		if ok {
+			p1++
+			e := float64(offer.eligibleBytes / mib)
+			target := float64(offer.targetBytes / mib)
+			scan := float64(offer.scanBytes / mib)
+			want := 4*e/target + 2*min(e/scan, 1) + e/(e+1024)
+			if delta := value - want; delta > 1e-12 || delta < -1e-12 {
+				t.Fatalf("folder=%s score=%g want=%g", offer.folder, value, want)
+			}
+		}
+	}
+	if p0 != 3 || cutoff != 1 || p1 != 2 {
+		t.Fatalf("P0=%d cutoff=%d P1=%d", p0, cutoff, p1)
+	}
+	if got := selectRollingOffer(offers, ""); got != 2 {
+		t.Fatalf("P1 selected index %d, want C", got)
+	}
+	if got := selectRollingOffer(offers[:2], ""); got != 1 {
+		t.Fatalf("P1 selected index %d, want B", got)
+	}
+	t.Logf("same inputs: P0 admitted=%d 98%% cutoff admitted=%d P1 admitted=%d; P1 retained short scan B", p0, cutoff, p1)
+}

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Two real processes, three shared folders, bounded synthetic data."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import importlib.util
+import itertools
+import json
+from pathlib import Path
+import random
+import re
+import traceback
+import xml.etree.ElementTree as ET
+
+spec = importlib.util.spec_from_file_location(
+    "rolling_lab", Path(__file__).with_name("rolling-r-integration.py"))
+lab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lab)
+
+FOLDERS = ("A", "B", "C")
+# All images fit the small CI profile; A and B have longer search bases.
+SIZES = {"A": 3 * lab.MIB, "B": 2 * lab.MIB, "C": lab.MIB}
+FIXTURES = {f: random.Random(20261215 + i).randbytes(SIZES[f] - 17)
+            for i, f in enumerate(FOLDERS)}
+PREFIX = b"rolling-shift-017"
+
+
+def configure(node, nodes, copiers, limit):
+    node.configure(nodes, 1)
+    tree = ET.parse(node.config)
+    root = tree.getroot()
+    prototype = root.find("folder")
+    root.remove(prototype)
+    for folder in FOLDERS:
+        path = node.data / folder
+        path.mkdir()
+        el = copy.deepcopy(prototype)
+        el.set("id", folder)
+        el.set("label", folder)
+        el.set("path", str(path))
+        lab.setxml(el, "copiers", copiers)
+        root.append(el)
+    lab.setxml(root.find("options"), "maxFolderConcurrency", limit)
+    tree.write(node.config, encoding="utf-8", xml_declaration=True)
+
+
+def run_case(root, binary, copiers, limit, report):
+    nodes = []
+    try:
+        nodes = [lab.Node(root, i, "mod", binary) for i in range(2)]
+        for n in nodes:
+            configure(n, nodes, copiers, limit)
+        for n in nodes:
+            n.start()
+        lab.all_connected(nodes)
+        pids = [n.proc.pid for n in nodes]
+        for n in nodes:
+            opts = n.api("config/options")
+            lab.check(opts["maxFolderConcurrency"] == limit, "folder concurrency setting")
+            for folder in FOLDERS:
+                cfg = n.api(f"config/folders/{folder}")
+                lab.check(cfg["copiers"] == copiers and cfg["weakHashMinSizeMiB"] == 1,
+                          "actual config mismatch")
+        for generation in (0, 1):
+            expected = {}
+            marks = [n.mark() for n in nodes]
+            for folder in FOLDERS:
+                data = (PREFIX if generation else b"") + FIXTURES[folder]
+                short = f"{folder}-short-generation-{generation}".encode()
+                expected[folder] = {lab.FILE: data, "short.txt": short}
+                for name, payload in expected[folder].items():
+                    (nodes[0].data / folder / name).write_bytes(payload)
+            # All three folders are submitted without waiting for the
+            # preceding folder to converge.
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda folder: nodes[0].api(f"db/scan?folder={folder}", "POST"), FOLDERS))
+            for n in nodes:
+                for folder in FOLDERS:
+                    def ready():
+                        for name, data in expected[folder].items():
+                            p = n.data / folder / name
+                            if not p.is_file() or p.stat().st_size != len(data) or p.read_bytes() != data:
+                                return False
+                            index = n.api(f"db/file?folder={folder}&file={name}")
+                            if index["local"]["version"] != index["global"]["version"] or index["local"]["blocksHash"] != index["global"]["blocksHash"]:
+                                return False
+                        st = n.api(f"db/status?folder={folder}")
+                        return st["state"] == "idle" and st["needTotalItems"] == 0 and st["needBytes"] == 0
+                    lab.wait(f"{n.name} {folder} generation {generation}", ready)
+                    lab.check(not n.api(f"folder/errors?folder={folder}")["errors"], "folder errors")
+            log = nodes[1].since(marks[1])
+            results = {}
+            for folder in FOLDERS:
+                # Structured logs include the folder ID as a label. Inspect
+                # actual transfer logs separately for each named folder.
+                requests = len(re.findall(r'Writing request for "' + re.escape(lab.FILE) +
+                                          r'" in ' + folder + r'\b', log))
+                short_requests = len(re.findall(r'Writing request for "short.txt" in ' + folder + r'\b', log))
+                lab.check(requests > 0 and short_requests > 0, f"{folder} missing transfer")
+                results[folder] = {"requests": requests, "shortRequests": short_requests,
+                                   "sha256": lab.sha(expected[folder][lab.FILE])}
+            report["generations"].append(results)
+            print(json.dumps(results), flush=True)
+        lab.check([n.proc.pid for n in nodes] == pids, "process changed")
+        lab.all_connected(nodes)
+        report["result"] = "PASS"
+    finally:
+        for n in reversed(nodes):
+            n.stop()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    for arg in ("binary", "work", "reports"):
+        p.add_argument("--" + arg, required=True, type=Path)
+    args = p.parse_args()
+    args.work.mkdir(parents=True, exist_ok=False)
+    args.reports.mkdir(parents=True, exist_ok=True)
+    passed = 0
+    for copiers, limit in itertools.product((1, 2), (1, 3)):
+        name = f"copiers-{copiers}-limit-{limit}"
+        root = args.work / name
+        root.mkdir()
+        report = {"copiers": copiers, "limit": limit, "result": "FAIL", "generations": []}
+        try:
+            run_case(root, args.binary.resolve(), copiers, limit, report)
+            passed += 1
+        except Exception:
+            report["result"] = "FAIL"
+            report["error"] = traceback.format_exc()
+            print(report["error"], flush=True)
+        finally:
+            (args.reports / (name + ".json")).write_text(json.dumps(report, indent=2))
+            for log in root.glob("*.log"):
+                (args.reports / (name + "-" + log.name)).write_bytes(log.read_bytes())
+        print(f"{name}: {report['result']}", flush=True)
+    print(f"FINAL: three-folder TCP {passed}/4 PASS", flush=True)
+    lab.check(passed == 4, "three-folder matrix incomplete")
+
+
+if __name__ == "__main__":
+    main()

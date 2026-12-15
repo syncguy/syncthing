@@ -117,7 +117,6 @@ func registerFolderMetrics(folderID string) {
 	metricFolderConflictsTotal.WithLabelValues(folderID)
 }
 
-
 // Export an explicit zero even before any Finder activity. A qualification
 // client can distinguish a present, idle instrument from a missing metric.
 func init() {

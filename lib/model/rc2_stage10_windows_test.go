@@ -155,6 +155,14 @@ func TestRC2Stage10WindowsProcessRecovery(t *testing.T) {
 		f.mtimefs = &stage10CrashFS{Filesystem: f.mtimefs, at: at}
 		jobs := make(chan dbUpdateJob, 1)
 		scans := make(chan string, 8)
+		if at == "cross-volume-live-failure" {
+			fault := errors.New("injected live installation failure")
+			f.mtimefs = &caseRenameCrashFS{Filesystem: f.mtimefs, from: temp, to: name, fault: fault}
+			if err := f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo); !errors.Is(err, fault) {
+				t.Fatalf("expected live installation failure: %v", err)
+			}
+			stage10ExitAt(at)
+		}
 		must(t, f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, &fileIndexReceipt{attemptID: 1}, nil, tempInfo))
 		close(jobs)
 		_, err = f.dbUpdaterRoutine(jobs, scans, func() {})
@@ -380,6 +388,8 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 		{"trashcan-after-install", "archive-after-install", "", "trashcan", false},
 		{"cross-volume-before-install", "archive-before-install", "", "simple", true},
 		{"cross-volume-before-receipt", "archive-before-receipt", "", "simple", true},
+		{"cross-volume-live-failure", "cross-volume-live-failure", "", "simple", true},
+		{"cross-volume-live-equal-substitute", "cross-volume-live-failure", "equal", "simple", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := tc.at
@@ -494,7 +504,13 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			}
 			if tc.bad != "" {
 				var archive string
-				must(t, filepath.WalkDir(filepath.Join(root, "files", ".stversions"), func(path string, entry os.DirEntry, err error) error {
+				walkRoot := filepath.Join(root, "files", ".stversions")
+				retainedPath := filepath.Join(root, "retained-old")
+				if tc.cross {
+					walkRoot = archivePath
+					retainedPath = filepath.Join(archivePath, "retained-old")
+				}
+				must(t, filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, err error) error {
 					if err != nil {
 						return err
 					}
@@ -507,7 +523,7 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 					t.Fatal("no archive to invalidate")
 				}
 				// Preserve the original outside the versioner path.
-				must(t, os.Rename(archive, filepath.Join(root, "retained-old")))
+				must(t, os.Rename(archive, retainedPath))
 				replacement := []byte("bad!")
 				if tc.bad == "equal" {
 					replacement = []byte("old!")
@@ -533,7 +549,7 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 				if !pending || after != before {
 					t.Fatal("ambiguous archive changed intent or sequence")
 				}
-				data, err := os.ReadFile(filepath.Join(root, "retained-old"))
+				data, err := os.ReadFile(retainedPath)
 				must(t, err)
 				if string(data) != "old!" {
 					t.Fatal("retained basis changed")

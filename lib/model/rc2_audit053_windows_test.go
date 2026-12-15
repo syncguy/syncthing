@@ -11,6 +11,7 @@ package model
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"os/exec"
@@ -56,15 +57,17 @@ func audit053ArchiveContains(t *testing.T, root string, data []byte) bool {
 
 func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 	const name = "image"
-	previous, current := []byte("previous generation"), []byte("current generation")
+	previous, current := []byte("archive generation"), []byte("current generation")
 	if root := os.Getenv("ST_AUDIT053_RESTORE_ROOT"); root != "" {
 		kind, at := os.Getenv("ST_AUDIT053_RESTORE_KIND"), os.Getenv("ST_AUDIT053_RESTORE_AT")
 		f, database := stage10NativeFolder(t, root)
 		v := audit053Versioner(t, f, kind)
+		must(t, f.FolderConfiguration.CreateMarker())
+		old := time.Unix(1700000000, 0)
 		writeFile(t, f.mtimefs, name, previous)
+		must(t, f.mtimefs.Chtimes(name, old, old))
 		must(t, v.Archive(name))
 		if kind == "trashcan" {
-			old := time.Unix(1700000000, 0)
 			must(t, os.Chtimes(filepath.Join(root, "files", ".stversions", name), old, old))
 		}
 		versions, err := v.GetVersions()
@@ -73,6 +76,8 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 			t.Fatal("missing archived version")
 		}
 		writeFile(t, f.mtimefs, name, current)
+		must(t, f.mtimefs.Chtimes(name, old, old))
+		must(t, f.scanSubdirs(t.Context(), nil))
 		key := restoreIntentKey(f.folderID, name)
 		saves := 0
 		_, err = versioner.RestoreWithJournal(t.Context(), v, name, versions[name][0].VersionTime,
@@ -153,6 +158,11 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 					t.Log("AUDIT053 manual restore ambiguity: journal and both archives retained; cleanup blocked")
 					return
 				}
+				basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+				must(t, err)
+				if !ok || basis.IsDeleted() || len(basis.Blocks) != 1 {
+					t.Fatal("missing old indexed generation")
+				}
 				must(t, f.reconcileBeforeMutation(t.Context()))
 				want, archived := previous, current
 				if mode == "prepared" || mode == "copying" {
@@ -167,7 +177,18 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 				if pending() {
 					t.Fatal("manual restore recovery not idempotent")
 				}
-				t.Log("AUDIT053 manual restore recovery: bytes retained, intent=0")
+				must(t, f.scanSubdirs(t.Context(), nil))
+				local, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+				must(t, err)
+				h := sha256.Sum256(want)
+				if !ok || local.IsInvalid() || len(local.Blocks) != 1 || !bytes.Equal(local.Blocks[0].Hash, h[:]) {
+					t.Fatal("056-B: working bytes and SQLite block list differ")
+				}
+				rollback := mode == "prepared" || mode == "copying"
+				if local.Version.Equal(basis.Version) != rollback {
+					t.Fatal("056-B: wrong version after commit or rollback")
+				}
+				t.Log("AUDIT053 manual restore recovery: bytes retained, intent=0, SQLite SHA and version verified")
 			})
 		}
 	}

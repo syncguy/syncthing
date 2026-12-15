@@ -121,6 +121,52 @@ def check_restore(node, root, report):
     print("AUDIT052 REST positive control: successful swap through runner", flush=True)
 
 
+def check_same_metadata_restore(root, binary, kind):
+    nodes = []
+    try:
+        for i in range(2):
+            nodes.append(lab.Node(root, i, "mod", binary))
+        for node in nodes:
+            node.configure(nodes, 0)
+        source, peer = nodes
+        config = ET.parse(source.config)
+        folder = config.getroot().find("folder")
+        versioning = ET.SubElement(folder, "versioning", type=kind)
+        lab.setxml(versioning, "cleanupIntervalS", 0)
+        config.write(source.config, encoding="utf-8", xml_declaration=True)
+        current = source.data / lab.FILE
+        archive = source.data / ".stversions" / "payload~20231114-221320.bin"
+        archive.parent.mkdir()
+        old, restored = b"current generation", b"archive generation"
+        current.write_bytes(old)
+        archive.write_bytes(restored)
+        for path in (current, archive):
+            os.chmod(path, 0o600)
+            os.utime(path, (1700000000, 1700000000))
+        for node in nodes:
+            node.start()
+        lab.all_connected(nodes)
+        for node in nodes:
+            lab.wait("initial indexed generation", lambda node=node: node.ready(old))
+        before = source.api(f"db/file?folder={lab.FOLDER}&file={lab.FILE}")["local"]
+        endpoint = f"folder/versions?folder={lab.FOLDER}"
+        selected = source.api(endpoint)[lab.FILE][0]["versionTime"]
+        result = source.api(endpoint, "POST", {lab.FILE: selected})
+        lab.check(result == {}, f"restore failed: {result}")
+        for node in nodes:
+            lab.wait("restored generation reaches peer", lambda node=node: node.ready(restored))
+        after = source.api(f"db/file?folder={lab.FOLDER}&file={lab.FILE}")["local"]
+        lab.check(before["version"] != after["version"], "restore did not publish new version")
+        lab.check(current.stat().st_mtime_ns == 1700000000000000000,
+                  "same-mtime fixture not preserved")
+        snapshots = [node.snapshot(restored, integrity=True) for node in nodes]
+        return {"kind": kind, "result": "PASS", "oldVersion": before["version"],
+                "newVersion": after["version"], "snapshots": snapshots}
+    finally:
+        for node in reversed(nodes):
+            node.stop()
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("binary", "work", "reports"):
@@ -134,6 +180,13 @@ def main():
     try:
         node = lab.Node(root, 0, "mod", args.binary.resolve())
         check_restore(node, root, report)
+        node.stop()
+        report["sameMetadata"] = []
+        for kind in ("simple", "staggered"):
+            case_root = root / kind
+            case_root.mkdir()
+            report["sameMetadata"].append(check_same_metadata_restore(
+                case_root, args.binary.resolve(), kind))
         report["result"] = "PASS"
     except Exception:
         report["error"] = traceback.format_exc()
@@ -149,8 +202,10 @@ def main():
             raise
         finally:
             (reports / "restore-rest.json").write_text(json.dumps(report, indent=2))
-            for log in root.glob("*.log"):
-                (reports / log.name).write_bytes(log.read_bytes())
+            for log in root.rglob("*.log"):
+                target = reports / log.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(log.read_bytes())
     print("FINAL: Audit052REST PASS", flush=True)
 
 

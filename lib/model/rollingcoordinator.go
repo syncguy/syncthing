@@ -47,6 +47,9 @@ type rollingProducer struct {
 	count, next int
 	mode        rollingProducerMode
 	reason      string // terminal admission decision under coordinator lock
+	publishedAt time.Time
+	decisionAt  time.Time
+	drainTime   time.Duration
 	wake        chan struct{}
 	register    func() bool
 	unregister  func()
@@ -57,9 +60,10 @@ type rollingProducer struct {
 }
 
 type rollingIntent struct {
-	p        *rollingProducer
-	deadline time.Time
-	stop     chan struct{}
+	p         *rollingProducer
+	startedAt time.Time
+	deadline  time.Time
+	stop      chan struct{}
 }
 
 type rollingGrant struct {
@@ -108,6 +112,7 @@ func wakeRollingProducer(p *rollingProducer) {
 func (c *rollingCoordinator) publish(p *rollingProducer) {
 	c.mu.Lock()
 	p.wake = make(chan struct{}, 1)
+	p.publishedAt = c.now()
 	p.mode = rollingDirect
 	p.reason = "below_policy"
 	switch {
@@ -134,6 +139,9 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 		}
 	}
 	actions := c.reconcileLocked(nil)
+	if p.mode == rollingDirect && p.decisionAt.IsZero() {
+		p.decisionAt = c.now()
+	}
 	c.mu.Unlock()
 	runRollingActions(actions)
 }
@@ -185,6 +193,7 @@ func (c *rollingCoordinator) changed() {
 func (c *rollingCoordinator) clearIntentLocked(actions []func()) []func() {
 	if d := c.draining; d != nil {
 		c.draining = nil
+		d.p.drainTime += max(0, c.now().Sub(d.startedAt))
 		actions = append(actions, func() { close(d.stop) })
 	}
 	return actions
@@ -199,6 +208,9 @@ func (c *rollingCoordinator) withdrawLocked(p *rollingProducer, mode rollingProd
 		actions = c.clearIntentLocked(actions)
 	}
 	p.mode = mode
+	if p.decisionAt.IsZero() {
+		p.decisionAt = c.now()
+	}
 	return append(actions, func() { wakeRollingProducer(p) })
 }
 
@@ -291,7 +303,8 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 				p = ready
 			} else {
 				p.mode = rollingFrozen
-				d := &rollingIntent{p: p, deadline: c.now().Add(rollingDrainTimeout), stop: make(chan struct{})}
+				started := c.now()
+				d := &rollingIntent{p: p, startedAt: started, deadline: started.Add(rollingDrainTimeout), stop: make(chan struct{})}
 				c.draining = d
 				p.iter.wg.Add(1)
 				return append(actions, func() { go c.watch(d) })
@@ -322,6 +335,7 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 		p.mode = rollingTaken
 		p.reason = "granted"
 		g := &rollingGrant{p: p, first: p.next, grantedAt: c.now()}
+		p.decisionAt = g.grantedAt
 		c.active = g
 		c.lastFolder = p.policy.folder
 		p.iter.detached++

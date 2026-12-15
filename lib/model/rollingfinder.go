@@ -140,6 +140,9 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		if finder != nil {
 			stats = finder.Stats()
 		}
+		for _, block := range result {
+			state.recordRollingReason(block, rollingStopTrace(reason), true)
+		}
 		var candidateElapsed time.Duration
 		if !candidateStart.IsZero() {
 			candidateElapsed = time.Since(candidateStart)
@@ -409,6 +412,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 					predictedRankSavings += preferred
 				}
 				matched++
+				state.recordRollingReason(block, traceMatched, false)
 				found = true
 				break
 			}
@@ -417,10 +421,23 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			switch {
 			case block.Size != len(buf) || block.WeakHash == 0:
 				ineligible++
+				state.recordRollingReason(block, traceInapplicable, false)
 			case len(offsets) == 0:
 				noOffsets++
+				if scanComplete {
+					state.recordRollingReason(block, traceNoOffsets, false)
+				} else {
+					state.recordRollingReason(block, traceScanPrefix, false)
+				}
 			default:
 				exhausted++
+				if finder.Stats().DiscardedHits > 0 {
+					// A global cap count cannot prove which target lost
+					// a matching candidate; retain the ambiguity.
+					state.recordRollingReason(block, traceCapAmbiguous, false)
+				} else {
+					state.recordRollingReason(block, traceSHARejected, false)
+				}
 			}
 			remaining = append(remaining, block)
 		}

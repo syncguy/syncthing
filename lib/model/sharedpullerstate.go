@@ -61,6 +61,7 @@ type sharedPullerState struct {
 	netOwners         int                // reserved, queued, waiting or active network tickets
 	netBytes          int64              // exact bytes held by network tickets
 	positions         []uint8            // 0: free, 1: network-owned, 2: accepted
+	rollingTrace      []byte             // optional bounded position diagnostics; protected by mut
 	activeRequests    int                // requests actually executing on the network
 	rollingActive     bool               // detached producer currently holds the search grant
 	rollingOffer      *rollingProducer   // non-nil only while an original producer is registered
@@ -693,6 +694,9 @@ func (s *sharedPullerState) acceptBlockLocked(idx int, block protocol.BlockInfo,
 		s.copyNeeded--
 	}
 	s.positions[idx] = 2
+	if s.rollingTrace != nil {
+		s.rollingTrace[idx] = s.rollingTrace[idx]&0xf0 | byte(source+2)
+	}
 	s.acceptedBytes += int64(block.Size)
 	s.updated = time.Now()
 	s.available = append(s.available, idx)

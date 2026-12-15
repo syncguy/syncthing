@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -53,16 +52,6 @@ func (s *sharedPullerState) rollingSearchContext(parent context.Context, granted
 		s.mut.Unlock()
 		cancel()
 	}
-}
-
-// rollingDiagnosticTarget records the actual pending order, without changing it.
-type rollingDiagnosticTarget struct {
-	offset     int64
-	weak       uint32
-	candidates int
-	tried      int
-	outcome    string
-	source     int64
 }
 
 func rollingDiagnosticReason(err error, fallback string) string {
@@ -129,7 +118,9 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 	var stopErr error
 	var stats weakhash.Stats
 	var finder *weakhash.Finder
-	var targets []rollingDiagnosticTarget
+	var partialTarget bool
+	var triedReads int64
+	var limiterWait, writerElapsed time.Duration
 	var oldSize int64
 	var scanElapsed time.Duration
 	var candidateStart time.Time
@@ -154,10 +145,10 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			candidateElapsed = time.Since(candidateStart)
 		}
 		partial := 0
-		if processed < len(targets) && targets[processed].outcome == "partial" {
+		if partialTarget {
 			partial = 1
 		}
-		f.sl.InfoContext(ctx, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", state.attemptID,
+		queueRollingLog(f.sl, "Rolling Adler-32 diagnostic", "file", state.file.Name, "attempt", state.attemptID,
 			"reason", reason, "phase", phase, "error", stopErr, "pending", len(blocks),
 			"blockSize", state.file.BlockSize(), "oldSize", oldSize, "newSize", state.file.Size,
 			"processed", processed, "unmatched", len(result), "partial", partial, "untouched", len(blocks)-processed-partial,
@@ -167,24 +158,12 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
 			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "retainedHits", stats.Hits, "weakHits", stats.Hits+stats.DiscardedHits, "capDropped", stats.DiscardedHits,
 			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
-			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
+			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "candidateReadsAttempted", triedReads,
+			"limiterWaitMs", limiterWait.Milliseconds(), "writerMs", writerElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
 		metricRollingSearchStops.WithLabelValues(reason).Inc()
 		metricRollingSearchBytes.WithLabelValues("scan").Add(float64(stats.ScanBytes))
 		metricRollingSearchBytes.WithLabelValues("read").Add(float64(stats.ActualReadBytes))
 		metricRollingSearchBytes.WithLabelValues("verified").Add(float64(int64(verified) * int64(state.file.BlockSize())))
-		if !f.sl.Enabled(ctx, slog.LevelDebug) {
-			return
-		}
-		// Emit bounded chunks only after search ends. Each entry is
-		// target byte offset : weak (hex) : retained candidates : attempted reads : outcome : source offset.
-		for i := 0; i < len(targets); i += 64 {
-			end := min(i+64, len(targets))
-			entries := make([]string, 0, end-i)
-			for _, target := range targets[i:end] {
-				entries = append(entries, fmt.Sprintf("%d:%08x:%d:%d:%s:%d", target.offset, target.weak, target.candidates, target.tried, target.outcome, target.source))
-			}
-			f.sl.DebugContext(ctx, "Rolling Adler-32 diagnostic order", "file", state.file.Name, "attempt", state.attemptID, "first", i, "targets", entries)
-		}
 	}()
 	if len(blocks) > rollingMaxHashes {
 		reason = "too_many_targets"
@@ -198,10 +177,6 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		return blocks
 	}
 
-	targets = make([]rollingDiagnosticTarget, len(blocks))
-	for i, block := range blocks {
-		targets[i] = rollingDiagnosticTarget{offset: block.Offset, weak: block.WeakHash, outcome: "untouched"}
-	}
 	hashes := make([]uint32, 0, len(blocks))
 	for _, block := range blocks {
 		if block.Size == state.file.BlockSize() && block.WeakHash != 0 {
@@ -296,6 +271,16 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		return blocks
 	}
 
+	heartbeat := &rollingHeartbeat{
+		now:  time.Now,
+		last: time.Now(),
+		emit: func(bytes, delta int64, elapsed time.Duration) {
+			queueRollingLog(f.sl, "Rolling Adler-32 progress", "file", state.file.Name, "attempt", state.attemptID,
+				"phase", phase, "readBytes", bytes, "bytesPerSecond", float64(delta)/elapsed.Seconds(),
+				"matched", matched, "pending", len(blocks)-processed, "elapsedMs", time.Since(start).Milliseconds())
+		},
+	}
+	fd = &rollingProgressFile{File: fd, heartbeat: heartbeat}
 	phase = "scan"
 	scanStart := time.Now()
 	finder, err = weakhash.NewFinderWithStats(searchCtx, fd, before.Size(), state.file.BlockSize(), hashes, weakhash.Limits{
@@ -304,7 +289,6 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 	scanElapsed = time.Since(scanStart)
 	if err != nil {
 		reason, stopErr = rollingDiagnosticReason(err, "scan_error"), err
-		f.sl.DebugContext(ctx, "Rolling Adler-32 scan abandoned", "file", name, "error", err)
 		return blocks
 	}
 	scanComplete = stats.ScanBytes == before.Size()
@@ -337,14 +321,12 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			reason, stopErr = "file_failed", err
 			return append(remaining, blocks[i:]...)
 		}
-		target := &targets[i]
-		target.outcome = "partial"
+		partialTarget = true
 		found := false
 		offsets := finder.Offsets(block.WeakHash)
 		preferred := preferredRollingCandidate(prev, block, offsets, stats.ScanBytes, len(buf))
 		prev = rollingPrevious{}
 		if block.Size == len(buf) && block.WeakHash != 0 {
-			target.candidates = len(offsets)
 			if preferred >= 0 {
 				predicted++
 			}
@@ -354,7 +336,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 				readsBefore := finder.Stats().CandidateReads
 				err := finder.ReadCandidate(searchCtx, offset, buf)
 				if finder.Stats().CandidateReads > readsBefore {
-					target.tried++
+					triedReads++
 				}
 				if err != nil {
 					reason, stopErr = rollingDiagnosticReason(err, "candidate_read_error"), err
@@ -396,7 +378,9 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 				// The optional search owns no new writes after its deadline.
 				// A started write must finish, even when that deadline expires.
 				phase = "destination_write"
-				started, err := f.writeRollingBlock(searchCtx, dst, buf, block.Offset)
+				started, wait, write, err := f.writeRollingBlock(searchCtx, dst, buf, block.Offset)
+				limiterWait += wait
+				writerElapsed += write
 				if err != nil {
 					if !started {
 						reason, stopErr = rollingDiagnosticReason(err, "destination_wait_error"), err
@@ -406,21 +390,18 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 					}
 					return append(remaining, blocks[i:]...)
 				}
-				target.source = offset
 				if offset != block.Offset {
 					if !state.acceptCopy(block, pullerFinderShifted) {
 						reason, stopErr = "file_failed", state.failed()
 						return append(remaining, blocks[i:]...)
 					}
 					shifted++
-					target.outcome = "shifted"
 				} else {
 					if !state.acceptCopy(block, pullerFinderSame) {
 						reason, stopErr = "file_failed", state.failed()
 						return append(remaining, blocks[i:]...)
 					}
 					same++
-					target.outcome = "same"
 				}
 				prev = rollingPrevious{valid: true, src: offset, dst: block.Offset, size: block.Size}
 				if rank == 0 && preferred >= 0 {
@@ -435,18 +416,16 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		if !found {
 			switch {
 			case block.Size != len(buf) || block.WeakHash == 0:
-				target.outcome = "ineligible"
 				ineligible++
-			case target.candidates == 0:
-				target.outcome = "no_offsets"
+			case len(offsets) == 0:
 				noOffsets++
 			default:
-				target.outcome = "no_match"
 				exhausted++
 			}
 			remaining = append(remaining, block)
 		}
 		processed++
+		partialTarget = false
 		phase = "candidates"
 	}
 	phase = "done"
@@ -458,10 +437,14 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 
 // writeRollingBlock includes the limiter wait in the search deadline and
 // rechecks it at the writer boundary, after the limiter was obtained.
-func (f *sendReceiveFolder) writeRollingBlock(ctx context.Context, dst *lockedWriterAt, buf []byte, offset int64) (bool, error) {
+func (f *sendReceiveFolder) writeRollingBlock(ctx context.Context, dst *lockedWriterAt, buf []byte, offset int64) (bool, time.Duration, time.Duration, error) {
+	start := time.Now()
 	if err := f.writeLimiter.TakeWithContext(ctx, 1); err != nil {
-		return false, err
+		return false, time.Since(start), 0, err
 	}
 	defer f.writeLimiter.Give(1)
-	return dst.writeBeforeDeadline(ctx, buf, offset)
+	wait := time.Since(start)
+	writeStart := time.Now()
+	started, err := dst.writeBeforeDeadline(ctx, buf, offset)
+	return started, wait, time.Since(writeStart), err
 }

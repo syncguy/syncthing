@@ -1,0 +1,158 @@
+name: RC2 audit 048 - independent regressions
+
+on:
+  push:
+    branches: [rolling-adler32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-048-1:
+    strategy:
+      fail-fast: false
+      matrix:
+        threshold: [0, 1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Build exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/d3-directory"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/d3-directory/source.txt"
+          go version | tee "$RUNNER_TEMP/d3-directory/go-version.txt"
+          go run build.go assets
+          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/d3-syncthing" ./cmd/syncthing
+          sha256sum "$RUNNER_TEMP/d3-syncthing" | tee "$RUNNER_TEMP/d3-directory/binary-sha256.txt"
+      - name: TestPullDirectoryToFileIntent (no faults, OFF/ON configuration)
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -c '
+            set -eu
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4" --threshold "$5" --audit-same-content
+          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/d3-directory-work" "$RUNNER_TEMP/d3-directory" ${{ matrix.threshold }} 2>&1 | tee "$RUNNER_TEMP/d3-directory/test.log"
+          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/d3-directory/test.log"
+      - name: Preserve D3.1 evidence even on FAIL
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: audit-048-1-${{ matrix.threshold }}-${{ github.sha }}
+          path: ${{ runner.temp }}/d3-directory/
+          if-no-files-found: error
+          retention-days: 14
+
+  audit-048-2-4:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        risk: ["048-2", "048-4"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Run independent risk regression
+        shell: pwsh
+        env:
+          RISK: ${{ matrix.risk }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
+          $reports = Join-Path $env:RUNNER_TEMP 'audit048'
+          New-Item -ItemType Directory -Force -Path $reports | Out-Null
+          git rev-parse HEAD | Tee-Object "$reports/source.txt"
+          go version | Tee-Object "$reports/go-version.txt"
+          if ($env:RISK -eq '048-2') {
+            $test = 'TestAudit048RenameRetainsModifiedSource'
+            $pkg = './lib/model'
+          } elseif ($env:RISK -eq '048-4') {
+            $test = 'TestAudit048MissingVersionPreservesCurrent'
+            $pkg = './lib/versioner'
+          } else { throw "Unknown risk" }
+          go test -p 2 -count=1 -v -timeout 8m -run "^$test$" $pkg 2>&1 | Tee-Object "$reports/test.log"
+          if ($LASTEXITCODE -ne 0) { throw "Regression failed: $env:RISK" }
+          if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing expected test PASS" }
+      - name: Preserve regression evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: audit-${{ matrix.risk }}-${{ matrix.os }}-${{ github.sha }}
+          path: ${{ runner.temp }}/audit048/
+          if-no-files-found: error
+          retention-days: 14
+
+  audit-048-3:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CGO_ENABLED: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "~1.26.0"
+          cache: true
+      - name: Native NTFS and CGO preflight, mandatory process boundaries
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
+          $reports = Join-Path $env:RUNNER_TEMP 'audit048-3'
+          New-Item -ItemType Directory -Force -Path $reports | Out-Null
+          git rev-parse HEAD | Tee-Object "$reports/source.txt"
+          go version | Tee-Object "$reports/go-version.txt"
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
+          "Native test volume: $($drive.Name) filesystem=$($drive.DriveFormat)" | Tee-Object "$reports/environment.txt"
+          if ($drive.DriveFormat -ne 'NTFS') { throw "NOT TESTED: native NTFS unavailable" }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path 'C:\mingw64\bin\gcc.exe') { $env:PATH = "C:\mingw64\bin;$env:PATH" }
+          }
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "NOT TESTED: native GCC unavailable" }
+          gcc --version | Tee-Object -Append "$reports/environment.txt"
+          go env GOOS GOARCH CGO_ENABLED CC | Tee-Object -Append "$reports/environment.txt"
+          if ((go env CGO_ENABLED) -ne '1' -or (go env GOOS) -ne 'windows') { throw "NOT TESTED: CGO/Windows unavailable" }
+          $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
+          if ($LASTEXITCODE -ne 0 -or $files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go') { throw "NOT TESTED: CGO SQLite driver not selected" }
+          $files | Tee-Object -Append "$reports/environment.txt"
+          go test -p 2 -count=1 -v -timeout 12m -run '^TestAudit048WindowsPreservedBasisRecovery$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
+          if ($LASTEXITCODE -ne 0) { throw "048-3 regression failed" }
+          foreach ($boundary in @('archive-before-install','conflict-before-install')) {
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
+            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestAudit048WindowsPreservedBasisRecovery/$boundary ")) { throw "Missing process boundary PASS: $boundary" }
+          }
+      - name: Preserve Windows evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stage10d-native-${{ github.sha }}
+          path: ${{ runner.temp }}/stage10d/
+          if-no-files-found: error
+          retention-days: 14

@@ -116,3 +116,14 @@ func registerFolderMetrics(folderID string) {
 	metricFolderProcessedBytesTotal.WithLabelValues(folderID, metricSourceSkipped)
 	metricFolderConflictsTotal.WithLabelValues(folderID)
 }
+
+
+// Export an explicit zero even before any Finder activity. A qualification
+// client can distinguish a present, idle instrument from a missing metric.
+func init() {
+	metricRollingDecisions.WithLabelValues("disabled_or_ineligible")
+	metricRollingSearchStops.WithLabelValues("not_started")
+	for _, phase := range []string{"scan", "read", "verified"} {
+		metricRollingSearchBytes.WithLabelValues(phase)
+	}
+}

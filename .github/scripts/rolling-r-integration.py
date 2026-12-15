@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -80,6 +81,104 @@ def fields(raw):
             raise AssertionError(f"unsupported protobuf wire type {wire}")
         yield number, value
 
+ROLLING_METRIC_PREFIX = "syncthing_model_rolling_"
+ROLLING_FAMILIES = ("decisions_total", "search_stops_total",
+                    "search_bytes_total", "log_dropped_total")
+
+
+def parse_rolling_metrics(raw):
+    counters = {}
+    start = None
+    for line in raw.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("process_start_time_seconds "):
+            start = float(line.split()[1])
+            continue
+        if not line.startswith(ROLLING_METRIC_PREFIX):
+            continue
+        match = re.fullmatch(r'(\w+)(\{[^}]*\})?\s+(\S+)(?:\s+\S+)?', line)
+        if not match:
+            raise ValueError("malformed rolling counter")
+        name, labels, value = match.groups()
+        family = name.removeprefix(ROLLING_METRIC_PREFIX)
+        if family not in ROLLING_FAMILIES:
+            continue
+        value = float(value)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("invalid rolling counter")
+        key = family + (labels or "")
+        if key in counters:
+            raise ValueError("duplicate rolling counter")
+        counters[key] = value
+    required = {"decisions_total{reason=\"disabled_or_ineligible\"}",
+                "search_stops_total{reason=\"not_started\"}",
+                "search_bytes_total{phase=\"scan\"}",
+                "search_bytes_total{phase=\"read\"}",
+                "search_bytes_total{phase=\"verified\"}", "log_dropped_total"}
+    if start is None or not math.isfinite(start) or start <= 0 or not required <= counters.keys():
+        raise ValueError("required rolling/process metrics unavailable")
+    return start, counters
+
+
+def rolling_delta(before, after):
+    if before is None or after is None:
+        return {"status": "UNKNOWN", "reason": "required metrics unavailable"}
+    if before["identity"] != after["identity"]:
+        return {"status": "UNKNOWN", "reason": "process changed"}
+    a, b = before["counters"], after["counters"]
+    if not a.keys() <= b.keys():
+        return {"status": "UNKNOWN", "reason": "counter disappeared"}
+    delta = {name: value - a.get(name, 0) for name, value in b.items()}
+    if any(value < 0 for value in delta.values()):
+        return {"status": "UNKNOWN", "reason": "counter reset"}
+    return {"status": "MEASURED", "delta": delta}
+
+
+def off_evidence(measured, logged_reads=0, logged_matches=0):
+    if measured["status"] != "MEASURED":
+        return measured
+    delta = measured["delta"]
+    disabled = 'decisions_total{reason="disabled_or_ineligible"}'
+    if any(value > 0 for name, value in delta.items()
+           if name != disabled and name != "log_dropped_total"):
+        return {"status": "FAIL", "reason": "Finder work/decision while OFF", "delta": delta}
+    if delta.get("log_dropped_total", 0) or logged_reads or logged_matches:
+        return {"status": "UNKNOWN", "reason": "inconsistent or lost diagnostic evidence", "delta": delta}
+    if delta.get(disabled, 0) <= 0:
+        return {"status": "UNKNOWN", "reason": "no disabled decision for the transfer", "delta": delta}
+    return {"status": "PASS", "delta": delta}
+
+
+def check_off_controls():
+    # A zero-match log is not proof of zero reading. Exercise missing,
+    # reset, delayed and dropped evidence independently of the real pair.
+    raw = '\n'.join([
+        'process_start_time_seconds 123',
+        ROLLING_METRIC_PREFIX + 'decisions_total{reason="disabled_or_ineligible"} 0',
+        ROLLING_METRIC_PREFIX + 'search_stops_total{reason="not_started"} 0',
+        ROLLING_METRIC_PREFIX + 'search_bytes_total{phase="scan"} 0',
+        ROLLING_METRIC_PREFIX + 'search_bytes_total{phase="read"} 0',
+        ROLLING_METRIC_PREFIX + 'search_bytes_total{phase="verified"} 0',
+        ROLLING_METRIC_PREFIX + 'log_dropped_total 0'])
+    start, counters = parse_rolling_metrics(raw)
+    before = {"identity": (1, start), "counters": counters}
+    after = {"identity": (1, start), "counters": dict(counters)}
+    after["counters"]['decisions_total{reason="disabled_or_ineligible"}'] = 1
+    measured = rolling_delta(before, after)
+    check(off_evidence(measured)["status"] == "PASS", "true OFF control")
+    check(off_evidence(measured, logged_reads=1)["status"] == "UNKNOWN", "delayed log control")
+    check(off_evidence(rolling_delta(before, None))["status"] == "UNKNOWN", "missing scrape control")
+    after["counters"]['search_bytes_total{phase="read"}'] = 1
+    check(off_evidence(rolling_delta(before, after))["status"] == "FAIL", "read without match control")
+    after["counters"]['search_bytes_total{phase="read"}'] = 0
+    after["counters"]["log_dropped_total"] = 1
+    check(off_evidence(rolling_delta(before, after))["status"] == "UNKNOWN", "dropped log control")
+    after["identity"] = (2, start + 1)
+    check(rolling_delta(before, after)["status"] == "UNKNOWN", "process change control")
+    print("AUDIT056 OFF controls: true OFF, read without match, delayed/dropped log, missing metrics, process change", flush=True)
+
+
 class Node:
     def __init__(self, root, number, kind, binary):
         self.name = f"n{number}"
@@ -108,6 +207,7 @@ class Node:
         check(self.id and self.key, "missing identity/API key")
 
     def configure(self, nodes, threshold):
+        self.configured_threshold = threshold
         tree = ET.parse(self.config)
         root = tree.getroot()
         for el in root.findall("folder") + root.findall("device"):
@@ -252,6 +352,24 @@ class Node:
                   f"{self.name}: local weak expected {expected}, got {local[0]}")
         return {"node":self.name, "local":local[0], "rows":rows}
 
+    def rolling_metrics(self):
+        if self.kind != "mod":
+            return None
+        try:
+            if self.proc is None or self.proc.poll() is not None:
+                return None
+            pid = self.proc.pid
+            request = urllib.request.Request(f"http://127.0.0.1:{self.port}/metrics",
+                                             headers={"X-API-Key": self.key})
+            with API.open(request, timeout=3) as response:
+                start, counters = parse_rolling_metrics(response.read().decode("utf-8"))
+            if self.proc is None or self.proc.pid != pid or self.proc.poll() is not None:
+                return None
+            return {"identity": (pid, start), "counters": counters}
+        except (OSError, ValueError) as exc:
+            print(f"{self.name}: rolling metrics unavailable: {exc}", flush=True)
+            return None
+
     def mark(self):
         return self.log.stat().st_size
 
@@ -261,6 +379,7 @@ class Node:
             return f.read().decode("utf-8", errors="replace")
 
     def threshold(self, value):
+        self.configured_threshold = value
         f = self.api(f"config/folders/{FOLDER}")
         f["weakHashMinSizeMiB"] = value
         self.api(f"config/folders/{FOLDER}", "PUT", f)
@@ -274,6 +393,7 @@ class Node:
 
 def phase(nodes, data, label, report):
     mark = [n.mark() for n in nodes]
+    rolling_before = [n.rolling_metrics() for n in nodes]
     start = time.monotonic()
     src = nodes[0]
     path = src.data / FILE
@@ -316,6 +436,10 @@ def phase(nodes, data, label, report):
             check(local + downloaded == len(s["local"]["sizes"]), f"{n.name}: block accounting")
             shifted = sum(int(v) for v in re.findall(r'Rolling Adler-32 diagnostic \(.*?\bshifted=(\d+)', log))
             finder_reads = sum(int(v) for v in re.findall(r'Rolling Adler-32 diagnostic \(.*?\bactualReadBytes=(\d+)', log))
+            measured = rolling_delta(rolling_before[i], n.rolling_metrics())
+            s["finderMetrics"] = measured
+            if n.kind == "mod" and n.configured_threshold == 0:
+                s["offEvidence"] = off_evidence(measured, finder_reads, shifted)
             # Prove that the two fixture generations share no aligned block SHA.
             blocksize = s["local"]["sizes"][0]
             if label == "generation2":
@@ -335,6 +459,9 @@ def phase(nodes, data, label, report):
         entry["nodes"].append(s)
     report["phases"].append(entry)
     print(json.dumps(entry, ensure_ascii=False), flush=True)
+    for s in entry["nodes"]:
+        if "offEvidence" in s:
+            check(s["offEvidence"]["status"] == "PASS", f"OFF evidence: {s['offEvidence']}")
     return entry
 
 def all_connected(nodes):
@@ -426,6 +553,7 @@ def case(root, topology, mode, binaries, report):
         check(not report.get("cleanupErrors"), f"cleanup failed: {report.get('cleanupErrors')}")
 
 def main():
+    check_off_controls()
     p = argparse.ArgumentParser()
     p.add_argument("--original", type=Path, required=True)
     p.add_argument("--modified", type=Path, required=True)

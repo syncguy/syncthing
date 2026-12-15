@@ -313,7 +313,7 @@ func dupDirTree(srcFs, dstFs fs.Filesystem, path string) error {
 
 // Restore only a pre-existing requested version. In particular, a version
 // created while saving the current file must never satisfy the lookup.
-func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath string, versionTime time.Time, tagger fileTagger) (retErr error) {
+func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath string, versionTime time.Time, tagger fileTagger, journal ...*restoreJournal) (retErr error) {
 	filePath = osutil.NativeFilename(filePath)
 	versionTime = versionTime.Truncate(time.Second)
 	tagged := tagger(filePath, versionTime.In(time.Local).Format(TimeFormat))
@@ -431,6 +431,25 @@ func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath str
 	}()
 	now := time.Now()
 	backup := ""
+	plannedBackup := ""
+	if current != nil {
+		switch {
+		case current.IsSymlink():
+			plannedBackup = fs.TempName(filePath + ".restore-link")
+		case trash:
+			plannedBackup = fs.TempName(filePath)
+		default:
+			if tagger(filePath, now.Format(TimeFormat)) == sourceFile {
+				now = now.Add(time.Second)
+			}
+			plannedBackup = tagger(filePath, now.Format(TimeFormat))
+		}
+	}
+	if len(journal) != 0 {
+		if err := journal[0].prepare(src, dst, filePath, sourceFile, temp, plannedBackup, versionTime, now, trash, source, prepared, current); err != nil {
+			return err
+		}
+	}
 	if current != nil {
 		if err := same(dst, filePath, current); err != nil {
 			return err
@@ -471,6 +490,11 @@ func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath str
 			if err != nil {
 				return fmt.Errorf("archiving current file: %w", err)
 			}
+		}
+	}
+	if len(journal) != 0 {
+		if err := journal[0].sealBackup(src, dst); err != nil {
+			return err
 		}
 	}
 	if _, err := dst.Lstat(filePath); !fs.IsNotExist(err) {

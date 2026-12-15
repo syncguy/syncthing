@@ -7,13 +7,16 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/protocol"
+	protocolmocks "github.com/syncthing/syncthing/lib/protocol/mocks"
 	"github.com/syncthing/syncthing/lib/semaphore"
 )
 
@@ -207,4 +210,171 @@ func TestRequestLimiterOutstandingResponses(t *testing.T) {
 			assert(wantDevice, globalCapacity)
 		})
 	}
+}
+
+// Use real BEP transport on two TCP sockets, forwarding only Request to the
+// production model. Hold the responses before handing them to the protocol
+// writer, then exercise its normal and disconnected send paths.
+type limiterTCPModel struct {
+	protocol.Model
+	request func(protocol.Connection, *protocol.Request) (protocol.RequestResponse, error)
+}
+
+func (m limiterTCPModel) ClusterConfig(protocol.Connection, *protocol.ClusterConfig) error {
+	return nil
+}
+
+func (m limiterTCPModel) Closed(protocol.Connection, error) {}
+
+func (m limiterTCPModel) Request(c protocol.Connection, req *protocol.Request) (protocol.RequestResponse, error) {
+	return m.request(c, req)
+}
+
+type limiterTCPResponse struct {
+	protocol.RequestResponse
+	released chan struct{}
+}
+
+func (r limiterTCPResponse) Close() {
+	r.RequestResponse.Close()
+	close(r.released)
+}
+
+func TestRequestLimiterTCPResponses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	w, fcfg := newDefaultCfgWrapper(t)
+	waiter, err := w.Modify(func(cfg *config.Configuration) {
+		_, i, _ := cfg.Device(device1)
+		cfg.Devices[i].MaxRequestKiB = 2
+	})
+	must(t, err)
+	waiter.Wait()
+	const name = "image"
+	payload := bytes.Repeat([]byte{42}, 768)
+	hash := sha256.Sum256(payload)
+	writeFile(t, fcfg.Filesystem(), name, payload)
+	m := setupModel(t, w)
+	defer cleanupModel(m)
+	m.mut.RLock()
+	limiter := m.connRequestLimiters[device1]
+	m.mut.RUnlock()
+	global := m.globalRequestLimiter
+	capacity := global.Available()
+
+	type result struct {
+		data []byte
+		err  error
+	}
+	type pair struct {
+		socket   net.Conn
+		server   protocol.Connection
+		ready    chan struct{}
+		gate     chan struct{}
+		released chan struct{}
+		done     chan result
+	}
+	wait := func(ch <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
+	start := func(id string) pair {
+		t.Helper()
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		must(t, err)
+		defer listener.Close()
+		clientSocket, err := (&net.Dialer{}).DialContext(ctx, "tcp4", listener.Addr().String())
+		must(t, err)
+		t.Cleanup(func() { clientSocket.Close() })
+		serverSocket, err := listener.Accept()
+		must(t, err)
+		t.Cleanup(func() { serverSocket.Close() })
+		p := pair{
+			socket:   clientSocket,
+			ready:    make(chan struct{}),
+			gate:     make(chan struct{}),
+			released: make(chan struct{}),
+			done:     make(chan result, 1),
+		}
+		serverModel := limiterTCPModel{
+			request: func(c protocol.Connection, req *protocol.Request) (protocol.RequestResponse, error) {
+				res, err := m.Request(c, req)
+				if err != nil {
+					return nil, err
+				}
+				close(p.ready)
+				select {
+				case <-p.gate:
+				case <-ctx.Done():
+				}
+				return limiterTCPResponse{RequestResponse: res, released: p.released}, nil
+			},
+		}
+		serverInfo := new(protocolmocks.ConnectionInfo)
+		serverInfo.ConnectionIDReturns(id + "-server")
+		clientInfo := new(protocolmocks.ConnectionInfo)
+		clientInfo.ConnectionIDReturns(id + "-client")
+		p.server = protocol.NewConnection(device1, serverSocket, serverSocket, serverSocket, serverModel, serverInfo, protocol.CompressionNever, protocol.NewKeyGenerator())
+		client := protocol.NewConnection(myID, clientSocket, clientSocket, clientSocket, limiterTCPModel{}, clientInfo, protocol.CompressionNever, protocol.NewKeyGenerator())
+		p.server.Start()
+		client.Start()
+		p.server.ClusterConfig(&protocol.ClusterConfig{}, nil)
+		client.ClusterConfig(&protocol.ClusterConfig{}, nil)
+		go func() {
+			data, err := client.Request(ctx, &protocol.Request{Folder: "default", Name: name, Size: len(payload), Hash: hash[:]})
+			p.done <- result{data, err}
+		}()
+		return p
+	}
+	first := start("first")
+	second := start("second")
+	wait(first.ready, "first response")
+	wait(second.ready, "second response")
+	if limiter.Available() != 512 || global.Available() != capacity-1536 {
+		t.Fatal("two TCP responses did not share the device and global limits")
+	}
+	waiter, err = w.Modify(func(cfg *config.Configuration) {
+		_, i, _ := cfg.Device(device1)
+		cfg.Devices[i].MaxRequestKiB = 1
+	})
+	must(t, err)
+	waiter.Wait()
+	if limiter.Available() != 0 {
+		t.Fatal("resize lost outstanding TCP response debt")
+	}
+	must(t, first.socket.Close())
+	wait(first.server.Closed(), "TCP disconnect")
+	close(first.gate)
+	wait(first.released, "disconnected response release")
+	if limiter.Available() != 256 || global.Available() != capacity-768 {
+		t.Fatal("disconnect did not release exactly one response")
+	}
+	select {
+	case got := <-first.done:
+		if got.err == nil {
+			t.Fatal("disconnected request unexpectedly succeeded")
+		}
+	case <-ctx.Done():
+		t.Fatal("disconnected request did not return")
+	}
+	close(second.gate)
+	wait(second.released, "successful response release")
+	select {
+	case got := <-second.done:
+		must(t, got.err)
+		if !bytes.Equal(got.data, payload) {
+			t.Fatal("incorrect TCP response payload")
+		}
+	case <-ctx.Done():
+		t.Fatal("second request did not return")
+	}
+	if limiter.Available() != 1024 || global.Available() != capacity {
+		t.Fatal("response accounting debt leaked")
+	}
+	must(t, second.socket.Close())
+	wait(second.server.Closed(), "second TCP disconnect")
 }

@@ -308,6 +308,7 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 		if kind := os.Getenv("ST_AUDIT048_CHILD_VERSIONER"); kind != "" {
 			cfg := f.FolderConfiguration
 			cfg.Versioning.Type = kind
+			cfg.Versioning.FSPath = os.Getenv("ST_AUDIT048_CHILD_ARCHIVE_PATH")
 			cfg.Versioning.Params = map[string]string{"keep": "5"}
 			f.FolderConfiguration = cfg
 			v, err := versioner.New(cfg)
@@ -358,34 +359,62 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		at   string
-		bad  string
-		kind string
+		name  string
+		at    string
+		bad   string
+		kind  string
+		cross bool
 	}{
-		{"archive-before-install", "archive-before-install", "", "simple"},
-		{"conflict-before-install", "conflict-before-install", "", ""},
-		{"archive-missing", "archive-before-install", "missing", "simple"},
-		{"archive-replaced", "archive-before-install", "replaced", "simple"},
-		{"archive-equal-substitute", "archive-before-install", "equal", "simple"},
-		{"simple-before-receipt", "archive-before-receipt", "", "simple"},
-		{"simple-after-install", "archive-after-install", "", "simple"},
-		{"staggered-before-receipt", "archive-before-receipt", "", "staggered"},
-		{"staggered-before-install", "archive-before-install", "", "staggered"},
-		{"staggered-after-install", "archive-after-install", "", "staggered"},
-		{"trashcan-before-receipt", "archive-before-receipt", "", "trashcan"},
-		{"trashcan-before-install", "archive-before-install", "", "trashcan"},
-		{"trashcan-after-install", "archive-after-install", "", "trashcan"},
+		{"archive-before-install", "archive-before-install", "", "simple", false},
+		{"conflict-before-install", "conflict-before-install", "", "", false},
+		{"archive-missing", "archive-before-install", "missing", "simple", false},
+		{"archive-replaced", "archive-before-install", "replaced", "simple", false},
+		{"archive-equal-substitute", "archive-before-install", "equal", "simple", false},
+		{"simple-before-receipt", "archive-before-receipt", "", "simple", false},
+		{"simple-after-install", "archive-after-install", "", "simple", false},
+		{"staggered-before-receipt", "archive-before-receipt", "", "staggered", false},
+		{"staggered-before-install", "archive-before-install", "", "staggered", false},
+		{"staggered-after-install", "archive-after-install", "", "staggered", false},
+		{"trashcan-before-receipt", "archive-before-receipt", "", "trashcan", false},
+		{"trashcan-before-install", "archive-before-install", "", "trashcan", false},
+		{"trashcan-after-install", "archive-after-install", "", "trashcan", false},
+		{"cross-volume-before-install", "archive-before-install", "", "simple", true},
+		{"cross-volume-before-receipt", "archive-before-receipt", "", "simple", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := tc.at
 			root := t.TempDir()
+			archivePath := ""
+			if tc.cross {
+				second := os.Getenv("ST_AUDIT053_SECOND_VOLUME")
+				if second == "" {
+					t.Skip("NOT TESTED: no writable independent NTFS volume available")
+				}
+				var err error
+				archivePath, err = os.MkdirTemp(second, "archive-")
+				must(t, err)
+				t.Cleanup(func() { must(t, os.RemoveAll(archivePath)) })
+				workingFS := fs.NewFilesystem(fs.FilesystemTypeBasic, root)
+				archiveFS := fs.NewFilesystem(fs.FilesystemTypeBasic, archivePath)
+				wi, err := workingFS.Lstat(".")
+				must(t, err)
+				ai, err := archiveFS.Lstat(".")
+				must(t, err)
+				wid, err := fs.InstallObjectIdentity(workingFS, ".", wi)
+				must(t, err)
+				aid, err := fs.InstallObjectIdentity(archiveFS, ".", ai)
+				must(t, err)
+				if strings.Split(wid, ":")[1] == strings.Split(aid, ":")[1] {
+					t.Skip("NOT TESTED: candidate archive volume has the same native NTFS volume ID")
+				}
+				t.Log("AUDIT053 independent native NTFS volume confirmed")
+			}
 			exe, err := os.Executable()
 			must(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit048WindowsPreservedBasisRecovery$", "-test.v")
-			cmd.Env = append(os.Environ(), "ST_AUDIT048_CHILD_ROOT="+root, "ST_AUDIT048_CHILD_BOUNDARY="+at, "ST_AUDIT048_CHILD_VERSIONER="+tc.kind)
+			cmd.Env = append(os.Environ(), "ST_AUDIT048_CHILD_ROOT="+root, "ST_AUDIT048_CHILD_BOUNDARY="+at, "ST_AUDIT048_CHILD_VERSIONER="+tc.kind, "ST_AUDIT048_CHILD_ARCHIVE_PATH="+archivePath)
 			output, err := cmd.CombinedOutput()
 			t.Logf("child output:\n%s", output)
 			var exit *exec.ExitError
@@ -396,6 +425,7 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			if tc.kind != "" {
 				cfg := f.FolderConfiguration
 				cfg.Versioning.Type = tc.kind
+				cfg.Versioning.FSPath = archivePath
 				cfg.Versioning.Params = map[string]string{"keep": "5"}
 				f.FolderConfiguration = cfg
 				v, err := versioner.New(cfg)
@@ -421,7 +451,11 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			}
 			retainedOld := func() bool {
 				found := false
-				must(t, filepath.WalkDir(filepath.Join(root, "files"), func(path string, entry os.DirEntry, err error) error {
+				walkRoot := filepath.Join(root, "files")
+				if tc.cross {
+					walkRoot = archivePath
+				}
+				must(t, filepath.WalkDir(walkRoot, func(path string, entry os.DirEntry, err error) error {
 					if err != nil {
 						return err
 					}
@@ -440,6 +474,23 @@ func TestAudit048WindowsPreservedBasisRecovery(t *testing.T) {
 			}
 			if !retainedOld() {
 				t.Fatal("fixture missing preserved old bytes")
+			}
+			if tc.cross && at == "archive-before-receipt" {
+				before, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				if err := f.reconcileBeforeMutation(t.Context()); err == nil {
+					t.Fatal("cross-volume copy without sealed identity accepted")
+				}
+				pending, err := f.hasInstallIntents()
+				must(t, err)
+				after, err := database.GetDeviceSequence(f.folderID, protocol.LocalDeviceID)
+				must(t, err)
+				if !pending || after != before || !retainedOld() {
+					t.Fatal("ambiguous cross-volume recovery lost evidence")
+				}
+				must(t, equalContents(f.mtimefs, fs.TempName("image"), []byte("new!")))
+				t.Log("AUDIT053 cross-volume unsealed copy retained, recovery blocked")
+				return
 			}
 			if tc.bad != "" {
 				var archive string

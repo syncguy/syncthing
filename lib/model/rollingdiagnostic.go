@@ -7,10 +7,12 @@
 package model
 
 import (
+	"encoding/hex"
 	"log/slog"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/protocol"
 )
 
 const (
@@ -74,4 +76,82 @@ func (f *rollingProgressFile) ReadAt(p []byte, off int64) (int, error) {
 	n, err := f.File.ReadAt(p, off)
 	f.heartbeat.read(n)
 	return n, err
+}
+
+// Position trace V1 is bounded to one byte per target position. The low
+// nibble is the accepted source (1=temp, 2..7=the pullerSource enum + 2).
+// The high nibble records the Finder admission/search decision. Zero is
+// deliberately UNKNOWN; it is never interpreted as zero work or a miss.
+type rollingTraceReason uint8
+
+const (
+	traceUnknown rollingTraceReason = iota
+	traceInapplicable
+	traceReserved
+	traceAdmission
+	traceScanPrefix
+	traceNoOffsets
+	traceSHARejected
+	traceCapAmbiguous
+	traceBudget
+	traceInterrupted
+	traceMatched
+)
+
+func (s *sharedPullerState) enableRollingTrace() {
+	if len(s.file.Blocks) == 0 || len(s.file.Blocks) > rollingMaxHashes {
+		return
+	}
+	s.rollingTrace = make([]byte, len(s.file.Blocks))
+	for _, idx := range s.available {
+		s.rollingTrace[idx] = 1
+	}
+}
+
+// One short state-only update. It must not change ownership or the outcome
+// of a transfer if diagnostic information is missing.
+func (s *sharedPullerState) recordRollingReason(block protocol.BlockInfo, reason rollingTraceReason, onlyUnknown bool) {
+	if s.rollingTrace == nil {
+		return
+	}
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	idx, err := s.targetIndexLocked(block)
+	if err != nil {
+		return
+	}
+	if onlyUnknown && s.rollingTrace[idx]>>4 != 0 {
+		return
+	}
+	s.rollingTrace[idx] = s.rollingTrace[idx]&0x0f | byte(reason)<<4
+}
+
+func (s *sharedPullerState) rollingTraceSnapshot() string {
+	s.mut.RLock()
+	defer s.mut.RUnlock()
+	return hex.EncodeToString(s.rollingTrace)
+}
+
+func rollingAdmissionTrace(reason string) rollingTraceReason {
+	switch reason {
+	case "below_policy", "invalid_geometry", "invalid_basis", "no_hashes":
+		return traceInapplicable
+	case "too_many_targets":
+		return traceBudget
+	case "cancelled", "deadline", "file_failed", "reserve_failed", "stale", "basis_changed":
+		return traceInterrupted
+	default:
+		return traceAdmission
+	}
+}
+
+func rollingStopTrace(reason string) rollingTraceReason {
+	switch reason {
+	case "sha_budget", "read_budget", "too_many_targets":
+		return traceBudget
+	case "invalid_source", "no_hashes":
+		return traceInapplicable
+	default:
+		return traceInterrupted
+	}
 }

@@ -890,3 +890,98 @@ func TestProgressEmitterOutgoingPromotionGate(t *testing.T) {
 		t.Fatal("empty subscription was discarded")
 	}
 }
+
+// A subscription can disappear and return before Serve gets its next tick.
+// The receiver has already invalidated F; H and the other peer must retain
+// their histories. F needs a full replay, not just subsequent deltas.
+func TestProgressEmitterFolderResubscribe(t *testing.T) {
+	for _, mode := range []string{"completed-forget", "interrupted-forget", "before-tick"} {
+		t.Run(mode, func(t *testing.T) {
+			c, cancel := newConfigWrapper(config.Configuration{Version: config.CurrentVersion})
+			defer os.Remove(c.ConfigPath())
+			defer cancel()
+			cfg := c.RawCopy()
+			cfg.Options.ProgressUpdateIntervalS = 60
+			cfg.Options.TempIndexMinBlocks = 0
+			p := NewProgressEmitter(c, events.NoopLogger)
+			defer p.timer.Stop()
+			p.CommitConfiguration(config.Configuration{}, cfg)
+			p.tick()
+			first := newFakeConnection(device1, nil)
+			second := newFakeConnection(device2, nil)
+			p.temporaryIndexSubscribe(first, []string{"F", "H"})
+			p.temporaryIndexSubscribe(second, []string{"F", "H"})
+			const size = protocol.MinBlockSize
+			version := (protocol.Vector{}).Update(device1.Short())
+			file := protocol.FileInfo{
+				Name: "image", Size: 3 * size, RawBlockSize: size, Version: version,
+				Blocks: []protocol.BlockInfo{
+					{Size: size, Hash: []byte{1}},
+					{Offset: size, Size: size, Hash: []byte{2}},
+					{Offset: 2 * size, Size: size, Hash: []byte{3}},
+				},
+			}
+			for _, folder := range []string{"F", "H"} {
+				state := newSharedPullerState(file, nil, folder, "", file.Blocks, nil, false, false, protocol.FileInfo{}, false, false)
+				state.startProducer()
+				if !state.acceptCopy(file.Blocks[0], pullerNativeOther) || !state.acceptCopy(file.Blocks[2], pullerNativeOther) {
+					t.Fatal(state.failed())
+				}
+				p.Register(state)
+			}
+			receivers := map[protocol.DeviceID]*deviceDownloadState{
+				device1: newDeviceDownloadState(),
+				device2: newDeviceDownloadState(),
+			}
+			apply := func(updates []progressUpdate) {
+				t.Helper()
+				for _, update := range updates {
+					receivers[update.conn.DeviceID()].Update(update.folder, update.updates)
+				}
+			}
+			_, _, updates := p.tick()
+			apply(updates)
+			for _, receiver := range receivers {
+				if !receiver.Has("F", "image", version, 2) || !receiver.Has("H", "image", version, 2) {
+					t.Fatal("missing initial announcements")
+				}
+			}
+			p.temporaryIndexSubscribe(first, []string{"H"})
+			receivers[device1].ForgetFolder("F")
+			if mode != "before-tick" {
+				_, _, updates = p.tick()
+				if len(updates) != 1 || updates[0].conn != first || updates[0].folder != "F" ||
+					len(updates[0].updates) != 1 || updates[0].updates[0].UpdateType != protocol.FileDownloadProgressUpdateTypeForget ||
+					!updates[0].updates[0].Version.Equal(version) {
+					t.Fatalf("incorrect scoped Forget: %v", updates)
+				}
+				if mode == "completed-forget" {
+					apply(updates)
+				} else {
+					p.mut.Lock()
+					p.rememberInterruptedLocked(updates)
+					p.mut.Unlock()
+				}
+			}
+			p.temporaryIndexSubscribe(first, []string{"F", "H"})
+			_, _, updates = p.tick()
+			for _, update := range updates {
+				if update.conn != first {
+					t.Error("subscription change disturbed second peer")
+				}
+			}
+			apply(updates)
+			for _, receiver := range receivers {
+				for _, folder := range []string{"F", "H"} {
+					if !receiver.Has(folder, "image", version, 0) || !receiver.Has(folder, "image", version, 2) ||
+						receiver.Has(folder, "image", version, 1) || receiver.GetBlockCounts(folder)["image"] != 2 {
+						t.Errorf("missing exact replay or retained state in %s, mode %s", folder, mode)
+					}
+				}
+			}
+			if _, _, updates := p.tick(); len(updates) != 0 {
+				t.Fatal("duplicate publication after replay")
+			}
+		})
+	}
+}

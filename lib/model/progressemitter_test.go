@@ -969,10 +969,35 @@ func TestProgressEmitterFolderResubscribe(t *testing.T) {
 			}
 			p.temporaryIndexSubscribe(first, []string{"F", "H"})
 			_, _, updates = p.tick()
+			seenForget := mode == "completed-forget"
+			seenAppend := false
 			for _, update := range updates {
 				if update.conn != first {
 					t.Error("subscription change disturbed second peer")
 				}
+				if update.folder != "F" {
+					continue
+				}
+				for _, msg := range update.updates {
+					if !msg.Version.Equal(version) {
+						t.Fatal("replay used the wrong version")
+					}
+					switch msg.UpdateType {
+					case protocol.FileDownloadProgressUpdateTypeForget:
+						if seenAppend {
+							t.Fatal("Forget after Append")
+						}
+						seenForget = true
+					case protocol.FileDownloadProgressUpdateTypeAppend:
+						if !seenForget || !slices.Equal(msg.BlockIndexes, []int{0, 2}) {
+							t.Fatalf("incomplete or unordered replay: %v", msg)
+						}
+						seenAppend = true
+					}
+				}
+			}
+			if !seenAppend {
+				t.Fatal("missing replay Append")
 			}
 			apply(updates)
 			for _, receiver := range receivers {
@@ -1257,7 +1282,7 @@ func TestProgressEmitterTCPFolderLifecycle(t *testing.T) {
 
 	// Change the version before promotion. Exact block positions and version
 	// must survive a real primary disconnect and replay on the second TCP link.
-	file.Version = version.Update(device1.Short())
+	file.Version = version.Copy().Update(device1.Short())
 	next := register(firstFolder.ID, file)
 	defer sender.progressEmitter.Deregister(next)
 	wait("replacement version", func() bool {

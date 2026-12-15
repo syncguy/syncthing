@@ -63,6 +63,7 @@ type service interface {
 	Errors() []FileError
 	WatchError() error
 	ScheduleForceRescan(file protocol.FileInfo)
+	doInSync(func(context.Context) error) error
 	GetStatistics() (stats.FolderStatistics, error)
 
 	getState() (folderState, time.Time, error)
@@ -2868,7 +2869,7 @@ func (m *model) GetFolderVersions(folder string) (map[string][]versioner.FileVer
 func (m *model) RestoreFolderVersions(folder string, versions map[string]time.Time) (map[string]error, error) {
 	m.mut.RLock()
 	err := m.checkFolderRunningRLocked(folder)
-	fcfg := m.folderCfgs[folder]
+	runner, _ := m.folderRunners.Get(folder)
 	ver := m.folderVersioners[folder]
 	m.mut.RUnlock()
 	if err != nil {
@@ -2878,20 +2879,33 @@ func (m *model) RestoreFolderVersions(folder string, versions map[string]time.Ti
 		return nil, errNoVersioner
 	}
 
+	// The folder runner serializes restore against pull, scan and cleanup,
+	// and reconciles pending installations before invoking the callback.
+	// Never wait on the runner while holding the model lock.
 	restoreErrors := make(map[string]error)
-
-	for file, version := range versions {
-		if err := ver.Restore(file, version); err != nil {
-			restoreErrors[file] = err
+	restored := false
+	err = runner.doInSync(func(ctx context.Context) error {
+		release, err := m.folderIOLimiter.AcquireWithContext(ctx, 1)
+		if err != nil {
+			return err
 		}
+		defer release()
+		for file, version := range versions {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := ver.Restore(file, version); err != nil {
+				restoreErrors[file] = err
+			} else {
+				restored = true
+			}
+		}
+		return nil
+	})
+	if restored {
+		runner.ScheduleScan()
 	}
-
-	// Trigger scan
-	if !fcfg.FSWatcherEnabled {
-		go func() { _ = m.ScanFolder(folder) }()
-	}
-
-	return restoreErrors, nil
+	return restoreErrors, err
 }
 
 func (m *model) Availability(folder string, file protocol.FileInfo, block protocol.BlockInfo) ([]Availability, error) {

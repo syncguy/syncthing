@@ -154,6 +154,7 @@ func (f *folder) recoverInstallIntents(ctx context.Context) error {
 		}
 		err = func() error {
 			defer release()
+			defer f.lockSourceMutation()()
 			return f.recoverInstallIntent(ctx, entry.Key, intent)
 		}()
 		if err != nil {

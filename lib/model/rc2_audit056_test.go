@@ -69,7 +69,7 @@ func TestAudit056ObservedMismatchPreservesSource(t *testing.T) {
 				modified[0] ^= 0xff
 				payload := bytes.Clone(original)
 				if !late {
-					copy(payload[protocol.MinBlockSize:2*protocol.MinBlockSize], bytes.Repeat([]byte{99}, protocol.MinBlockSize))
+					copy(payload[protocol.MinBlockSize : 2*protocol.MinBlockSize], bytes.Repeat([]byte{99}, protocol.MinBlockSize))
 				}
 				writeFile(t, f.mtimefs, source, original)
 				must(t, f.scanSubdirs(t.Context(), nil))

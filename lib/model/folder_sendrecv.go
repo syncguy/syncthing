@@ -627,6 +627,7 @@ func (f *sendReceiveFolder) processDeletions(ctx context.Context, fileDeletions 
 
 // handleDir creates or updates the given directory
 func (f *sendReceiveFolder) handleDir(file protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+	defer f.lockSourceMutation()()
 	// Used in the defer closure below, updated by the function body. Take
 	// care not declare another err.
 	var err error
@@ -889,6 +890,7 @@ func (f *sendReceiveFolder) handleSymlink(file protocol.FileInfo, dbUpdateChan c
 }
 
 func (f *sendReceiveFolder) handleSymlinkCheckExisting(file protocol.FileInfo, scanChan chan<- string) error {
+	defer f.lockSourceMutation()()
 	// If there is already something under that name, we need to handle that.
 	info, err := f.mtimefs.Lstat(file.Name)
 	if err != nil {
@@ -984,6 +986,7 @@ func (f *sendReceiveFolder) deleteFile(file protocol.FileInfo, dbUpdateChan chan
 }
 
 func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, hasCur bool, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, contexts ...context.Context) {
+	defer f.lockSourceMutation()()
 	// Used in the defer closure below, updated by the function body. Take
 	// care not declare another err.
 	var err error
@@ -1072,6 +1075,7 @@ func (f *sendReceiveFolder) deleteFileWithCurrent(file, cur protocol.FileInfo, h
 // renameFile attempts to rename an existing file to a destination
 // and set the right attributes on it.
 func (f *sendReceiveFolder) renameFile(ctx context.Context, cur, source, target protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) (err error) {
+	defer f.lockSourceMutation()()
 	attemptID := nextFileIndexAttempt.Add(1)
 	indexStatus := "not_installed"
 	var journalKey string
@@ -1660,6 +1664,7 @@ func populateOffsets(blocks []protocol.BlockInfo) {
 // shortcutFile sets file metadata, when that's the only thing that has
 // changed.
 func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string) {
+	defer f.lockSourceMutation()()
 	f.sl.Debug("Taking metadata shortcut", slogutil.FilePath(file.Name))
 
 	attemptID := nextFileIndexAttempt.Add(1)
@@ -1926,7 +1931,7 @@ func (f *sendReceiveFolder) copyBlock(ctx context.Context, block protocol.BlockI
 
 	// Check for the block in the current version of the file
 	if idx, ok := state.curFileBlocks[string(block.Hash)]; ok {
-		if result := f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, getBuffer); result.ok {
+		if result := f.copyBlockFromFile(ctx, state.curFile.Name, state.curFile.Blocks[idx].Offset, state, f.mtimefs, block, getBuffer, f.ID); result.ok {
 			result.source = pullerNativeOrigin
 			return state.acceptCopyResult(block, result)
 		}
@@ -1970,7 +1975,7 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 	}
 
 	for _, e := range candidates {
-		result := f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, getBuffer)
+		result := f.copyBlockFromFile(ctx, e.FileName, e.Offset, state, ffs, block, getBuffer, folderID)
 		if !result.ok {
 			if state.failed() != nil {
 				return false
@@ -1989,7 +1994,19 @@ func (f *sendReceiveFolder) copyBlockFromFolder(ctx context.Context, folderID st
 
 // Returns an unpublished result of the local write.
 // getBuffer returns a reusable buffer sized for this block.
-func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, getBuffer func() []byte) pullResult {
+func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName string, srcOffset int64, state copyBlocksState, ffs fs.Filesystem, block protocol.BlockInfo, getBuffer func() []byte, sourceFolder ...string) pullResult {
+	folderID := f.ID
+	if len(sourceFolder) > 0 {
+		folderID = sourceFolder[0]
+	}
+	gate := f.model.sourceObservationGate(folderID)
+	gate.RLock()
+	locked := true
+	defer func() {
+		if locked {
+			gate.RUnlock()
+		}
+	}()
 	fd, err := ffs.Open(srcName)
 	if err != nil {
 		f.sl.DebugContext(ctx, "Failed to open source file for block copy", slogutil.FilePath(srcName), "blockHash", block.Hash, slogutil.Error(err))
@@ -2009,9 +2026,15 @@ func (f *sendReceiveFolder) copyBlockFromFile(ctx context.Context, srcName strin
 	if f.Type != config.FolderTypeReceiveEncrypted {
 		if err := f.verifyBuffer(buf, block); err != nil {
 			f.sl.DebugContext(ctx, "Failed to verify block buffer", slogutil.Error(err))
+			if protectErr := f.protectObservedSource(folderID, srcName, srcOffset, block, state.file.Name); protectErr != nil {
+				state.fail(protectErr)
+			}
 			return pullResult{}
 		}
 	}
+
+	gate.RUnlock()
+	locked = false
 
 	dstFd, err := state.tempFile()
 	if err != nil {
@@ -2247,6 +2270,9 @@ func (f *sendReceiveFolder) performFinish(file, curFile protocol.FileInfo, hasCu
 }
 
 func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.FileInfo, hasCurFile bool, tempName string, dbUpdateChan chan<- dbUpdateJob, scanChan chan<- string, receipt *fileIndexReceipt, beforeInstall func() error, tempInfo ...fs.FileInfo) (retErr error) {
+	if receipt == nil || receipt.rename == nil {
+		defer f.lockSourceMutation()()
+	}
 	checkTemp := func(path string) error {
 		if len(tempInfo) == 0 {
 			return nil

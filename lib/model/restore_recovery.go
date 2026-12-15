@@ -58,6 +58,7 @@ func (f *folder) recoverRestoreIntents(ctx context.Context) error {
 		}
 		err = func() error {
 			defer release()
+			defer f.lockSourceMutation()()
 			if err := versioner.RecoverRestore(ctx, f.versioner, path, entry.Value); err != nil {
 				return err
 			}

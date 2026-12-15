@@ -7,12 +7,14 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/lib/config"
@@ -26,22 +28,51 @@ import (
 // current contents of the source. The existing KV table stores the pairing;
 // no protocol or schema changes are necessary.
 type renameSourceGuard struct {
-	Basis  protocol.FileInfo
-	Target string
+	Basis    protocol.FileInfo
+	Target   string
+	Observed bool `json:",omitempty"`
+}
+
+// Source observation is serialized against destructive mutations of the
+// source folder, not against the destination writer. A failed durable write
+// leaves a fail-closed in-process ticket until it can be retried.
+type sourceObservationGate struct {
+	sync.RWMutex
+	mu      sync.Mutex
+	pending map[string]renameSourceGuard
+}
+
+func (m *model) sourceObservationGate(folderID string) *sourceObservationGate {
+	g, _ := m.sourceObservationGates.LoadOrStore(folderID, &sourceObservationGate{})
+	return g.(*sourceObservationGate)
+}
+
+func (f *folder) lockSourceMutation() func() {
+	g := f.model.sourceObservationGate(f.folderID)
+	g.Lock()
+	return g.Unlock
+}
+
+func renameGuardPrefix(folderID string) string {
+	return "rh-rename-guard/v1/" + base64.RawURLEncoding.EncodeToString([]byte(folderID)) + "/"
+}
+
+func renameGuardKey(folderID, name string) string {
+	return renameGuardPrefix(folderID) + base64.RawURLEncoding.EncodeToString([]byte(name)) + "/"
 }
 
 func (f *folder) renameGuardPrefix() string {
-	return "rh-rename-guard/v1/" + base64.RawURLEncoding.EncodeToString([]byte(f.folderID)) + "/"
+	return renameGuardPrefix(f.folderID)
 }
 
 func (f *folder) renameGuardKey(name string) string {
-	return f.renameGuardPrefix() + base64.RawURLEncoding.EncodeToString([]byte(name)) + "/"
+	return renameGuardKey(f.folderID, name)
 }
 
-func (f *folder) readRenameGuard(name string) (*renameSourceGuard, error) {
-	key := f.renameGuardKey(name)
+func readRenameGuard(database db.DB, folderID, name string) (*renameSourceGuard, error) {
+	key := renameGuardKey(folderID, name)
 	var guard *renameSourceGuard
-	it, errFn := f.db.PrefixKV(key)
+	it, errFn := database.PrefixKV(key)
 	for entry := range it {
 		if entry.Key != key {
 			continue
@@ -59,11 +90,78 @@ func (f *folder) readRenameGuard(name string) (*renameSourceGuard, error) {
 	return guard, errFn()
 }
 
+func (f *folder) readRenameGuard(name string) (*renameSourceGuard, error) {
+	g := f.model.sourceObservationGate(f.folderID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, pending := g.pending[name]; pending {
+		return nil, errors.New("source mismatch protection pending durable write")
+	}
+	return readRenameGuard(f.db, f.folderID, name)
+}
+
+func persistObservedSource(database db.DB, folderID string, observed renameSourceGuard) error {
+	guard, err := readRenameGuard(database, folderID, observed.Basis.Name)
+	if err != nil {
+		return err
+	}
+	if guard != nil {
+		observed = *guard
+		observed.Observed = true
+	}
+	data, err := json.Marshal(observed)
+	if err != nil {
+		return err
+	}
+	return database.PutKV(renameGuardKey(folderID, observed.Basis.Name), data)
+}
+
+// The caller holds the source read gate during the read and observation.
+// Only the indexed generation which actually advertised this block is
+// eligible. No folder runner is called synchronously from a copier.
+func (f *sendReceiveFolder) protectObservedSource(folderID, name string, offset int64, block protocol.BlockInfo, target string) error {
+	database := f.model.sdb
+	if folderID == f.ID {
+		database = f.db
+	}
+	g := f.model.sourceObservationGate(folderID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	basis, ok, err := database.GetDeviceFile(folderID, protocol.LocalDeviceID, name)
+	if err != nil {
+		return err
+	}
+	if !ok || basis.IsDeleted() || basis.IsInvalid() || basis.Type != protocol.FileInfoTypeFile {
+		return nil
+	}
+	for _, b := range basis.Blocks {
+		if b.Offset == offset && b.Size == block.Size && bytes.Equal(b.Hash, block.Hash) {
+			record := renameSourceGuard{Basis: basis, Target: target, Observed: true}
+			if err := persistObservedSource(database, folderID, record); err != nil {
+				if g.pending == nil {
+					g.pending = make(map[string]renameSourceGuard)
+				}
+				g.pending[name] = record
+				return fmt.Errorf("recording observed source mismatch: %w", err)
+			}
+			delete(g.pending, name)
+			return nil
+		}
+	}
+	return nil
+}
+
 func (f *sendReceiveFolder) protectRenameSource(basis, target protocol.FileInfo) error {
 	if f.Type == config.FolderTypeReceiveEncrypted {
 		return nil
 	}
-	guard, err := f.readRenameGuard(basis.Name)
+	g := f.model.sourceObservationGate(f.folderID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, pending := g.pending[basis.Name]; pending {
+		return errors.New("source mismatch protection pending durable write")
+	}
+	guard, err := readRenameGuard(f.db, f.folderID, basis.Name)
 	if err != nil || guard != nil {
 		return err
 	}
@@ -126,6 +224,15 @@ func (f *sendReceiveFolder) checkRenameSourceDeletion(ctx context.Context, desir
 // a new valid source generation with no pending remote deletion. Snapshot the
 // iterator before writing the same database.
 func (f *folder) reconcileRenameGuards() error {
+	g := f.model.sourceObservationGate(f.folderID)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for name, guard := range g.pending {
+		if err := persistObservedSource(f.db, f.folderID, guard); err != nil {
+			return err
+		}
+		delete(g.pending, name)
+	}
 	var entries []db.KeyValue
 	it, errFn := f.db.PrefixKV(f.renameGuardPrefix())
 	for entry := range it {
@@ -146,6 +253,10 @@ func (f *folder) reconcileRenameGuards() error {
 		local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
 		if err != nil {
 			return err
+		}
+		if guard.Observed && ok && !local.IsDeleted() &&
+			(local.MustRescan() || !local.IsInvalid() && sameInstallGeneration(local, guard.Basis)) {
+			f.ScheduleForceRescan(local)
 		}
 		clear := false
 		if ok && local.IsDeleted() {

@@ -130,6 +130,7 @@ type fileIndexReceipt struct {
 	installed        time.Time
 	journalKey       string
 	verifyGeneration bool
+	dependencyContext context.Context // live finisher context, not persisted
 	metadata         bool
 	resolved         bool // database worker only
 
@@ -371,6 +372,7 @@ func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan
 	var dirDeletions []protocol.FileInfo
 	fileDeletions := map[string]protocol.FileInfo{}
 	buckets := map[string][]protocol.FileInfo{}
+	dependentTargets := make(map[string]struct{})
 
 	// Iterate the list of items that we need and sort them into piles.
 	// Regular files to pull goes into the file queue, everything else
@@ -526,6 +528,9 @@ nextFile:
 		// the remaining deletion can proceed independently.
 		if len(fi.BlocksHash) > 0 {
 			for _, candidate := range buckets[string(fi.BlocksHash)] {
+				if f.isInstallDescendant(candidate.Name, fi.Name) {
+					dependentTargets[fi.Name] = struct{}{}
+				}
 				if _, ok := fileDeletions[candidate.Name]; !ok {
 					continue
 				}
@@ -582,6 +587,16 @@ nextFile:
 		}
 	}
 
+	// Nested directory tombstones belonging to a same-content transition
+	// are handled by its durable plan, not by the ordinary deletion pass.
+	dirDeletions = slices.DeleteFunc(dirDeletions, func(dir protocol.FileInfo) bool {
+		for target := range dependentTargets {
+			if f.isInstallDescendant(dir.Name, target) {
+				return true
+			}
+		}
+		return false
+	})
 	return fileDeletions, dirDeletions, nil
 }
 
@@ -2239,6 +2254,10 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 
 	var transition *installTypeTransition
 	var preserved *installPreservedBasis
+	dependencyCtx := context.Background()
+	if receipt != nil && receipt.dependencyContext != nil {
+		dependencyCtx = receipt.dependencyContext
+	}
 	// Persist the intent before the first mutation of the final path.
 	// The record survives a failed Update or process restart.
 	recordIntent := func() error {
@@ -2285,6 +2304,11 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		if err := f.scanIfItemChanged(file.Name, stat, curFile, hasCurFile, false, scanChan); err != nil {
 			return fmt.Errorf("checking existing file: %w", err)
 		}
+		if stat.IsRegular() {
+			if err := f.checkRenameSourceDeletion(dependencyCtx, file, curFile, hasCurFile); err != nil {
+				return err
+			}
+		}
 
 		if beforeInstall != nil {
 			if err := beforeInstall(); err != nil {
@@ -2306,9 +2330,17 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			if err := osutil.TraversesSymlink(f.mtimefs, filepath.Dir(file.Name)); err != nil {
 				return err
 			}
+			var children []installDependentChild
 			if stat.IsDir() {
 				if err := f.inspectDirReplacement(file.Name, scanChan, true); err != nil {
-					return fmt.Errorf("preflighting directory replacement: %w", err)
+					if !errors.Is(err, errDirNotEmpty) || receipt.dependencyContext == nil {
+						return fmt.Errorf("preflighting directory replacement: %w", err)
+					}
+					var planErr error
+					children, planErr = f.planDirectoryDependencies(dependencyCtx, file, curFile, tempName, scanChan)
+					if planErr != nil {
+						return fmt.Errorf("preflighting directory replacement: %w", errors.Join(err, planErr))
+					}
 				}
 			}
 			basisID, err := fs.InstallObjectIdentity(f.mtimefs, file.Name, stat)
@@ -2326,7 +2358,7 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 			if err != nil {
 				return err
 			}
-			transition = &installTypeTransition{BasisID: basisID, TempID: tempID}
+			transition = &installTypeTransition{BasisID: basisID, TempID: tempID, Children: children}
 		}
 
 		conflict := !curFile.IsDirectory() && !curFile.IsSymlink() && file.InConflictWith(curFile)
@@ -2370,6 +2402,11 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 				}
 			}
 		}
+		if transition != nil && len(transition.Children) > 0 {
+			if err := checkPullGeneration(dependencyCtx, f.db, f.folderID, file, curFile, true); err != nil {
+				return err
+			}
+		}
 		if err := recordIntent(); err != nil {
 			return err
 		}
@@ -2389,7 +2426,21 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		case transition != nil:
 			// Keep the intent across any uncertain removal. The preflight
 			// above is read-only; only this branch may mutate the old item.
-			if err = f.checkInstallObject(file.Name, transition.BasisID); err == nil && stat.IsDir() {
+			if len(transition.Children) > 0 {
+				intent := installIntent{Target: file, Basis: curFile, HasBasis: true, Temp: tempName, Transition: transition}
+				err = f.removeDirectoryDependencies(dependencyCtx, intent, func(deleted protocol.FileInfo) error {
+					kind := dbUpdateDeleteFile
+					if deleted.IsDirectory() {
+						kind = dbUpdateDeleteDir
+					}
+					select {
+					case dbUpdateChan <- dbUpdateJob{file: deleted, jobType: kind}:
+						return nil
+					case <-dependencyCtx.Done():
+						return dependencyCtx.Err()
+					}
+				})
+			} else if err = f.checkInstallObject(file.Name, transition.BasisID); err == nil && stat.IsDir() {
 				err = f.inspectDirReplacement(file.Name, scanChan, false)
 			}
 			if err == nil {
@@ -2436,6 +2487,11 @@ func (f *sendReceiveFolder) performFinishWithReceipt(file, curFile protocol.File
 		return err
 	}
 	if transition != nil {
+		if len(transition.Children) > 0 {
+			if err := dependencyCtx.Err(); err != nil {
+				return err
+			}
+		}
 		if err := f.checkInstallObject(tempName, transition.TempID); err != nil {
 			return err
 		}
@@ -2566,7 +2622,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				err = ctx.Err()
 			}
 			if err == nil {
-				receipt = &fileIndexReceipt{attemptID: state.attemptID, verifyGeneration: state.verifyGeneration}
+				receipt = &fileIndexReceipt{attemptID: state.attemptID, verifyGeneration: state.verifyGeneration, dependencyContext: ctx}
 				state.mut.RLock()
 				receipt.reused = state.reused
 				receipt.copied = state.copyTotal

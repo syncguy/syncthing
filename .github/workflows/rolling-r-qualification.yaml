@@ -26,6 +26,11 @@ on:
       - 'lib/model/indexreceipt*.go'
       - 'lib/model/rollingfinder*.go'
       - 'lib/model/install_recovery*.go'
+      - 'lib/model/install_dependency*.go'
+      - 'lib/model/rename_guard*.go'
+      - 'lib/model/folder.go'
+      - 'lib/versioner/*.go'
+      - '.github/workflows/rc2-audit048.yaml'
       - 'lib/model/folder_sendrecv.go'
       - 'lib/model/rename_verified_fallback_test.go'
   workflow_dispatch:

@@ -1645,7 +1645,7 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 		}
 	}
 
-	if err := f.setPlatformData(&file, file.Name); err != nil {
+	if err = f.setPlatformData(&file, file.Name); err != nil {
 		f.newPullError(file.Name, fmt.Errorf("shortcut file (setting metadata): %w", err))
 		return
 	}
@@ -1672,7 +1672,10 @@ func (f *sendReceiveFolder) shortcutFile(file, curFile protocol.FileInfo, dbUpda
 		}
 	}
 
-	f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()) // never fails
+	if err = f.mtimefs.Chtimes(file.Name, file.ModTime(), file.ModTime()); err != nil {
+		f.newPullError(file.Name, fmt.Errorf("shortcut file (setting modification time): %w", err))
+		return
+	}
 
 	if f.ComputeWeakHashes() {
 		file = inheritWeakHints(file, curFile)

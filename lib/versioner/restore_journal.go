@@ -32,21 +32,23 @@ type restoreObject struct {
 }
 
 type restoreRecord struct {
-	Path       string
-	Selected   string
-	Temp       string
-	Backup     string
-	WorkingURI string
-	ArchiveURI string
-	WorkingFS  fs.FilesystemType
-	ArchiveFS  fs.FilesystemType
-	Version    time.Time
-	ArchiveAt  time.Time
-	Trash      bool
-	Source     *restoreObject
-	Prepared   *restoreObject
-	Current    *restoreObject
-	BackupID   string
+	Path        string
+	Selected    string
+	Temp        string
+	Backup      string
+	WorkingURI  string
+	ArchiveURI  string
+	WorkingFS   fs.FilesystemType
+	ArchiveFS   fs.FilesystemType
+	Version     time.Time
+	ArchiveAt   time.Time
+	Trash       bool
+	Source      *restoreObject
+	Prepared    *restoreObject
+	Current     *restoreObject
+	BackupID    string
+	CopyID      string `json:",omitempty"`
+	CopyPending bool   `json:",omitempty"`
 }
 
 type restoreJournal struct {
@@ -169,6 +171,22 @@ func (j *restoreJournal) persist() error {
 		return err
 	}
 	return nil
+}
+
+// Record the exclusively opened temporary object before copying bytes.
+// Until prepare replaces this record, recovery may only remove that exact
+// temporary object; the working and selected archive paths were untouched.
+func (j *restoreJournal) copyCreated(src, dst fs.Filesystem, path, selected, temp string, version time.Time, trash bool, opened fs.FileInfo) error {
+	id, err := fs.InstallObjectIdentity(dst, temp, opened)
+	if err != nil {
+		return err
+	}
+	j.record = &restoreRecord{
+		Path: path, Selected: selected, Temp: temp,
+		WorkingURI: dst.URI(), ArchiveURI: src.URI(), WorkingFS: dst.Type(), ArchiveFS: src.Type(),
+		Version: version, Trash: trash, CopyID: id, CopyPending: true,
+	}
+	return j.persist()
 }
 
 func (j *restoreJournal) prepare(src, dst fs.Filesystem, path, selected, temp, backup string, version, now time.Time, trash bool, source, prepared, current fs.FileInfo) error {
@@ -305,15 +323,40 @@ func RecoverRestore(ctx context.Context, v Versioner, path string, data []byte, 
 	if err := json.Unmarshal(data, &r); err != nil {
 		return err
 	}
-	if r.Path != path || r.Temp != fs.TempName(path+".restore") || r.Source == nil || r.Prepared == nil ||
-		r.Source.ID == "" || r.Prepared.ID == "" || r.Source.Link || r.Prepared.Link ||
-		r.Source.Hash != r.Prepared.Hash || r.Source.Size != r.Prepared.Size ||
+	if r.Path != path || r.Temp != fs.TempName(path+".restore") ||
 		r.WorkingURI != dst.URI() || r.ArchiveURI != src.URI() || r.WorkingFS != dst.Type() || r.ArchiveFS != src.Type() {
 		return errors.New("invalid restore journal or changed versioner")
 	}
 	tagged := tagger(path, r.Version.In(time.Local).Format(TimeFormat))
 	if r.Trash != (tagged == path) || (r.Selected != tagged && r.Selected != path) {
 		return errors.New("invalid selected restore path")
+	}
+	if r.CopyPending {
+		if r.CopyID == "" || r.Prepared != nil || r.Backup != "" || r.BackupID != "" {
+			return errors.New("invalid incomplete restore copy record")
+		}
+		if err := osutil.TraversesSymlink(dst, filepath.Dir(r.Temp)); err != nil {
+			return err
+		}
+		info, err := dst.Lstat(r.Temp)
+		if fs.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		id, err := fs.InstallObjectIdentity(dst, r.Temp, info)
+		if err != nil {
+			return err
+		}
+		if !info.IsRegular() || id != r.CopyID {
+			return errors.New("unrelated incomplete restore temporary retained")
+		}
+		return dst.Remove(r.Temp)
+	}
+	if r.Source == nil || r.Prepared == nil || r.Source.ID == "" || r.Prepared.ID == "" ||
+		r.Source.Link || r.Prepared.Link || r.Source.Hash != r.Prepared.Hash || r.Source.Size != r.Prepared.Size {
+		return errors.New("invalid prepared restore record")
 	}
 	backupFS := src
 	expectedBackup := ""

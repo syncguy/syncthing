@@ -573,6 +573,15 @@ func (f *folder) recoverTypeTransition(ctx context.Context, key string, intent i
 	}
 	stat, err := f.mtimefs.Lstat(target.Name)
 	if len(transition.Children) > 0 {
+		untouched, err := f.staleUntouchedDirectoryPlan(ctx, intent)
+		if err != nil {
+			return err
+		}
+		if untouched {
+			f.SchedulePull()
+			f.ScheduleScan()
+			return f.completeInstallRecovery(key, intent, "recovered_rolled_back")
+		}
 		// The prepared file is the durable replacement for the explicitly
 		// recorded descendants. A restart must complete or retain that
 		// decision, not discard the journal while children may be missing.

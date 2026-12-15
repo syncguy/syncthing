@@ -351,7 +351,14 @@ func restoreFile(method fs.CopyRangeMethod, src, dst fs.Filesystem, filePath str
 		return err
 	}
 	temp := fs.TempName(filePath + ".restore")
-	if err := osutil.CopyNoReplace(method, src, dst, sourceFile, temp); err != nil {
+	if len(journal) != 0 {
+		err = osutil.CopyNoReplaceRecorded(method, src, dst, sourceFile, temp, func(opened fs.FileInfo) error {
+			return journal[0].copyCreated(src, dst, filePath, sourceFile, temp, versionTime, trash, opened)
+		})
+	} else {
+		err = osutil.CopyNoReplace(method, src, dst, sourceFile, temp)
+	}
+	if err != nil {
 		return fmt.Errorf("preparing restore: %w", err)
 	}
 	prepared, err := dst.Lstat(temp)

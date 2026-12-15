@@ -81,7 +81,7 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 					return err
 				}
 				saves++
-				if at == "prepared" && saves == 1 || at == "backup" && saves == 2 {
+				if at == "copying" && saves == 1 || at == "prepared" && saves == 2 || at == "backup" && saves == 3 {
 					stage10ExitAt("manual-restore-" + at)
 				}
 				return nil
@@ -96,7 +96,7 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 	}
 
 	for _, kind := range []string{"simple", "staggered", "trashcan"} {
-		for _, mode := range []string{"prepared", "backup", "committed", "ambiguous"} {
+		for _, mode := range []string{"copying", "prepared", "backup", "committed", "ambiguous"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				root := t.TempDir()
 				exe, err := os.Executable()
@@ -155,7 +155,7 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 				}
 				must(t, f.reconcileBeforeMutation(t.Context()))
 				want, archived := previous, current
-				if mode == "prepared" {
+				if mode == "prepared" || mode == "copying" {
 					want, archived = current, previous
 				}
 				must(t, equalContents(f.mtimefs, name, want))

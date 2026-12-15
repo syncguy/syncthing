@@ -274,3 +274,83 @@ func (f *folder) removeDirectoryDependencies(ctx context.Context, intent install
 	}
 	return nil
 }
+
+func (f *folder) staleUntouchedDirectoryPlan(ctx context.Context, intent installIntent) (bool, error) {
+	t := intent.Transition
+	if t == nil || len(t.Children) == 0 {
+		return false, nil
+	}
+	stale := false
+	global, ok, err := f.db.GetGlobalFile(f.folderID, intent.Target.Name)
+	if err != nil {
+		return false, err
+	}
+	stale = !ok || !sameInstallGeneration(global, intent.Target)
+	for _, child := range t.Children {
+		global, ok, err := f.db.GetGlobalFile(f.folderID, child.Basis.Name)
+		if err != nil {
+			return false, err
+		}
+		if !ok || !sameInstallGeneration(global, child.Deleted) {
+			stale = true
+		}
+	}
+	if !stale {
+		return false, nil
+	}
+	parent, err := f.mtimefs.Lstat(intent.Target.Name)
+	if fs.IsNotExist(err) || err == nil && !parent.IsDir() {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := f.checkInstallObject(intent.Target.Name, t.BasisID); err != nil {
+		return false, err
+	}
+	if err := f.checkInstallObject(intent.Temp, t.TempID); err != nil {
+		return false, err
+	}
+	planned := make(map[string]installDependentChild, len(t.Children))
+	for _, child := range t.Children {
+		name := child.Basis.Name
+		if !f.isInstallDescendant(name, intent.Target.Name) || child.ID == "" {
+			return false, errors.New("invalid stale directory dependency")
+		}
+		if _, duplicate := planned[name]; duplicate {
+			return false, errors.New("duplicate stale directory dependency")
+		}
+		planned[name] = child
+	}
+	seen := 0
+	err = f.mtimefs.Walk(intent.Target.Name, func(name string, info fs.FileInfo, err error) error {
+		if err != nil || name == intent.Target.Name {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		child, ok := planned[name]
+		if !ok || info.IsDir() != child.Basis.IsDirectory() || !info.IsDir() && !info.IsRegular() {
+			return errors.New("unconfirmed descendant in stale directory plan")
+		}
+		if err := f.checkInstallObject(name, child.ID); err != nil {
+			return err
+		}
+		local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+		if err != nil {
+			return err
+		}
+		if !ok || !sameInstallGeneration(local, child.Basis) {
+			return errors.New("stale directory plan local generation changed")
+		}
+		seen++
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	// Missing descendants indicate a partial destructive step, not a
+	// safely abortable plan. Leave the existing recovery barrier in place.
+	return seen == len(planned), nil
+}

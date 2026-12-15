@@ -309,3 +309,85 @@ func TestPullGenerationDuringRename(t *testing.T) {
 		t.Fatal("committed intent not cleared")
 	}
 }
+
+// Reject an obsolete global generation before mutating the indexed basis,
+// then install the actual latest generation through the same receipt path.
+func TestPullGenerationBeforeInstall(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	f.DisableFsync = true
+	const name = "image"
+	temp := fs.TempName(name)
+	writeFile(t, f.mtimefs, name, []byte("old"))
+	must(t, f.scanSubdirs(t.Context(), nil))
+	basis, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing indexed basis")
+	}
+	target := basis
+	target.Version = basis.Version.Copy().Update(device1.Short())
+	payload := []byte("new")
+	hash := sha256.Sum256(payload)
+	target.Blocks = []protocol.BlockInfo{{Size: len(payload), Hash: hash[:]}}
+	target.BlocksHash = nil
+	must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{target}))
+	target, ok, err = f.db.GetGlobalFile(f.folderID, name)
+	must(t, err)
+	if !ok || target.Version.Equal(basis.Version) {
+		t.Fatal("missing remote generation")
+	}
+	newer := target
+	newer.Version = target.Version.Copy().Update(device1.Short())
+	must(t, f.db.Update(f.folderID, device1, []protocol.FileInfo{newer}))
+	writeFile(t, f.mtimefs, temp, payload)
+	snapshot, err := f.mtimefs.Lstat(temp)
+	must(t, err)
+	jobs := make(chan dbUpdateJob, 1)
+	scans := make(chan string, 8)
+	receipt := &fileIndexReceipt{verifyGeneration: true}
+	err = f.performFinishWithReceipt(target, basis, true, temp, jobs, scans, receipt, func() error {
+		return checkPullGeneration(t.Context(), f.db, f.folderID, target, basis, true)
+	}, snapshot)
+	if !errors.Is(err, errPullGenerationChanged) || len(jobs) != 0 || receipt.journalKey != "" {
+		t.Fatalf("obsolete install: err=%v jobs=%d journal=%q", err, len(jobs), receipt.journalKey)
+	}
+	must(t, equalContents(f.mtimefs, name, []byte("old")))
+	must(t, equalContents(f.mtimefs, temp, payload))
+	local, ok, err := f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok || !samePullGeneration(local, basis) {
+		t.Fatal("obsolete attempt changed local index")
+	}
+	pending, err := f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("obsolete attempt left intent")
+	}
+	newer, ok, err = f.db.GetGlobalFile(f.folderID, name)
+	must(t, err)
+	if !ok || newer.Version.Equal(target.Version) {
+		t.Fatal("latest generation missing")
+	}
+	receipt = &fileIndexReceipt{verifyGeneration: true}
+	must(t, f.performFinishWithReceipt(newer, basis, true, temp, jobs, scans, receipt, func() error {
+		return checkPullGeneration(t.Context(), f.db, f.folderID, newer, basis, true)
+	}, snapshot))
+	close(jobs)
+	count, err := f.dbUpdaterRoutine(jobs, scans, func() {})
+	must(t, err)
+	if count != 1 {
+		t.Fatal("latest generation not committed")
+	}
+	local, ok, err = f.db.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+	must(t, err)
+	if !ok || !sameInstallGeneration(local, newer) {
+		t.Fatal("latest generation not installed")
+	}
+	must(t, equalContents(f.mtimefs, name, payload))
+	pending, err = f.hasInstallIntents()
+	must(t, err)
+	if pending {
+		t.Fatal("committed intent not cleared")
+	}
+}

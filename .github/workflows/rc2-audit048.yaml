@@ -282,9 +282,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - name: Preserve Git blob line endings
+      - name: Preserve Git blob line endings (same as manual build)
         shell: bash
-        run: git config --global core.autocrlf false
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

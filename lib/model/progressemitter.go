@@ -163,10 +163,17 @@ func (t *ProgressEmitter) rememberInterruptedLocked(updates []progressUpdate) {
 			// All connections to this device have closed.
 			continue
 		}
-		t.resetPeers[id] = true
+		// Only folders in this uncertain batch need to be replayed.
+		// A connection promotion separately resets the entire peer.
+		// Do not retire an unrelated folder on the same live connection.
+		if state := t.sentDownloadStates[id]; state != nil {
+			for _, file := range state.cleanup(update.folder) {
+				t.rememberForgetLocked(id, update.folder, file)
+			}
+		}
 		for _, file := range update.updates {
-			// Append entries are still in the planned history unless a
-			// later Forget removed them; retain the latter as well.
+			// The planned state no longer contains earlier Forget entries.
+			// Preserve those as well in case they were not delivered.
 			if file.UpdateType == protocol.FileDownloadProgressUpdateTypeForget {
 				t.rememberForgetLocked(id, update.folder, file)
 			}

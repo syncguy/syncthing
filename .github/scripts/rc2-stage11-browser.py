@@ -99,6 +99,24 @@ def cases():
     for k in empty["sourcesV1"]:
         empty["sourcesV1"][k] = {"blocks": 0, "bytes": 0}
     result.extend([("empty", empty, 0, "exact"), ("absent", {}, 0, "legacy")])
+    for name in ("no-shifted", "all-shifted", "pending-tiny", "large-safe"):
+        s = copy.deepcopy(empty)
+        s["total"] = 1
+        s["bytesTotal"] = s["bytesDone"] = 100
+        if name == "no-shifted":
+            s["reused"] = 1
+            s["sourcesV1"]["temp"] = {"blocks": 1, "bytes": 100}
+        elif name == "pending-tiny":
+            s.update(total=2, reused=1, pulling=1, bytesTotal=10000, bytesDone=9999, pendingBytes=1)
+            s["sourcesV1"]["temp"] = {"blocks": 1, "bytes": 9999}
+        else:
+            s["copiedFromOrigin"] = s["copiedFromOriginShifted"] = 1
+            if name == "large-safe":
+                s["bytesTotal"] = s["bytesDone"] = 2**53-1
+            s["sourcesV1"]["finderShifted"] = {"blocks": 1, "bytes": s["bytesTotal"]}
+        result.append((name, s, 99.99 if name == "pending-tiny" else 100, "exact"))
+    for name in ("nan", "infinity"):
+        result.append((name, copy.deepcopy(EXACT), 100, "invalid"))
     return result
 
 
@@ -162,10 +180,12 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
             record = {"case": prefix + "-" + case, "version": version, "expectedPercent": expected_percent,
                       "expectedMode": mode, "result": "FAIL"}
             try:
-                page.evaluate("""([folder, file, stats]) => {
+                page.evaluate("""([folder, file, stats, name]) => {
+                    if (name === 'nan') stats.sourcesV1.temp.bytes = NaN;
+                    if (name === 'infinity') stats.sourcesV1.temp.bytes = Infinity;
                     const s = angular.element(document.documentElement).scope();
                     s.$apply(() => s.$broadcast('DownloadProgress', {data: {[folder]: {[file]: stats}}}));
-                }""", [lab.FOLDER, lab.FILE, stats])
+                }""", [lab.FOLDER, lab.FILE, stats, case])
                 expect(bar).to_be_visible(timeout=5000)
                 value = float(bar.get_attribute("aria-valuenow"))
                 text = bar.get_attribute("aria-valuetext")
@@ -181,6 +201,12 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
                 lab.check((tr("Incomplete progress data") in text) == (mode == "invalid"), "wrong invalid marker")
                 if case == "exact":
                     lab.check(widths[:2] == [83, 17] and "17" in text, "wrong exact byte proportions")
+                if case == "pending-tiny":
+                    lab.check(0 < widths[4] < 1 and abs(widths[4]-0.01) < 0.00001, "tiny pending width rounded incorrectly")
+                if case == "all-shifted" or case == "large-safe":
+                    lab.check(widths[1] == 100 and sum(widths) == 100, "shifted double counted")
+                if case == "no-shifted":
+                    lab.check(widths[0] == 100 and widths[1] == 0, "unexpected shifted width")
                 # Actual Chromium accessibility tree, not just the HTML attributes.
                 cdp = context.new_cdp_session(page)
                 try:
@@ -211,8 +237,10 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
                     expect(bar).to_be_focused()
                     bar.tap()
                     expect(tip).to_be_visible()
-                    modal.locator("button[data-dismiss=modal]").focus()
+                    page.keyboard.press("Tab")
+                    expect(bar).not_to_be_focused()
                     expect(tip).to_be_hidden()
+                    modal.locator(".modal-title").hover()
                     bar.hover()
                     expect(tip).to_be_visible()
                     modal.locator(".modal-title").hover()
@@ -231,6 +259,10 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results)
             finally:
                 results.append(record)
                 print("CASE", json.dumps(record, ensure_ascii=False), flush=True)
+        if modal.is_visible():
+            modal.locator("button[data-dismiss=modal]").click()
+            expect(modal).to_be_hidden()
+            expect(modal.locator('[role="tooltip"]:visible')).to_have_count(0)
         lab.check(not errors, f"uncaught browser errors: {errors}")
     finally:
         context.close()
@@ -285,8 +317,8 @@ def main():
         for log in args.work.rglob("*.log"):
             (args.reports / ("-".join(log.relative_to(args.work).parts))).write_bytes(log.read_bytes())
     passed = sum(r["result"] == "PASS" for r in report["cases"])
-    print(f"FINAL: real GUI {passed}/22 PASS", flush=True)
-    lab.check(not report.get("fatal") and passed == len(report["cases"]) == 22, "browser qualification incomplete")
+    print(f"FINAL: real GUI {passed}/34 PASS", flush=True)
+    lab.check(not report.get("fatal") and passed == len(report["cases"]) == 34, "browser qualification incomplete")
 
 
 if __name__ == "__main__":

@@ -827,14 +827,15 @@ func (m *model) FolderStatistics() (map[string]stats.FolderStatistics, error) {
 }
 
 type FolderCompletion struct {
-	CompletionPct float64
-	GlobalBytes   int64
-	NeedBytes     int64
-	GlobalItems   int
-	NeedItems     int
-	NeedDeletes   int
-	Sequence      int64
-	RemoteState   remoteFolderState
+	CompletionPct      float64
+	GlobalBytes        int64
+	NeedBytes          int64
+	GlobalItems        int
+	NeedItems          int
+	NeedDeletes        int
+	Sequence           int64
+	RemoteState        remoteFolderState
+	NeedBytesEstimated bool // Includes remote temporary blocks without exact geometry.
 }
 
 func newFolderCompletion(global, need db.Counts, sequence int64, state remoteFolderState) FolderCompletion {
@@ -857,6 +858,7 @@ func (comp *FolderCompletion) add(other FolderCompletion) {
 	comp.GlobalItems += other.GlobalItems
 	comp.NeedItems += other.NeedItems
 	comp.NeedDeletes += other.NeedDeletes
+	comp.NeedBytesEstimated = comp.NeedBytesEstimated || other.NeedBytesEstimated
 	comp.setCompletionPct()
 }
 
@@ -880,14 +882,15 @@ func (comp *FolderCompletion) setCompletionPct() {
 // Map returns the members as a map, e.g. used in api to serialize as JSON.
 func (comp *FolderCompletion) Map() map[string]any {
 	return map[string]any{
-		"completion":  comp.CompletionPct,
-		"globalBytes": comp.GlobalBytes,
-		"needBytes":   comp.NeedBytes,
-		"globalItems": comp.GlobalItems,
-		"needItems":   comp.NeedItems,
-		"needDeletes": comp.NeedDeletes,
-		"sequence":    comp.Sequence,
-		"remoteState": comp.RemoteState,
+		"completion":         comp.CompletionPct,
+		"globalBytes":        comp.GlobalBytes,
+		"needBytes":          comp.NeedBytes,
+		"globalItems":        comp.GlobalItems,
+		"needItems":          comp.NeedItems,
+		"needDeletes":        comp.NeedDeletes,
+		"sequence":           comp.Sequence,
+		"remoteState":        comp.RemoteState,
+		"needBytesEstimated": comp.NeedBytesEstimated,
 	}
 }
 
@@ -959,6 +962,9 @@ func (m *model) folderCompletion(device protocol.DeviceID, folder string) (Folde
 		return FolderCompletion{}, err
 	}
 	comp := newFolderCompletion(glob, need, seq, state)
+	// BEP progress contains block positions and a nominal block size, not
+	// the actual length of the last block. The deduction is an estimate.
+	comp.NeedBytesEstimated = downloaded > 0
 
 	l.Debugf("%v Completion(%s, %q): %v", m, device, folder, comp.Map())
 	return comp, nil

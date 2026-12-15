@@ -101,7 +101,11 @@ func TestAudit052WindowsDirectoryDependencyRecovery(t *testing.T) {
 		must(t, fd.Close())
 		tempInfo, err := f.mtimefs.Lstat(temp)
 		must(t, err)
-		f.mtimefs = &audit052ChildCrashFS{Filesystem: f.mtimefs, child: x}
+		if os.Getenv("ST_AUDIT052_DIR_MODE") == "stale-untouched" {
+			f.db = &stage10CrashDB{DB: database, at: "putkv"}
+		} else {
+			f.mtimefs = &audit052ChildCrashFS{Filesystem: f.mtimefs, child: x}
+		}
 		jobs := make(chan dbUpdateJob, 8)
 		scans := make(chan string, 16)
 		receipt := &fileIndexReceipt{attemptID: 1, dependencyContext: t.Context()}
@@ -109,13 +113,22 @@ func TestAudit052WindowsDirectoryDependencyRecovery(t *testing.T) {
 		t.Fatal("child-removal exit boundary was not reached")
 	}
 
+	for _, mode := range []string{"authorized", "stale-untouched", "stale-partial"} {
+		t.Run(mode, func(t *testing.T) {
+			audit052DirectoryRestart(t, mode, parent, x, y, unrelated, payload, control)
+		})
+	}
+}
+
+func audit052DirectoryRestart(t *testing.T, mode, parent, x, y, unrelated string, payload, control []byte) {
+	t.Helper()
 	root := t.TempDir()
 	exe, err := os.Executable()
 	must(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit052WindowsDirectoryDependencyRecovery$", "-test.v")
-	cmd.Env = append(os.Environ(), "ST_AUDIT052_DIR_CHILD_ROOT="+root)
+	cmd.Env = append(os.Environ(), "ST_AUDIT052_DIR_CHILD_ROOT="+root, "ST_AUDIT052_DIR_MODE="+mode)
 	output, err := cmd.CombinedOutput()
 	t.Logf("child output:\n%s", output)
 	var exit *exec.ExitError
@@ -128,6 +141,50 @@ func TestAudit052WindowsDirectoryDependencyRecovery(t *testing.T) {
 	must(t, err)
 	if !pending {
 		t.Fatal("partial child removal lost durable intent")
+	}
+	if mode != "authorized" {
+		name := y
+		if mode == "stale-untouched" {
+			name = x
+			must(t, equalContents(f.mtimefs, x, payload))
+		}
+		current, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+		must(t, err)
+		if !ok || current.IsDeleted() {
+			t.Fatal("missing original child generation")
+		}
+		current.Version = current.Version.Copy().Update(device1.Short()).Update(device1.Short())
+		current.Sequence = 4
+		must(t, database.Update(f.folderID, device1, []protocol.FileInfo{current}))
+		global, ok, err := database.GetGlobalFile(f.folderID, name)
+		must(t, err)
+		if !ok || global.IsDeleted() || !sameInstallGeneration(global, current) {
+			t.Fatal("fixture did not supersede planned deletion")
+		}
+		err = f.reconcileBeforeMutation(t.Context())
+		pending, pendingErr := f.hasInstallIntents()
+		must(t, pendingErr)
+		must(t, equalContents(f.mtimefs, y, payload))
+		must(t, equalContents(f.mtimefs, unrelated, control))
+		must(t, equalContents(f.mtimefs, fs.TempName(parent), payload))
+		if mode == "stale-untouched" {
+			must(t, err)
+			if pending {
+				t.Fatal("056: untouched stale plan still blocking reconciliation")
+			}
+			must(t, equalContents(f.mtimefs, x, payload))
+			must(t, f.reconcileBeforeMutation(t.Context()))
+			t.Log("AUDIT056 stale untouched plan cancelled; both descendants and temp retained")
+		} else {
+			if err == nil || !pending {
+				t.Fatal("056: partially executed stale plan lost its protection")
+			}
+			if _, err := f.mtimefs.Lstat(x); !fs.IsNotExist(err) {
+				t.Fatal("fixture missing first completed deletion")
+			}
+			t.Log("AUDIT056 stale partial plan refused; surviving descendant and temp retained")
+		}
+		return
 	}
 	if _, err := f.mtimefs.Lstat(x); !fs.IsNotExist(err) {
 		t.Fatalf("first child not removed: %v", err)

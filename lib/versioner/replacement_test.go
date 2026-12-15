@@ -313,3 +313,105 @@ func TestAudit048RestoreFaultRetainsBothVersions(t *testing.T) {
 		})
 	}
 }
+
+type audit056RestoreCopyFS struct {
+	fs.Filesystem
+	temp  string
+	armed bool
+	fault error
+}
+
+func (f *audit056RestoreCopyFS) Lstat(name string) (fs.FileInfo, error) {
+	if f.armed && name == f.temp {
+		f.armed = false
+		return nil, f.fault
+	}
+	return f.Filesystem.Lstat(name)
+}
+
+func TestAudit056EarlyRestoreCopy(t *testing.T) {
+	for _, mode := range []string{"post-copy-lstat", "occupied", "foreign-substitute"} {
+		t.Run(mode, func(t *testing.T) {
+			root := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			archive := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+			const name = "image"
+			stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+			tagged := TagFilename(name, stamp.In(time.Local).Format(TimeFormat))
+			temp := fs.TempName(name + ".restore")
+			current, selected := []byte("current generation"), []byte("archive generation")
+			write := func(filesystem fs.Filesystem, path string, data []byte) {
+				t.Helper()
+				if err := fs.WriteFile(filesystem, path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(filesystem fs.Filesystem, path string, want []byte) {
+				t.Helper()
+				fd, err := filesystem.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(fd)
+				if err := errors.Join(err, fd.Close()); err != nil || !bytes.Equal(data, want) {
+					t.Fatalf("wrong contents at %s: %v", path, err)
+				}
+			}
+			write(root, name, current)
+			write(archive, tagged, selected)
+			fault := errors.New("injected first Lstat after copy")
+			wrapper := &audit056RestoreCopyFS{Filesystem: root, temp: temp, fault: fault}
+			v := simple{folderFs: wrapper, versionsFs: archive, keep: 5, copyRangeMethod: fs.CopyRangeMethodStandard}
+			var record []byte
+			if mode == "occupied" {
+				write(root, temp, []byte("foreign"))
+			}
+			pending, err := RestoreWithJournal(t.Context(), v, name, stamp, func(data []byte) error {
+				record = bytes.Clone(data)
+				wrapper.armed = true
+				return nil
+			}, func() error { return errors.New("unexpected commit") })
+			if err == nil {
+				t.Fatal("expected early restore failure")
+			}
+			check(root, name, current)
+			check(archive, tagged, selected)
+			if mode == "occupied" {
+				if pending || len(record) != 0 {
+					t.Fatal("foreign temp acquired a restore journal")
+				}
+				check(root, temp, []byte("foreign"))
+				if err := root.Remove(temp); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if !pending || !errors.Is(err, fault) || len(record) == 0 {
+					t.Fatalf("early temp was not durably recorded: %v", err)
+				}
+				if mode == "foreign-substitute" {
+					if err := root.Rename(temp, "retained-copy"); err != nil {
+						t.Fatal(err)
+					}
+					write(root, temp, selected)
+					if err := RecoverRestore(t.Context(), v, name, record); err == nil {
+						t.Fatal("equal-byte foreign temp accepted")
+					}
+					check(root, temp, selected)
+					check(root, "retained-copy", selected)
+					return
+				}
+				if err := RecoverRestore(t.Context(), v, name, record); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := root.Lstat(temp); !fs.IsNotExist(err) {
+					t.Fatal("recorded temp not reclaimed")
+				}
+			}
+			v.folderFs = root
+			pending, err = RestoreWithJournal(t.Context(), v, name, stamp, func([]byte) error { return nil }, func() error { return nil })
+			if pending || err != nil {
+				t.Fatalf("restore retry: pending=%t err=%v", pending, err)
+			}
+			check(root, name, selected)
+		})
+	}
+}

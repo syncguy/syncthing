@@ -91,7 +91,7 @@ jobs:
             $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
             $pkg = './lib/model'
           } elseif ($env:RISK -eq '048-4') {
-            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions')
+            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions','TestAudit056EarlyRestoreCopy')
             $pkg = './lib/versioner'
           } else { throw "Unknown risk" }
           $pattern = "^(" + ($tests -join "|") + ")$"

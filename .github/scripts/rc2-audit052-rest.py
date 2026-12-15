@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 import traceback
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -178,6 +179,52 @@ def check_same_metadata_restore(root, binary, kind):
             node.stop()
 
 
+def check_retention_without_timer(root, binary):
+    nodes = []
+    try:
+        for i in range(2):
+            nodes.append(lab.Node(root, i, "mod", binary))
+        for node in nodes:
+            node.configure(nodes, 0)
+        source, receiver = nodes
+        config = ET.parse(receiver.config)
+        folder = config.getroot().find("folder")
+        versioning = ET.SubElement(folder, "versioning", type="simple")
+        lab.setxml(versioning, "cleanupIntervalS", 0)
+        ET.SubElement(versioning, "param", key="keep", val="1")
+        config.write(receiver.config, encoding="utf-8", xml_declaration=True)
+        path = source.data / lab.FILE
+        old = b"generation 0"
+        path.write_bytes(old)
+        for node in nodes:
+            node.start()
+        lab.all_connected(nodes)
+        for node in nodes:
+            lab.wait("initial retention fixture", lambda node=node: node.ready(old))
+        archive = receiver.data / ".stversions"
+        def retained(expected):
+            files = [p for p in archive.rglob("*") if p.is_file()]
+            return len(files) == 1 and files[0].read_bytes() == expected
+        for i in range(1, 4):
+            time.sleep(1.2)
+            new = f"generation {i}".encode()
+            path.write_bytes(new)
+            source.api(f"db/scan?folder={lab.FOLDER}", "POST")
+            for node in nodes:
+                lab.wait("confirmed replacement", lambda node=node: node.ready(new))
+            lab.wait("keep=1 without periodic cleanup", lambda: retained(old))
+            old = new
+        receiver.stop()
+        receiver.start()
+        lab.all_connected(nodes)
+        lab.wait("receiver restart", lambda: receiver.ready(old))
+        lab.check(retained(b"generation 2"), "retention changed after restart")
+        return {"replacements": 3, "keep": 1, "cleanupIntervalS": 0, "restart": "PASS"}
+    finally:
+        for node in reversed(nodes):
+            node.stop()
+
+
 def main():
     parser = argparse.ArgumentParser()
     for name in ("binary", "work", "reports"):
@@ -198,6 +245,9 @@ def main():
             case_root.mkdir()
             report["sameMetadata"].append(check_same_metadata_restore(
                 case_root, args.binary.resolve(), kind))
+        case_root = root / "retention"
+        case_root.mkdir()
+        report["retention"] = check_retention_without_timer(case_root, args.binary.resolve())
         report["result"] = "PASS"
     except Exception:
         report["error"] = traceback.format_exc()

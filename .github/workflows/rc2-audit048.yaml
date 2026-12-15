@@ -88,7 +88,7 @@ jobs:
           git rev-parse HEAD | Tee-Object "$reports/source.txt"
           go version | Tee-Object "$reports/go-version.txt"
           if ($env:RISK -eq '048-2') {
-            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure')
+            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
             $pkg = './lib/model'
           } elseif ($env:RISK -eq '048-4') {
             $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions')

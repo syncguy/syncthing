@@ -31,8 +31,9 @@ type ProgressEmitter struct {
 	evLogger           events.Logger
 	mut                sync.Mutex
 
-	timer *time.Timer
-	wake  chan struct{}
+	timer        *time.Timer
+	timerPending bool // Protected by mut; remains true until the tick is processed.
+	wake         chan struct{}
 
 	// Only Serve sends messages; other callers change desired state.
 	sendCancel     context.CancelFunc
@@ -73,6 +74,7 @@ func NewProgressEmitter(cfg config.Wrapper, evLogger events.Logger) *ProgressEmi
 		cfg:                cfg,
 		registry:           make(map[string]map[string]*sharedPullerState),
 		timer:              time.NewTimer(time.Millisecond),
+		timerPending:       true,
 		sentDownloadStates: make(map[protocol.DeviceID]*sentDownloadState),
 		connections:        make(map[protocol.DeviceID]protocol.Connection),
 		foldersByConns:     make(map[protocol.DeviceID][]string),
@@ -229,6 +231,10 @@ func (t *ProgressEmitter) tickLocked() (map[string]map[string]*PullerProgress, b
 	updates := t.computeSnapshotUpdates(snapshots)
 	if !t.disabled && len(current) != 0 {
 		t.timer.Reset(t.interval)
+		t.timerPending = true
+	} else {
+		t.timer.Stop()
+		t.timerPending = false
 	}
 	return output, changed, updates
 }
@@ -308,6 +314,7 @@ func (t *ProgressEmitter) CommitConfiguration(_, to config.Configuration) bool {
 	if disabled && !t.disabled {
 		t.clearUI = true
 		t.timer.Stop()
+		t.timerPending = false
 	}
 	if disabled != t.disabled || (!disabled && newInterval != t.interval) || t.minBlocks != to.Options.TempIndexMinBlocks {
 		t.disabled = disabled
@@ -327,8 +334,11 @@ func (t *ProgressEmitter) Register(s *sharedPullerState) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 	l.Debugln("progress emitter: registering", s.folder, s.file.Name)
-	if !t.disabled && t.emptyLocked() {
+	// An empty registry between short-lived files does not mean that
+	// the scheduled tick (including a final empty snapshot) is obsolete.
+	if !t.disabled && !t.timerPending {
 		t.timer.Reset(t.interval)
+		t.timerPending = true
 	}
 	if _, ok := t.registry[s.folder]; !ok {
 		t.registry[s.folder] = make(map[string]*sharedPullerState)

@@ -8,6 +8,7 @@ package model
 
 import (
 	"context"
+	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -95,6 +96,113 @@ func TestRequestLimiterLifecycle(t *testing.T) {
 			release, err := limiter.AcquireWithContext(ctx, 1024*defaultPullerPendingKiB+4096)
 			must(t, err)
 			release()
+		})
+	}
+}
+
+// Hold real Request responses from two connections while configuration
+// changes. An unlimited or oversized response still owns its buffer.
+func TestRequestLimiterOutstandingResponses(t *testing.T) {
+	for _, mode := range []string{"two-connections", "disabled-device", "disabled-global", "oversized-device", "oversized-global"} {
+		t.Run(mode, func(t *testing.T) {
+			w, fcfg := newDefaultCfgWrapper(t)
+			change := func(kib int) {
+				t.Helper()
+				waiter, err := w.Modify(func(cfg *config.Configuration) {
+					_, i, _ := cfg.Device(device1)
+					cfg.Devices[i].MaxRequestKiB = kib
+				})
+				must(t, err)
+				waiter.Wait()
+			}
+			change(2)
+			const name = "image"
+			payload := make([]byte, 3072)
+			writeFile(t, fcfg.Filesystem(), name, payload)
+			m, conn := setupModelWithConnectionFromWrapper(t, w)
+			defer cleanupModel(m)
+			other := newFakeConnection(device1, m)
+			m.AddConnection(other, protocol.Hello{})
+			m.mut.RLock()
+			limiter := m.connRequestLimiters[device1]
+			m.mut.RUnlock()
+			global := m.globalRequestLimiter
+			global.SetCapacity(8192)
+			request := func(c protocol.Connection, size int) protocol.RequestResponse {
+				t.Helper()
+				hash := sha256.Sum256(payload[:size])
+				res, err := m.Request(c, &protocol.Request{Folder: "default", Name: name, Size: size, Hash: hash[:]})
+				must(t, err)
+				if len(res.Data()) != size {
+					res.Close()
+					t.Fatal("incorrect response size")
+				}
+				t.Cleanup(res.Close)
+				return res
+			}
+			assert := func(device, total int) {
+				t.Helper()
+				if got := limiter.Available(); got != device {
+					t.Errorf("device available=%d, want %d", got, device)
+				}
+				if got := global.Available(); got != total {
+					t.Errorf("global available=%d, want %d", got, total)
+				}
+			}
+			switch mode {
+			case "two-connections":
+				first := request(conn, 768)
+				second := request(other, 768)
+				assert(512, 6656)
+				m.Closed(conn, protocol.ErrTimeout)
+				m.Closed(other, protocol.ErrTimeout)
+				reconnected := newFakeConnection(device1, m)
+				m.AddConnection(reconnected, protocol.Hello{})
+				third := request(reconnected, 512)
+				assert(0, 6144)
+				first.Close()
+				second.Close()
+				third.Close()
+			case "disabled-device":
+				change(-1)
+				first := request(conn, 768)
+				second := request(other, 768)
+				change(2)
+				assert(512, 6656)
+				first.Close()
+				second.Close()
+			case "disabled-global":
+				global.SetCapacity(0)
+				first := request(conn, 768)
+				second := request(other, 768)
+				global.SetCapacity(8192)
+				assert(512, 6656)
+				first.Close()
+				second.Close()
+			case "oversized-device":
+				change(1)
+				first := request(conn, 3072)
+				change(4)
+				assert(1024, 5120)
+				first.Close()
+			case "oversized-global":
+				change(4)
+				global.SetCapacity(1024)
+				first := request(other, 3072)
+				global.SetCapacity(8192)
+				assert(1024, 5120)
+				first.Close()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			release, err := (semaphore.MultiSemaphore{limiter, global}).AcquireWithContext(ctx, 8192)
+			must(t, err)
+			release()
+			wantDevice := 2048
+			if mode == "oversized-device" || mode == "oversized-global" {
+				wantDevice = 4096
+			}
+			assert(wantDevice, 8192)
 		})
 	}
 }

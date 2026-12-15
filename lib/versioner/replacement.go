@@ -26,10 +26,11 @@ func ArchiveForReplacement(v Versioner, path string) (func(bool) error, error) {
 }
 
 // ArchiveForReplacementAt uses the same timestamp as a durable archive plan.
-func ArchiveForReplacementAt(v Versioner, path string, now time.Time) (func(bool) error, error) {
+func ArchiveForReplacementAt(v Versioner, path string, now time.Time, deferCleanup ...bool) (func(bool) error, error) {
+	retain := len(deferCleanup) != 0 && deferCleanup[0]
 	switch v := v.(type) {
 	case *versionerWithErrorContext:
-		finish, err := ArchiveForReplacementAt(v.Versioner, path, now)
+		finish, err := ArchiveForReplacementAt(v.Versioner, path, now, deferCleanup...)
 		if err != nil || finish == nil {
 			return finish, v.wrapError(err, "prepare replacement")
 		}
@@ -38,11 +39,15 @@ func ArchiveForReplacementAt(v Versioner, path string, now time.Time) (func(bool
 		}, nil
 	case simple:
 		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
-			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+			if !retain {
+				cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+			}
 		}, now, v.minDiskFree)
 	case *staggered:
 		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, TagFilename, func() {
-			cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+			if !retain {
+				cleanVersions(v.versionsFs, findAllVersions(v.versionsFs, path), v.toRemove)
+			}
 		}, now, v.minDiskFree)
 	case *trashcan:
 		return prepareReplacementArchiveAt(v.copyRangeMethod, v.folderFs, v.versionsFs, path, func(name, _ string) string {

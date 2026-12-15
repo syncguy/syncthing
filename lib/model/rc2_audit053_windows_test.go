@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/versioner"
 )
 
@@ -169,5 +170,73 @@ func TestAudit053WindowsManualRestoreRecovery(t *testing.T) {
 				t.Log("AUDIT053 manual restore recovery: bytes retained, intent=0")
 			})
 		}
+	}
+}
+
+func TestAudit053WindowsRenameGuardProcessRecovery(t *testing.T) {
+	if root := os.Getenv("ST_AUDIT053_RENAME_ROOT"); root != "" {
+		f, _ := stage10NativeFolder(t, root)
+		must(t, f.FolderConfiguration.CreateMarker())
+		indexed := os.Getenv("ST_AUDIT053_RENAME_INDEX") == "true"
+		audit053RenameFixture(t, f, indexed)
+		scans := make(chan string, 64)
+		_, err := f.pullerIteration(t.Context(), scans)
+		must(t, err)
+		audit053CheckRenameRetained(t, f)
+		for _, name := range []string{"old-a", "old-b"} {
+			guard, err := f.readRenameGuard(name)
+			must(t, err)
+			if guard == nil || guard.Target != "new-image" {
+				t.Fatal("source protection not durable")
+			}
+		}
+		stage10ExitAt("rename-target-committed")
+	}
+	for _, indexed := range []string{"true", "false"} {
+		t.Run("index="+indexed, func(t *testing.T) {
+			root := t.TempDir()
+			exe, err := os.Executable()
+			must(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAudit053WindowsRenameGuardProcessRecovery$", "-test.v")
+			cmd.Env = append(os.Environ(), "ST_AUDIT053_RENAME_ROOT="+root, "ST_AUDIT053_RENAME_INDEX="+indexed)
+			output, err := cmd.CombinedOutput()
+			t.Logf("child output:\n%s", output)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != stage10Exit {
+				t.Fatalf("child did not reach target commit: %v", err)
+			}
+			f, database := stage10NativeFolder(t, root)
+			f.BlockIndexing = indexed == "true"
+			f.MaxConflicts = 5
+			audit053CheckRenameRetained(t, f)
+			for _, name := range []string{"old-a", "old-b"} {
+				guard, err := f.readRenameGuard(name)
+				must(t, err)
+				if guard == nil {
+					t.Fatal("source protection lost after process restart")
+				}
+				basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, name)
+				must(t, err)
+				if !ok || basis.IsDeleted() {
+					t.Fatal("protected source index lost before rescan")
+				}
+				f.ScheduleForceRescan(basis)
+			}
+			must(t, f.handleForcedRescans(t.Context()))
+			scans := make(chan string, 64)
+			for i := 0; i < 3; i++ {
+				_, err := f.pullerIteration(t.Context(), scans)
+				must(t, err)
+			}
+			audit053CheckRenameRetained(t, f)
+			pending, err := f.hasInstallIntents()
+			must(t, err)
+			if pending {
+				t.Fatal("source recovery left installation intent")
+			}
+			t.Log("AUDIT053 multiblock protected sources survived target commit, process restart and rescan")
+		})
 	}
 }

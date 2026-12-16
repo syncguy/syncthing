@@ -211,7 +211,6 @@ func TestAudit060WindowsDeferredCleanup(t *testing.T) {
 		must(t, err)
 		f.versioner = v
 		must(t, f.FolderConfiguration.CreateMarker())
-		must(t, f.recordReplacementCleanup(audit060Name))
 		// Deliberately newer than the actual installation archive, so
 		// keep=1 would remove precisely the archive the intent needs.
 		audit060Archive(t, v, time.Now().Add(24*time.Hour), []byte("keep"))
@@ -224,6 +223,7 @@ func TestAudit060WindowsDeferredCleanup(t *testing.T) {
 			oldAt := time.Now().Add(-24 * time.Hour).Truncate(time.Second)
 			audit060Archive(t, v, oldAt, []byte("old!"))
 			writeFile(t, f.mtimefs, audit060Name, []byte("live"))
+			must(t, f.recordReplacementCleanup(audit060Name))
 			saves := 0
 			key := restoreIntentKey(f.folderID, audit060Name)
 			_, err := versioner.RestoreWithJournal(t.Context(), v, audit060Name, oldAt,
@@ -241,6 +241,7 @@ func TestAudit060WindowsDeferredCleanup(t *testing.T) {
 		} else if mode == "install" {
 			writeFile(t, f.mtimefs, audit060Name, []byte("old!"))
 			must(t, f.scanSubdirs(t.Context(), nil))
+			must(t, f.recordReplacementCleanup(audit060Name))
 			basis, ok, err := database.GetDeviceFile(f.folderID, protocol.LocalDeviceID, audit060Name)
 			must(t, err)
 			if !ok || len(basis.Blocks) != 1 {

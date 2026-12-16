@@ -1,3 +1,4 @@
+# Requalify RC2 after upstream merge 2721709 (2026-12-16).
 name: Rolling R - exact revision qualification
 
 on:

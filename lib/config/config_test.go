@@ -97,6 +97,8 @@ func TestDefaultValues(t *testing.T) {
 			ConnectionPriorityTCPWAN:  30,
 			ConnectionPriorityQUICWAN: 40,
 			ConnectionPriorityRelay:   50,
+			RollingScanMaxGiB:         64,
+			RollingMinRemainingPct:    2,
 		},
 		Defaults: Defaults{
 			Folder: FolderConfiguration{
@@ -302,6 +304,8 @@ func TestOverriddenValues(t *testing.T) {
 		ConnectionPriorityTCPWAN:  50,
 		ConnectionPriorityQUICWAN: 55,
 		ConnectionPriorityRelay:   9000,
+		RollingScanMaxGiB:         64,
+		RollingMinRemainingPct:    2,
 	}
 	expectedPath := "/media/syncthing"
 
@@ -1700,5 +1704,35 @@ func TestCopyMatching(t *testing.T) {
 	}
 	if to.NoCopy != 44 {
 		t.Error("NoCopy")
+	}
+}
+
+func TestRollingFinderOptions(t *testing.T) {
+	for _, tc := range []struct {
+		xml       string
+		scan, pct int
+	}{
+		{xml: "", scan: 64, pct: 2},
+		{xml: "<rollingScanMaxGiB>96</rollingScanMaxGiB><rollingMinRemainingPct>0</rollingMinRemainingPct>", scan: 96, pct: 0},
+		{xml: "<rollingScanMaxGiB>129</rollingScanMaxGiB><rollingMinRemainingPct>-1</rollingMinRemainingPct>", scan: 64, pct: 2},
+	} {
+		cfg, _, err := ReadXML(strings.NewReader(fmt.Sprintf("<configuration version=\"%d\"><options>%s</options></configuration>", CurrentVersion, tc.xml)), device1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Options.RollingScanMaxGiB != tc.scan || cfg.Options.RollingMinRemainingPct != tc.pct {
+			t.Fatalf("invalid settings: %+v", cfg.Options)
+		}
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reloaded, err := ReadJSON(bytes.NewReader(b), device1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.Options.RollingScanMaxGiB != tc.scan || reloaded.Options.RollingMinRemainingPct != tc.pct {
+			t.Fatal("settings did not survive JSON round trip")
+		}
 	}
 }

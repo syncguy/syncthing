@@ -1517,7 +1517,7 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 	var tempInfo fs.FileInfo
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
-		blocks, reused, tempInfo, err = f.reuseBlocks(ctx, blocks, reused, file, tempName)
+		blocks, reused, tempInfo, err = f.reuseBlocks(ctx, blocks, reused, file, tempName, lease)
 		if err != nil {
 			return fmt.Errorf("checking temporary file: %w", err)
 		}
@@ -1604,7 +1604,7 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 	}
 }
 
-func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string) ([]protocol.BlockInfo, []int, fs.FileInfo, error) {
+func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.BlockInfo, reused []int, file protocol.FileInfo, tempName string, leases ...*rollingFileLease) ([]protocol.BlockInfo, []int, fs.FileInfo, error) {
 	// Check for an old temporary file which might have some blocks we could
 	// reuse. An absent file is not the same as a failed hash.
 	collectMissing := f.ComputeWeakHashes() && hasMissingWeakHashes(file.Blocks)
@@ -1622,7 +1622,17 @@ func (f *sendReceiveFolder) reuseBlocks(ctx context.Context, blocks []protocol.B
 			if err := ctx.Err(); err != nil {
 				return nil, nil, nil, err
 			}
-			if rerr := f.mtimefs.Rename(caseErr.Real, tempName); rerr != nil {
+			var lease *rollingFileLease
+			if len(leases) > 0 {
+				lease = leases[0]
+			}
+			unlock, lockErr := lease.lockIO(ctx)
+			if lockErr != nil {
+				return nil, nil, nil, lockErr
+			}
+			rerr := f.mtimefs.Rename(caseErr.Real, tempName)
+			unlock()
+			if rerr != nil {
 				return nil, nil, nil, rerr
 			}
 			tempBlocks, info, err = hashTemp()

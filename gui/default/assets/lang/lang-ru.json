@@ -1,4 +1,7 @@
 {
+    "Default Shifted Block Search": "Стандартный поиск смещённых блоков",
+    "Eligible remainder threshold, % of new file size": "Порог пригодного остатка, % от размера нового файла",
+    "Maximum old file scan, GiB": "Максимальный объём сканирования старого файла, ГиБ",
     "Progress": "Готовность",
     "A device with that ID is already added.": "Устройство с таким ID уже добавлено.",
     "A negative number of days doesn't make sense.": "Число дней не может быть отрицательным.",
@@ -353,6 +356,7 @@
     "Reused": "Повторно использовано",
     "Revert": "Обратить",
     "Revert Local Changes": "Отменить изменения на этом компьютере",
+    "Search budget, not a file size limit (1–128 GiB).": "Бюджет поиска, а не предел размера файла (1–128 ГиБ).",
     "Rolling Adler-32 minimum file size": "Минимальный размер файла для Rolling Adler-32",
     "Save": "Сохранить",
     "Saving changes": "Изменения сохраняются",
@@ -550,6 +554,7 @@
     "Your email app should open to let you choose the recipient and send it from your own address.": "Ваше почтовое приложение должно открыться, чтобы вы могли выбрать получателя и отправителя со своего адреса.",
     "Zero disables Rolling Adler-32. A positive value enables it for files of at least this size.": "Ноль отключает Rolling Adler-32. Положительное значение включает механизм для файлов не меньше указанного размера.",
     "Zero disables shifted-block search only. A positive value enables search for files of at least this size. Adler-32 signature collection is independent of this setting.": "Ноль отключает только поиск смещённых блоков. Положительное значение включает поиск для файлов не меньше указанного размера. Сбор сигнатур Adler-32 не зависит от этой настройки.",
+    "Zero disables the small remainder skip. Applies to existing enabled folders.": "Ноль отключает пропуск по малому остатку. Применяется к существующим папкам с включённым поиском.",
     "days": "дней",
     "deleted": "удалено",
     "deny": "отклонить",

@@ -280,3 +280,36 @@ func TestRollingCoordinatorAdmissionReasons(t *testing.T) {
 		i.sealAndWait()
 	}
 }
+
+func TestRollingCoordinatorConfiguredTargetBudget(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	p, o := newRollingTestProducer(t, i, "A", 0)
+	p.count = 4097
+	p.maxTargets = 6144
+	p.policy.targetBytes = int64(p.count) * p.width
+	p.policy.scanBytes = 96 << 30
+	c.publish(p)
+	waitRollingTestGrant(t, o, 0)
+}
+
+func TestRollingCoordinatorPreparedWaitBudget(t *testing.T) {
+	var elapsed atomic.Int64
+	start := time.Now()
+	c := newRollingCoordinator(func() time.Time { return start.Add(time.Duration(elapsed.Load())) })
+	i := &rollingIteration{coord: c}
+	p, _ := newRollingTestProducer(t, i, "A", 0)
+	c.active = &rollingGrant{}
+	c.publish(p)
+	elapsed.Store(int64(rollingReadyWait - time.Second))
+	c.expireReady(p)
+	assertRollingMode(t, c, p, rollingLive)
+	elapsed.Store(int64(rollingReadyWait))
+	c.expireReady(p)
+	assertRollingMode(t, c, p, rollingDirect)
+	if p.reason != "ready_timeout" {
+		t.Fatalf("reason=%q", p.reason)
+	}
+	i.sealAndWait()
+}

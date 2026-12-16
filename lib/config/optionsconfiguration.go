@@ -80,6 +80,11 @@ type OptionsConfiguration struct {
 	ConnectionPriorityQUICWAN          int `json:"connectionPriorityQuicWan" xml:"connectionPriorityQuicWan" default:"40"`
 	ConnectionPriorityRelay            int `json:"connectionPriorityRelay" xml:"connectionPriorityRelay" default:"50"`
 	ConnectionPriorityUpgradeThreshold int `json:"connectionPriorityUpgradeThreshold" xml:"connectionPriorityUpgradeThreshold" default:"0"`
+
+	// Rolling Finder budgets apply to existing enabled receive folders.
+	RollingScanMaxGiB      int `json:"rollingScanMaxGiB" xml:"rollingScanMaxGiB" default:"64"`
+	RollingMinRemainingPct int `json:"rollingMinRemainingPct" xml:"rollingMinRemainingPct" default:"2"`
+
 	// Legacy deprecated
 	DeprecatedUPnPEnabled        bool     `json:"-" xml:"upnpEnabled,omitempty"`        // Deprecated: Do not use.
 	DeprecatedUPnPLeaseM         int      `json:"-" xml:"upnpLeaseMinutes,omitempty"`   // Deprecated: Do not use.
@@ -105,6 +110,7 @@ func (opts OptionsConfiguration) Copy() OptionsConfiguration {
 
 func (opts *OptionsConfiguration) prepare(guiPWIsSet bool) {
 	structutil.FillNilSlices(opts)
+	opts.RollingScanMaxGiB, opts.RollingMinRemainingPct = opts.RollingFinderSettings()
 
 	opts.RawListenAddresses = stringutil.UniqueTrimmedStrings(opts.RawListenAddresses)
 	opts.RawGlobalAnnServers = stringutil.UniqueTrimmedStrings(opts.RawGlobalAnnServers)
@@ -142,6 +148,21 @@ func (opts *OptionsConfiguration) prepare(guiPWIsSet bool) {
 	if opts.URAccepted > 0 && opts.URUniqueID == "" {
 		opts.URUniqueID = rand.String(8)
 	}
+}
+
+// RollingFinderSettings validates instance-wide settings without changing the
+// read, SHA or duration budgets of Finder. Zero percent disables the small
+// remainder skip, not Finder itself. The scan maximum leaves room within the
+// fixed 256 GiB read budget for candidate verification.
+func (opts OptionsConfiguration) RollingFinderSettings() (scanGiB, remainderPct int) {
+	scanGiB, remainderPct = opts.RollingScanMaxGiB, opts.RollingMinRemainingPct
+	if scanGiB < 1 || scanGiB > 128 {
+		scanGiB = 64
+	}
+	if remainderPct < 0 || remainderPct > 100 {
+		remainderPct = 2
+	}
+	return
 }
 
 // RequiresRestartOnly returns a copy with only the attributes that require

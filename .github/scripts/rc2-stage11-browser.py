@@ -317,6 +317,44 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
             expect(editor).to_be_hidden()
             after = node.api(f"config/folders/{lab.FOLDER}")
             lab.check(before.get("weakHashMinSizeMiB") == after.get("weakHashMinSizeMiB"), "test modified actual server")
+            # Check the instance-wide fields against real EN/RU translations,
+            # including absence on an older backend and browser validation.
+            opts_before = node.api("config/options")
+            page.evaluate("""() => {const s = angular.element(document.documentElement).scope();
+                s.$apply(() => s.advanced());}""")
+            advanced = page.locator("#advanced")
+            expect(advanced).to_be_visible()
+            advanced.locator("#advancedDefaultsHeading").click()
+            group = advanced.locator("#advancedDefaultRollingHeading")
+            if old:
+                expect(group).to_have_count(0)
+            else:
+                expect(group).to_be_visible()
+                expect(group).to_contain_text(tr("Default Shifted Block Search"))
+                group.click()
+                scan = advanced.locator("#rollingScanMaxGiB")
+                pct = advanced.locator("#rollingMinRemainingPct")
+                expect(scan).to_be_visible()
+                expect(pct).to_be_visible()
+                expect(scan).to_have_value("64")
+                expect(pct).to_have_value("2")
+                expect(advanced.locator('label[for="rollingScanMaxGiB"]')).to_contain_text(tr("Maximum old file scan, GiB"))
+                expect(advanced.locator('label[for="rollingMinRemainingPct"]')).to_contain_text(tr("Eligible remainder threshold, % of new file size"))
+                save = advanced.locator('button[ng-click="saveAdvanced()"]')
+                for v in ("", "0", "129", "1.5"):
+                    scan.fill(v)
+                    expect(save).to_be_disabled()
+                scan.fill("96")
+                for v in ("", "-1", "101", "2.5"):
+                    pct.fill(v)
+                    expect(save).to_be_disabled()
+                pct.fill("0")
+                expect(save).to_be_enabled()
+                page.screenshot(path=str(reports / (form_record["case"] + "-instance.png")))
+            advanced.locator("button[data-dismiss=modal]").click()
+            expect(advanced).to_be_hidden()
+            lab.check(node.api("config/options") == opts_before, "instance form unexpectedly saved")
+            form_record["instanceSettings"] = "absent" if old else "validated"
             form_record["initial"] = expected
             form_record["result"] = "PASS"
         except Exception:

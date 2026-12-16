@@ -115,6 +115,43 @@ def run_case(root, binary, copiers, limit, report):
             lab.check(sum(len(r["images"]) for r in results.values()) == 10, "incomplete ten-image run")
             report["generations"].append(results)
             print(json.dumps(results), flush=True)
+        # Existing folder, no restart. A 1/24 (4.17%) eligible remainder
+        # is below 5% of the basis. A global 5% threshold skips it; 2%
+        # searches and finds the single shifted position without any TCP.
+        if copiers == 1 and limit == 3:
+            block = 128 * 1024
+            src, dst = nodes
+            old = (src.data / "A" / lab.FILE).read_bytes()
+            settings_results = []
+            for pct, offset, want in ((5, 2 * block + 17, 1), (2, 4 * block + 17, 0)):
+                opts = dst.api("config/options")
+                opts.update(rollingScanMaxGiB=96, rollingMinRemainingPct=pct)
+                dst.api("config/options", "PUT", opts)
+                lab.wait("instance settings", lambda: dst.api("config/options")["rollingScanMaxGiB"] == 96 and
+                         dst.api("config/options")["rollingMinRemainingPct"] == pct)
+                data = old[offset:offset + block] + old[block:]
+                mark = dst.mark()
+                (src.data / "A" / lab.FILE).write_bytes(data)
+                src.api("db/scan?folder=A", "POST")
+                def tuned_ready():
+                    file = dst.data / "A" / lab.FILE
+                    if file.read_bytes() != data:
+                        return False
+                    index = dst.api(f"db/file?folder=A&file={lab.FILE}")
+                    state = dst.api("db/status?folder=A")
+                    return (index["local"]["version"] == index["global"]["version"] and
+                            index["local"]["blocksHash"] == index["global"]["blocksHash"] and
+                            state["state"] == "idle" and state["needTotalItems"] == 0)
+                lab.wait(f"tuned {pct} percent", tuned_ready)
+                log = dst.since(mark)
+                requests = len(re.findall(r'Writing request for "' + re.escape(lab.FILE) + r'" in A\b', log))
+                lab.check(requests == want, f"threshold {pct}: network {requests}, expected {want}")
+                if pct == 2:
+                    lab.wait("configured scan budget", lambda: "scanLimit=103079215104" in dst.since(mark))
+                settings_results.append({"pct": pct, "scanGiB": 96, "requests": requests, "sha256": lab.sha(data)})
+                old = data
+            report["settings"] = settings_results
+            print(json.dumps({"liveSettings": settings_results}), flush=True)
         lab.check([n.proc.pid for n in nodes] == pids, "process changed")
         lab.all_connected(nodes)
         report["result"] = "PASS"

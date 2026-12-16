@@ -75,6 +75,9 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	// Opening/truncating can be very slow on a physical disk. Finish it
 	// before publication and before starting the optional search budget.
 	prepStart := time.Now()
+	if s.rollingLease != nil {
+		prepStart = s.rollingLease.admittedAt
+	}
 	if _, err := s.tempFile(); err != nil {
 		s.fail(err)
 		s.rollingLease.releasePreparation()
@@ -89,12 +92,14 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	if eligible == 0 {
 		return direct("no_hashes")
 	}
+	s.tuning = f.rollingTuning()
 	p = &rollingProducer{
 		iter: iter, ctx: ctx,
-		width: int64(s.file.BlockSize()), count: eligible,
+		width: int64(s.file.BlockSize()), count: eligible, maxTargets: s.tuning.maxTargets,
 		policy: rollingPolicyOffer{
 			folder: s.folder, bumped: s.rollingBumped,
-			targetBytes: s.file.Size, scanBytes: min(s.curFile.Size, int64(rollingScanBytes)),
+			targetBytes: s.file.Size, scanBytes: min(s.curFile.Size, s.tuning.scanBytes),
+			minRemainingPct: s.tuning.minRemainingPct, customThreshold: true,
 		},
 	}
 	healthyLocked := func() bool {
@@ -202,6 +207,8 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	}
 	c := iter.coord
 	c.publish(p)
+	wait := time.NewTimer(rollingReadyWait)
+	defer wait.Stop()
 	for {
 		_, mode := c.next(p)
 		switch mode {
@@ -221,6 +228,8 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		case rollingLive, rollingFrozen:
 			select {
 			case <-p.wake:
+			case <-wait.C:
+				c.expireReady(p)
 			case <-ctx.Done():
 			}
 		}

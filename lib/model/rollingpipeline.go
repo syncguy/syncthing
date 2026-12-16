@@ -10,6 +10,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Conservative one-disk profile, shared by all receive folders. The
@@ -27,15 +28,16 @@ type rollingPipeline struct {
 }
 
 type rollingFileLease struct {
-	pipeline  *rollingPipeline
-	remaining atomic.Int64
+	pipeline   *rollingPipeline
+	remaining  atomic.Int64
+	admittedAt time.Time
 }
 
 func newRollingPipeline() *rollingPipeline {
 	return &rollingPipeline{
-		active: make(map[*rollingFileLease]struct{}),
+		active:  make(map[*rollingFileLease]struct{}),
 		changed: make(chan struct{}),
-		io: make(chan struct{}, 1),
+		io:      make(chan struct{}, 1),
 	}
 }
 
@@ -45,7 +47,7 @@ func (p *rollingPipeline) admitLocked(size int64) *rollingFileLease {
 	if p.prep != nil || len(p.active) >= 2 {
 		return nil
 	}
-	l := &rollingFileLease{pipeline: p}
+	l := &rollingFileLease{pipeline: p, admittedAt: time.Now()}
 	l.remaining.Store(max(0, size))
 	p.prep = l
 	p.active[l] = struct{}{}

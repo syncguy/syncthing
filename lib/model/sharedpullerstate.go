@@ -50,6 +50,7 @@ type sharedPullerState struct {
 	verifyGeneration bool // check target and basis before installing a rolling-enabled queued file
 	rollingBumped    bool // explicit queue priority, immutable after publication
 	rollingLease     *rollingFileLease
+	tuning           rollingTuning // immutable after publication of the Finder offer
 	checkTempObject  bool // set for states published by handleFile
 	tempInitial      fs.FileInfo
 	tempFinal        fs.FileInfo // set by the sole finisher before installation

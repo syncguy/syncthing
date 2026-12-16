@@ -104,3 +104,23 @@ func TestRollingPolicyComparisonSameInput(t *testing.T) {
 	}
 	t.Logf("same inputs: P0 admitted=%d 98%% cutoff admitted=%d P1 admitted=%d; P1 retained short scan B", p0, cutoff, p1)
 }
+
+func TestRollingPolicyConfiguredRemainder(t *testing.T) {
+	p := rollingPolicyOffer{targetBytes: 1000, eligibleBytes: 30, scanBytes: 1000, customThreshold: true, minRemainingPct: 4}
+	if _, ok := rollingPolicyValue(p); ok {
+		t.Fatal("3% remainder should be skipped at 4%")
+	}
+	p.minRemainingPct = 2
+	if _, ok := rollingPolicyValue(p); !ok {
+		t.Fatal("3% remainder should be searched at 2%")
+	}
+	p.minRemainingPct = 0
+	if _, ok := rollingPolicyValue(p); !ok {
+		t.Fatal("zero must disable the small remainder skip")
+	}
+	p.minRemainingPct = 4
+	p.scanBytes = 400
+	if _, ok := rollingPolicyValue(p); !ok {
+		t.Fatal("second P1 condition must remain mandatory")
+	}
+}

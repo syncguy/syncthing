@@ -29,6 +29,28 @@ const (
 	rollingDuration  = time.Hour
 )
 
+// Snapshot the instance settings once per prepared offer. An admin change
+// affects subsequent files, never a scan already in progress. Keep the
+// original 4096-position cap at 64 GiB and scale it only upwards, to 8192
+// at the explicit 128 GiB maximum. Read/SHA/duration budgets are unchanged.
+type rollingTuning struct {
+	scanBytes       int64
+	maxTargets      int
+	minRemainingPct int
+}
+
+func (f *sendReceiveFolder) rollingTuning() rollingTuning {
+	scanGiB, remainderPct := 64, 2
+	if f.folder != nil && f.model != nil && f.model.cfg != nil {
+		scanGiB, remainderPct = f.model.cfg.Options().RollingFinderSettings()
+	}
+	return rollingTuning{
+		scanBytes:       int64(scanGiB) << 30,
+		maxTargets:      max(rollingMaxHashes, scanGiB*64),
+		minRemainingPct: remainderPct,
+	}
+}
+
 // rollingSearchContext binds the optional search to folder cancellation and
 // the first error of this file. Its absolute deadline starts at the grant.
 func (s *sharedPullerState) rollingSearchContext(parent context.Context, grantedAt ...time.Time) (context.Context, context.CancelFunc) {
@@ -113,6 +135,10 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		return blocks
 	}
 
+	tuning := state.tuning
+	if tuning.scanBytes == 0 {
+		tuning = f.rollingTuning()
+	}
 	start := time.Now()
 	reason, phase := "completed", "admission"
 	var stopErr error
@@ -160,7 +186,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			"scanComplete", scanComplete, "scanBytes", stats.ScanBytes, "readBytes", stats.ReadBytes, "actualReadBytes", stats.ActualReadBytes,
 			"readCalls", stats.ReadCalls, "scanReadCalls", stats.ScanReadCalls, "candidateReadCalls", stats.CandidateReads,
 			"shaVerifiedBytes", int64(verified)*int64(state.file.BlockSize()), "shaBudgetBytes", stats.SHABytes, "windows", stats.Windows, "retainedHits", stats.Hits, "weakHits", stats.Hits+stats.DiscardedHits, "capDropped", stats.DiscardedHits,
-			"scanLimit", int64(rollingScanBytes), "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
+			"scanLimit", tuning.scanBytes, "targetLimit", tuning.maxTargets, "minRemainingPct", tuning.minRemainingPct, "readLimit", int64(rollingReadBytes), "shaLimit", int64(rollingSHABytes),
 			"scanMs", scanElapsed.Milliseconds(), "candidateMs", candidateElapsed.Milliseconds(), "candidateReadsAttempted", triedReads,
 			"limiterWaitMs", limiterWait.Milliseconds(), "writerMs", writerElapsed.Milliseconds(), "elapsedMs", time.Since(start).Milliseconds())
 		metricRollingSearchStops.WithLabelValues(reason).Inc()
@@ -182,7 +208,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 			hashes = append(hashes, block.WeakHash)
 		}
 	}
-	if len(hashes) > rollingMaxHashes {
+	if len(hashes) > tuning.maxTargets {
 		reason = "too_many_targets"
 		return blocks
 	}
@@ -287,7 +313,7 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 	phase = "scan"
 	scanStart := time.Now()
 	finder, err = weakhash.NewFinderWithStats(searchCtx, fd, before.Size(), state.file.BlockSize(), hashes, weakhash.Limits{
-		ScanBytes: rollingScanBytes, ReadBytes: rollingReadBytes, SHABytes: rollingSHABytes, Hashes: rollingMaxHashes,
+		ScanBytes: tuning.scanBytes, ReadBytes: rollingReadBytes, SHABytes: rollingSHABytes, Hashes: tuning.maxTargets,
 	}, &stats)
 	scanElapsed = time.Since(scanStart)
 	if err != nil {

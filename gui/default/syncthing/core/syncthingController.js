@@ -1956,7 +1956,22 @@ angular.module('syncthing.core')
             }
         };
 
+        $scope.rollingSettingsValid = function () {
+            if (!$scope.config || !$scope.config.options || $scope.config.options.rollingScanMaxGiB === undefined) {
+                return true; // Older backend
+            }
+            if (!$scope.advancedConfig) {
+                return true;
+            }
+            var opts = $scope.advancedConfig.options;
+            return Number.isInteger(opts.rollingScanMaxGiB) && opts.rollingScanMaxGiB >= 1 && opts.rollingScanMaxGiB <= 128 &&
+                Number.isInteger(opts.rollingMinRemainingPct) && opts.rollingMinRemainingPct >= 0 && opts.rollingMinRemainingPct <= 100;
+        };
+
         $scope.saveAdvanced = function () {
+            if (!$scope.rollingSettingsValid()) {
+                return;
+            }
             $scope.config = $scope.advancedConfig;
             $scope.saveConfig().then(function () {
                 hideModal('#advanced');
@@ -3504,8 +3519,8 @@ angular.module('syncthing.core')
         };
 
         $scope.inputTypeFor = function (key, value) {
-            // Rolling Adler-32 has a dedicated, validated folder editor field.
-            if (key.substr(0, 1) === '_' || key === 'weakHashMinSizeMiB') {
+            // Rolling Finder has dedicated validated folder and instance fields.
+            if (key.substr(0, 1) === '_' || key === 'weakHashMinSizeMiB' || key === 'rollingScanMaxGiB' || key === 'rollingMinRemainingPct') {
                 return 'skip';
             }
             if (value === null) {

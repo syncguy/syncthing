@@ -17,6 +17,8 @@ type rollingPolicyOffer struct {
 	missedTurns                           int
 	bumped                                bool
 	targetBytes, eligibleBytes, scanBytes int64
+	minRemainingPct                       int
+	customThreshold                       bool
 }
 
 // rollingPolicyValue implements P1 from design 016. The scan length must
@@ -26,7 +28,11 @@ func rollingPolicyValue(p rollingPolicyOffer) (float64, bool) {
 		return 0, false
 	}
 	e, t, s := float64(p.eligibleBytes), float64(p.targetBytes), float64(p.scanBytes)
-	if e/t <= 0.02 && e/s <= 0.05 {
+	pct := 2
+	if p.customThreshold {
+		pct = p.minRemainingPct
+	}
+	if e/t <= float64(pct)/100 && e/s <= 0.05 {
 		return 0, false
 	}
 	return 4*e/t + 2*min(e/s, 1) + e/(e+(1<<30)), true

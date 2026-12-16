@@ -13,6 +13,7 @@ import (
 )
 
 const rollingDrainTimeout = 20 * time.Second
+const rollingReadyWait = 65 * time.Minute
 const rollingDetachedLimit = 2
 
 type rollingProducerMode uint8
@@ -45,6 +46,7 @@ type rollingProducer struct {
 	policy      rollingPolicyOffer
 	width       int64
 	count, next int
+	maxTargets  int // zero uses the original default in isolated tests
 	mode        rollingProducerMode
 	reason      string // terminal admission decision under coordinator lock
 	publishedAt time.Time
@@ -115,15 +117,19 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 	p.publishedAt = c.now()
 	p.mode = rollingDirect
 	p.reason = "below_policy"
+	maxTargets := p.maxTargets
+	if maxTargets == 0 {
+		maxTargets = rollingMaxHashes
+	}
 	switch {
 	case p.iter.sealed || p.ctx.Err() != nil:
 		p.reason = "cancelled"
-	case p.count > 4096:
+	case p.count > maxTargets:
 		p.reason = "too_many_targets"
 	case p.count <= 0 || p.width <= 0 || p.width > 16<<20 || p.policy.scanBytes < p.width:
 		p.reason = "invalid_geometry"
 	}
-	if !p.iter.sealed && p.ctx.Err() == nil && p.count > 0 && p.count <= 4096 &&
+	if !p.iter.sealed && p.ctx.Err() == nil && p.count > 0 && p.count <= maxTargets &&
 		p.width > 0 && p.width <= 16<<20 && p.policy.scanBytes >= p.width {
 		p.policy.eligibleBytes = int64(p.count) * p.width
 		if _, ok := rollingPolicyValue(p.policy); ok {
@@ -160,6 +166,20 @@ func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode)
 	c.mu.Unlock()
 	runRollingActions(actions)
 	return -1, mode
+}
+
+// Expire only a published, fully prepared offer. No queue-entry timer is
+// started while it waits for disk/preparation admission.
+func (c *rollingCoordinator) expireReady(p *rollingProducer) {
+	c.mu.Lock()
+	var actions []func()
+	if (p.mode == rollingLive || p.mode == rollingFrozen) && !c.now().Before(p.publishedAt.Add(rollingReadyWait)) {
+		p.reason = "ready_timeout"
+		actions = c.withdrawLocked(p, rollingDirect, actions)
+		actions = c.reconcileLocked(actions)
+	}
+	c.mu.Unlock()
+	runRollingActions(actions)
 }
 
 func (c *rollingCoordinator) changed() {

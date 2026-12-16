@@ -156,8 +156,13 @@ func TestInProgress(t *testing.T) {
 	go evLogger.Serve(ctx)
 	defer cancel()
 	testCase := func(c chan<- fs.Event) {
-		evLogger.Log(events.ItemStarted, map[string]string{
-			"item": "inprogress",
+		evLogger.Log(events.ItemStarted, map[string]any{
+			"folder":       "InProgress",
+			"item":         "inprogress",
+			"type":         "file",
+			"action":       "update",
+			"attemptID":    uint64(1),
+			"attemptEpoch": "test-epoch",
 		})
 		sleepMs(100)
 		c <- fs.Event{Name: "inprogress", Type: fs.NonRemove}
@@ -175,6 +180,49 @@ func TestInProgress(t *testing.T) {
 	}
 
 	testScenario(t, "InProgress", testCase, expectedBatches, evLogger)
+}
+
+// RC2 file operations emit ItemStarted with attempt metadata; other operations
+// still use the original string map. Both formats must balance the watcher set.
+func TestUpdateInProgressSetPayloads(t *testing.T) {
+	legacy := map[string]string{"item": "legacy", "type": "dir", "action": "update"}
+	current := map[string]any{
+		"item": "current", "type": "file", "action": "update",
+		"attemptID": uint64(1), "attemptEpoch": "test-epoch",
+	}
+	inProgress := make(map[string]struct{})
+	for _, payload := range []any{legacy, current} {
+		updateInProgressSet(events.Event{Type: events.ItemStarted, Data: payload}, inProgress)
+	}
+	for _, path := range []string{"legacy", "current"} {
+		if _, ok := inProgress[path]; !ok {
+			t.Fatalf("ItemStarted did not register %q", path)
+		}
+	}
+
+	// Invalid or unrelated events must not panic or modify valid entries.
+	for _, payload := range []any{
+		nil, "invalid", map[string]string{}, map[string]any{},
+		map[string]string{"item": ""}, map[string]any{"item": 123},
+	} {
+		for _, typ := range []events.EventType{events.ItemStarted, events.ItemFinished} {
+			updateInProgressSet(events.Event{Type: typ, Data: payload}, inProgress)
+			if _, ok := inProgress["legacy"]; !ok || len(inProgress) != 2 {
+				t.Fatalf("invalid payload modified set: %#v", inProgress)
+			}
+			if _, ok := inProgress["current"]; !ok {
+				t.Fatalf("invalid payload removed current: %#v", inProgress)
+			}
+		}
+	}
+	updateInProgressSet(events.Event{Type: events.ItemFinished, Data: current}, inProgress)
+	if _, ok := inProgress["current"]; ok || len(inProgress) != 1 {
+		t.Fatalf("ItemFinished did not remove current: %#v", inProgress)
+	}
+	updateInProgressSet(events.Event{Type: events.ItemFinished, Data: legacy}, inProgress)
+	if len(inProgress) != 0 {
+		t.Fatalf("ItemFinished did not clear set: %#v", inProgress)
+	}
 }
 
 // TestDelay checks that recurring changes to the same path are delayed

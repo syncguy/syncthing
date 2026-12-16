@@ -5,7 +5,7 @@ on:
   push:
     branches: [rolling-adler32]
     paths:
-      - '.github/workflows/rc2-stage11.yaml'
+      - '.github/workflows/rc2-qualification.yaml'
       - '.github/scripts/rc2-stage11-*'
       - 'lib/model/rc2_stage11_cost_test.go'
       - 'internal/db/sqlite/rc2_stage11_cost_test.go'
@@ -13,7 +13,6 @@ on:
       - 'gui/default/syncthing/core/tooltipDirective.js'
       - 'gui/default/syncthing/folder/editFolderModalView.html'
       - '.github/workflows/rolling-r-qualification.yaml'
-      - '.github/workflows/rc2-d3-regressions.yaml'
       - '.github/scripts/rolling-r-*'
       - 'lib/model/progressemitter*.go'
       - 'lib/model/devicedownloadstate*.go'
@@ -31,7 +30,6 @@ on:
       - 'lib/model/rename_guard*.go'
       - 'lib/model/folder.go'
       - 'lib/versioner/*.go'
-      - '.github/workflows/rc2-audit048.yaml'
       - 'lib/model/folder_sendrecv.go'
       - 'lib/model/rename_verified_fallback_test.go'
   workflow_dispatch:

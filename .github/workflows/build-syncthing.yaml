@@ -215,18 +215,25 @@ jobs:
       - name: Run standard short test suite on Windows
         shell: pwsh
         run: |
-          # Same package scope and short-test timeout as build.go test.
+          # Preserve build.go's short-test package scope and 120s budget
+          # for ordinary packages. The expanded native model recovery suite
+          # exceeded the cumulative package budget on Go Legacy / CGO.
+          # Test it separately with the existing full-regression 5m budget
+          # and verbose per-test timing; no cases are skipped.
           # The upstream upgrade server requires APIs omitted by noupgrade
           # and is not part of our Windows client package.
           $tags = "$env:TAGS noupgrade".Trim()
           $excluded = 'github.com/syncthing/syncthing/cmd/infra/stupgrades'
+          $model = 'github.com/syncthing/syncthing/lib/model'
           $all = @(go list -tags $tags ./internal/... ./lib/... ./cmd/...)
           if ($LASTEXITCODE -ne 0 -or $all.Count -eq 0) { throw "Cannot enumerate test packages" }
-          $packages = @($all | Where-Object { $_ -cne $excluded })
-          if ($packages.Count -eq 0 -or $packages -cnotcontains 'github.com/syncthing/syncthing/cmd/syncthing') { throw "Client test package missing" }
+          $packages = @($all | Where-Object { $_ -cne $excluded -and $_ -cne $model })
+          if ($packages.Count -eq 0 -or $packages -cnotcontains 'github.com/syncthing/syncthing/cmd/syncthing' -or $all -cnotcontains $model) { throw "Required test package missing" }
           if ($all -ccontains $excluded) { Write-Host "Excluded upgrade-only infrastructure package: $excluded" }
           go test -short -timeout 120s -tags $tags @packages
           if ($LASTEXITCODE -ne 0) { throw "Syncthing tests failed" }
+          go test -short -count=1 -v -timeout 5m -tags $tags $model
+          if ($LASTEXITCODE -ne 0) { throw "Syncthing model short tests failed" }
 
       - name: Run Finder diagnostics and I/O regression tests
         shell: pwsh

@@ -1,12 +1,17 @@
 # Single automatic RC2 qualification. Independent cost measurements and source
 # instrumentation retain dedicated runners; short compatible regression suites
-# share checkout, Go environment and build cache. Rolling R and release are separate.
+# share checkout, Go environment and build cache. Rolling R is conditional here; release is separate.
 name: RC2 Qualification
 
 on:
   push:
     branches: [rolling-adler32]
   workflow_dispatch:
+    inputs:
+      rolling_r:
+        description: Include extended Rolling R qualification
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -142,7 +147,7 @@ jobs:
 
   group-10b-compatibility:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 95
     env:
       ORIGINAL_SHA: 4c7658921531133bfcb7f73679bf4263555d5332
       HISTORICAL_SHA: 8a9940d0a5f24a37e0746bc0aa2af81d8c965690
@@ -157,7 +162,15 @@ jobs:
         with:
           go-version: "~1.26.0"
           cache: true
+          check-latest: true
+      - name: Determine Rolling R qualification scope
+        id: rolling_r_scope
+        shell: bash
+        env:
+          RC2_EXTENDED: ${{ inputs.rolling_r }}
+        run: python .github/scripts/rc2-qualification/rolling-r-scope.py
       - name: Exact O, M and R binary identities
+        id: compatibility_build
         shell: bash
         run: bash .github/scripts/rc2-qualification/stage10-build-compat.sh
       - name: Directed O/M/R compatibility, including OFF without BlockIndexing
@@ -181,10 +194,37 @@ jobs:
           path: ${{ runner.temp }}/stage10b/
           if-no-files-found: error
           retention-days: 14
+      - name: Rolling R / Reuse exact O and R binaries
+        id: rolling_r_prepare
+        if: ${{ !cancelled() && steps.rolling_r_scope.outputs.required == 'true' && steps.compatibility_build.outcome == 'success' }}
+        shell: bash
+        run: bash .github/scripts/rc2-qualification/rolling-r-prepare.sh
+      - name: Rolling R / Real TCP compatibility, relay, OFF and restart matrix
+        if: ${{ !cancelled() && steps.rolling_r_scope.outputs.required == 'true' && steps.compatibility_build.outcome == 'success' && steps.rolling_r_prepare.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 26
+        run: bash .github/scripts/rc2-qualification/rolling-r-tcp.sh
+      - name: Rolling R / Unique generation rollback and reupgrade
+        if: ${{ !cancelled() && steps.rolling_r_scope.outputs.required == 'true' && steps.compatibility_build.outcome == 'success' && steps.rolling_r_prepare.outcome == 'success' }}
+        shell: bash
+        timeout-minutes: 8
+        run: bash .github/scripts/rc2-qualification/rolling-r-rollback.sh
+      - name: Rolling R / Preserve TCP evidence
+        if: ${{ always() && steps.rolling_r_scope.outputs.required == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-r-tcp-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/r-reports/
+            ${{ runner.temp }}/r-work/**/*.log
+            ${{ runner.temp }}/r-rollback/**/*.log
+          if-no-files-found: error
+          retention-days: 14
+
 
   group-10c-calculations-transport:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     env:
       CGO_ENABLED: '1'
       GOMAXPROCS: '2'
@@ -197,6 +237,12 @@ jobs:
         with:
           go-version: "~1.26.0"
           cache: true
+      - name: Determine Rolling R qualification scope
+        id: rolling_r_scope
+        shell: bash
+        env:
+          RC2_EXTENDED: ${{ inputs.rolling_r }}
+        run: python .github/scripts/rc2-qualification/rolling-r-scope.py
       - name: Independent oracle, measured I/O, transport, prediction and K3
         shell: bash
         run: bash .github/scripts/rc2-qualification/stage10-calculations.sh
@@ -208,6 +254,20 @@ jobs:
           path: ${{ runner.temp }}/stage10c/
           if-no-files-found: error
           retention-days: 14
+      - name: Rolling R / Exact R plus isolated test-only adapters
+        if: ${{ !cancelled() && steps.rolling_r_scope.outputs.required == 'true' }}
+        shell: bash
+        timeout-minutes: 25
+        run: bash .github/scripts/rc2-qualification/rolling-r-faults.sh
+      - name: Rolling R / Preserve fault evidence
+        if: ${{ always() && steps.rolling_r_scope.outputs.required == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-r-faults-${{ github.sha }}
+          path: ${{ runner.temp }}/r-faults/
+          if-no-files-found: error
+          retention-days: 14
+
 
   browser:
     runs-on: ubuntu-24.04
@@ -543,7 +603,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    timeout-minutes: 80
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -568,6 +628,13 @@ jobs:
         with:
           go-version: "~1.26.0"
           cache: true
+      - name: Determine Rolling R qualification scope
+        id: rolling_r_scope
+        if: ${{ matrix.cgo == '0' }}
+        shell: bash
+        env:
+          RC2_EXTENDED: ${{ inputs.rolling_r }}
+        run: python .github/scripts/rc2-qualification/rolling-r-scope.py
       - name: Audit 053 package / Verify test TAR tree and reject mutated mode
         id: q_26
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.cgo == '0' }}
@@ -670,3 +737,17 @@ jobs:
           path: ${{ runner.temp }}/audit048-3/
           if-no-files-found: error
           retention-days: 14
+      - name: Rolling R / Windows exact R functional tests
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.rolling_r_scope.outputs.required == 'true' && matrix.cgo == '0' }}
+        shell: pwsh
+        timeout-minutes: 30
+        run: '& ./.github/scripts/rc2-qualification/rolling-r-windows.ps1'
+      - name: Rolling R / Preserve Windows reports
+        if: ${{ always() && steps.rolling_r_scope.outputs.required == 'true' && matrix.cgo == '0' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rolling-r-windows-${{ github.sha }}
+          path: ${{ runner.temp }}/r-windows/
+          if-no-files-found: error
+          retention-days: 14
+

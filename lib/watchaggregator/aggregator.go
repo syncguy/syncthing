@@ -449,12 +449,23 @@ func (a *aggregator) updateConfig(folderCfg config.FolderConfiguration) {
 }
 
 func updateInProgressSet(event events.Event, inProgress map[string]struct{}) {
+	// ItemStarted may carry attempt metadata (map[string]any) or the
+	// original string map. Never let an invalid event crash a watcher.
+	var path string
+	switch data := event.Data.(type) {
+	case map[string]string:
+		path = data["item"]
+	case map[string]any:
+		path, _ = data["item"].(string)
+	}
+	if path == "" {
+		return
+	}
+
 	switch event.Type {
 	case events.ItemStarted:
-		path := event.Data.(map[string]string)["item"]
 		inProgress[path] = struct{}{}
 	case events.ItemFinished:
-		path := event.Data.(map[string]any)["item"].(string)
 		delete(inProgress, path)
 	}
 }

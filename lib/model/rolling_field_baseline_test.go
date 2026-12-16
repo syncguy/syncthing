@@ -130,8 +130,8 @@ func TestRollingFinderFieldDrainTimeoutBaseline(t *testing.T) {
 	c.mu.Lock()
 	reason, reserved := p.reason, p.next
 	c.mu.Unlock()
-	if reason != "drain_timeout" || reserved != 0 {
-		t.Fatalf("unexpected decision: %s, reserved full-block prefix %d", reason, reserved)
+	if reason != "drain_timeout" {
+		t.Fatalf("unexpected decision: %s", reason)
 	}
 	if got := state.Progress().CopiedFromOriginShifted; got != 0 {
 		t.Fatalf("unexpected shifted blocks: %d", got)
@@ -139,5 +139,22 @@ func TestRollingFinderFieldDrainTimeoutBaseline(t *testing.T) {
 	if got := len(pulls); got != 8 {
 		t.Fatalf("expected eight full blocks assigned to network, got %d", got)
 	}
-	t.Log("baseline reproduced: prepared temp, held tail, drain_timeout, zero shifted blocks, nine network assignments")
+	// The legacy Direct transition can reserve one more position before
+	// handing off its suffix. The invariant is exact network coverage,
+	// not how the old coordinator partitions the reservations.
+	seen := map[int64]bool{tail.block.Offset: true}
+	for range len(pulls) {
+		ticket := <-pulls
+		pulls <- ticket
+		if seen[ticket.block.Offset] {
+			t.Fatalf("duplicate network position %d", ticket.block.Offset)
+		}
+		seen[ticket.block.Offset] = true
+	}
+	for _, block := range target.Blocks {
+		if !seen[block.Offset] {
+			t.Fatalf("missing network position %d", block.Offset)
+		}
+	}
+	t.Logf("baseline reproduced: prepared temp, held tail, drain_timeout, zero shifted blocks, nine network assignments, reserved full-block prefix %d", reserved)
 }

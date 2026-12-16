@@ -20,11 +20,9 @@ import (
 	"github.com/syncthing/syncthing/lib/scanner"
 )
 
-// Characterize the field failure on 31d8791 before changing admission.
-// The short tail owns a network ticket while all eight full blocks have
-// valid shifted matches. Advance the coordinator clock, not wall time.
-// Replace this characterization with the new Finder-first invariant when
-// changing the scheduler: the tail must not receive an early ticket.
+// Regression of the field failure on 31d8791. A short tail and eight
+// shifted full blocks must wait for the busy Finder without network debt,
+// even after the old drain timeout has elapsed.
 func TestRollingFinderFieldDrainTimeoutBaseline(t *testing.T) {
 	const size = protocol.MinBlockSize
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -59,6 +57,8 @@ func TestRollingFinderFieldDrainTimeoutBaseline(t *testing.T) {
 	start := time.Now()
 	c := newRollingCoordinator(func() time.Time { return start.Add(time.Duration(elapsed.Load())) })
 	iter := &rollingIteration{coord: c}
+	dummy := &rollingGrant{}
+	c.active = dummy
 	in := make(chan copyBlocksState, 1)
 	pulls := make(chan pullBlockState, len(target.Blocks))
 	out := make(chan *sharedPullerState, 1)
@@ -79,82 +79,45 @@ func TestRollingFinderFieldDrainTimeoutBaseline(t *testing.T) {
 		defer close(done)
 		f.copierRoutine(ctx, in, pulls, out, iter)
 	}()
-	var tail pullBlockState
 	defer func() {
 		cancel()
+		c.release(dummy)
 		<-done
 		iter.sealAndWait()
 		state.fail(errors.New("test retires outstanding network tickets"))
-		if tail != nil {
-			finishPullTicket(ctx, tail, out, pullResult{})
-		}
 		for len(pulls) > 0 {
 			finishPullTicket(ctx, <-pulls, out, pullResult{})
 		}
 	}()
-	select {
-	case tail = <-pulls:
-	case <-ctx.Done():
-		t.Fatal("expected premature tail ticket")
-	}
-	if tail.block.Size != 17 || !state.beginTicket(tail) {
-		t.Fatalf("expected short tail ownership, got %+v", tail.block)
-	}
-
-	var p *rollingProducer
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for p == nil {
+	stage10Wait(t, func() bool {
 		c.mu.Lock()
-		if c.draining != nil {
-			p = c.draining.p
-		}
-		c.mu.Unlock()
-		if p != nil {
-			break
-		}
-		select {
-		case <-ticker.C:
-		case <-ctx.Done():
-			t.Fatal("Finder never entered drain")
-		}
-	}
-	elapsed.Store(int64(rollingDrainTimeout))
+		defer c.mu.Unlock()
+		return len(c.offers) == 1
+	})
+	elapsed.Store(int64(rollingDrainTimeout + time.Second))
 	c.changed()
+	state.mut.RLock()
+	owners := state.netOwners
+	state.mut.RUnlock()
+	if owners != 0 || len(pulls) != 0 {
+		t.Fatal("network work before Finder decision")
+	}
+	c.release(dummy)
 	select {
 	case <-done:
 	case <-ctx.Done():
-		t.Fatal("producer did not exit after drain timeout")
+		t.Fatal("producer did not return after Finder grant")
 	}
 	iter.sealAndWait()
-	c.mu.Lock()
-	reason, reserved := p.reason, p.next
-	c.mu.Unlock()
-	if reason != "drain_timeout" {
-		t.Fatalf("unexpected decision: %s", reason)
+	if got := state.Progress().CopiedFromOriginShifted; got != 8 {
+		t.Fatalf("shifted blocks: %d, want 8", got)
 	}
-	if got := state.Progress().CopiedFromOriginShifted; got != 0 {
-		t.Fatalf("unexpected shifted blocks: %d", got)
+	if len(pulls) != 1 {
+		t.Fatalf("network assignments: %d, want short tail only", len(pulls))
 	}
-	if got := len(pulls); got != 8 {
-		t.Fatalf("expected eight full blocks assigned to network, got %d", got)
+	ticket := <-pulls
+	pulls <- ticket
+	if ticket.block.Size != 17 {
+		t.Fatalf("unexpected network position: %+v", ticket.block)
 	}
-	// The legacy Direct transition can reserve one more position before
-	// handing off its suffix. The invariant is exact network coverage,
-	// not how the old coordinator partitions the reservations.
-	seen := map[int64]bool{tail.block.Offset: true}
-	for range len(pulls) {
-		ticket := <-pulls
-		pulls <- ticket
-		if seen[ticket.block.Offset] {
-			t.Fatalf("duplicate network position %d", ticket.block.Offset)
-		}
-		seen[ticket.block.Offset] = true
-	}
-	for _, block := range target.Blocks {
-		if !seen[block.Offset] {
-			t.Fatalf("missing network position %d", block.Offset)
-		}
-	}
-	t.Logf("baseline reproduced: prepared temp, held tail, drain_timeout, zero shifted blocks, nine network assignments, reserved full-block prefix %d", reserved)
 }

@@ -76,7 +76,7 @@ func TestRC2Stage10CancelOwnership(t *testing.T) {
 				defer state.mut.RUnlock()
 				switch phase {
 				case "waiting":
-					return c.active == dummy && state.rollingOffer != nil && state.netOwners == 1
+					return c.active == dummy && state.rollingOffer != nil && state.netOwners == 0
 				case "frozen":
 					return c.draining != nil && c.draining.p == state.rollingOffer && state.netOwners == 1
 				default:

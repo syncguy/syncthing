@@ -96,6 +96,7 @@ func assertRollingMode(t *testing.T, c *rollingCoordinator, p *rollingProducer, 
 	}
 }
 
+// A ready candidate keeps every position while another grant is active.
 func TestRollingCoordinatorReservedPrefix(t *testing.T) {
 	c := newRollingCoordinator(time.Now)
 	i := &rollingIteration{coord: c}
@@ -105,35 +106,30 @@ func TestRollingCoordinatorReservedPrefix(t *testing.T) {
 	c.publish(first)
 	waitRollingTestGrant(t, a, 0)
 	c.publish(second)
-	if index, mode := c.next(second); index != 0 || mode != rollingLive {
-		t.Fatalf("reservation: %d %d", index, mode)
+	if index, mode := c.next(second); index != -1 || mode != rollingLive {
+		t.Fatalf("waiting producer reserved a network position: %d %d", index, mode)
 	}
-	// Return the first slot without waiting for the worker's network return.
 	c.mu.Lock()
 	g := c.active
 	c.mu.Unlock()
 	c.release(g)
-	assertRollingMode(t, c, second, rollingFrozen)
-	if index, mode := c.next(second); index != -1 || mode != rollingFrozen {
-		t.Fatalf("frozen producer advanced: %d %d", index, mode)
-	}
-	b.drained(c)
-	waitRollingTestGrant(t, b, 1)
+	waitRollingTestGrant(t, b, 0)
 	if index, mode := c.next(second); index != -1 || mode != rollingTaken {
 		t.Fatalf("taken producer advanced: %d %d", index, mode)
 	}
-	// The two workers still own their respective detached continuations.
-	third, _ := newRollingTestProducer(t, i, "C", 0)
+	third, z := newRollingTestProducer(t, i, "C", 0)
 	c.publish(third)
-	assertRollingMode(t, c, third, rollingLive)
-	if index, mode := c.next(third); index != 0 || mode != rollingLive {
-		t.Fatalf("third producer should use network: %d %d", index, mode)
+	if index, mode := c.next(third); index != -1 || mode != rollingLive {
+		t.Fatalf("third producer must wait without reserving: %d %d", index, mode)
 	}
 	c.mu.Lock()
 	g = c.active
 	c.mu.Unlock()
 	c.release(g)
 	assertRollingMode(t, c, third, rollingLive)
+	// Both detached returns still occupy their capacity; the third
+	// retains its complete set of positions until capacity is available.
+	_ = z
 }
 
 func TestRollingCoordinatorTimeout(t *testing.T) {
@@ -159,7 +155,7 @@ func TestRollingCoordinatorTimeout(t *testing.T) {
 	}
 	o.drained(c)
 	assertRollingMode(t, c, p, rollingDirect)
-	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
+	if index, mode := c.next(p); index != -1 || mode != rollingDirect {
 		t.Fatalf("timeout must preserve cursor: %d %d", index, mode)
 	}
 	i.sealAndWait()
@@ -184,7 +180,7 @@ func TestRollingCoordinatorReadyCompetitor(t *testing.T) {
 	}
 	o.drained(c)
 	assertRollingMode(t, c, p, rollingDirect)
-	if index, mode := c.next(p); index != 0 || mode != rollingDirect {
+	if index, mode := c.next(p); index != -1 || mode != rollingDirect {
 		t.Fatalf("thaw must preserve cursor: %d %d", index, mode)
 	}
 }

@@ -49,6 +49,7 @@ type sharedPullerState struct {
 
 	verifyGeneration bool // check target and basis before installing a rolling-enabled queued file
 	rollingBumped    bool // explicit queue priority, immutable after publication
+	rollingLease     *rollingFileLease
 	checkTempObject  bool // set for states published by handleFile
 	tempInitial      fs.FileInfo
 	tempFinal        fs.FileInfo // set by the sole finisher before installation
@@ -199,13 +200,22 @@ type PullerProgress struct {
 // lockedWriterAt adds a lock to protect from closing the fd at the same time as writing.
 // WriteAt() is goroutine safe by itself, but not against for example Close().
 type lockedWriterAt struct {
-	mut sync.RWMutex
-	fd  fs.File
+	mut   sync.RWMutex
+	fd    fs.File
+	lease *rollingFileLease
+	ctx   context.Context
 }
 
 // WriteAt itself is goroutine safe, thus just needs to acquire a read-lock to
 // prevent closing concurrently (see SyncClose).
 func (w *lockedWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
+	if w.lease != nil {
+		unlock, err := w.lease.lockIO(w.ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer unlock()
+	}
 	w.mut.RLock()
 	defer w.mut.RUnlock()
 	return w.fd.WriteAt(p, off)
@@ -215,6 +225,11 @@ func (w *lockedWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
 // search context. Once admitted, a write is never interrupted by its deadline.
 // The caller distinguishes an unstarted optional write from a failed write.
 func (w *lockedWriterAt) writeBeforeDeadline(ctx context.Context, p []byte, off int64) (started bool, err error) {
+	unlock, err := w.lease.lockIO(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	w.mut.RLock()
 	defer w.mut.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -229,6 +244,11 @@ func (w *lockedWriterAt) writeBeforeDeadline(ctx context.Context, p []byte, off 
 // SyncClose ensures that no more writes are happening before going ahead and
 // syncing and closing the fd, thus needs to acquire a write-lock.
 func (w *lockedWriterAt) SyncClose(fsync bool) error {
+	unlock, err := w.lease.lockIO(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	w.mut.Lock()
 	defer w.mut.Unlock()
 	var syncErr error
@@ -276,8 +296,14 @@ func (s *sharedPullerState) openWriter() {
 	if s.failed() != nil {
 		return
 	}
+	unlock, err := s.rollingLease.lockIO(s.workContext(context.Background()))
+	if err != nil {
+		s.fail(err)
+		return
+	}
+	defer unlock()
 	var writer *lockedWriterAt
-	err := inWritableDir(func(string) error {
+	err = inWritableDir(func(string) error {
 		var err error
 		writer, err = s.prepareWriter()
 		return err
@@ -396,7 +422,7 @@ func (s *sharedPullerState) prepareWriter() (*lockedWriterAt, error) {
 	}
 
 	// Same fd will be used by all writers
-	return &lockedWriterAt{fd: fd}, nil
+	return &lockedWriterAt{fd: fd, lease: s.rollingLease, ctx: s.workContext(context.Background())}, nil
 }
 
 // bindFileContext runs once before the state is published to any worker.
@@ -698,6 +724,7 @@ func (s *sharedPullerState) acceptBlockLocked(idx int, block protocol.BlockInfo,
 		s.rollingTrace[idx] = s.rollingTrace[idx]&0xf0 | byte(source+2)
 	}
 	s.acceptedBytes += int64(block.Size)
+	s.rollingLease.accepted(int64(block.Size))
 	s.updated = time.Now()
 	s.available = append(s.available, idx)
 	s.availableUpdated = s.updated

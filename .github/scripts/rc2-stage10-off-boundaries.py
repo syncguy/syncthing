@@ -30,9 +30,10 @@ func stage10GatePhase() string { return os.Getenv("ST_RC2_OFF_PHASE") }
 func stage10HoldGrant(ctx context.Context, s *sharedPullerState) {
     phase := stage10GatePhase()
     if phase == "" { return }
-    if s.folder == "C" {
-        fmt.Fprintln(os.Stderr, "STAGE10_C_GRANT")
-    }
+    s.mut.RLock()
+    owners := s.netOwners
+    s.mut.RUnlock()
+    fmt.Fprintf(os.Stderr, "STAGE10_%s_GRANT owners=%d\n", s.folder, owners)
     if s.folder != "A" || phase == "return" { return }
     fmt.Fprintln(os.Stderr, "STAGE10_A_GRANTED")
     deadline := time.NewTimer(25*time.Second)
@@ -63,69 +64,21 @@ func stage10WaitCancel(ctx context.Context, phase string) {
     }
 }
 
-func stage10HoldPrefix(ctx context.Context, c *rollingCoordinator, p *rollingProducer, s *sharedPullerState) {
+func stage10HoldQueue(ctx context.Context, f *sendReceiveFolder) {
     phase := stage10GatePhase()
-    if s.folder != "B" || (phase != "waiting" && phase != "frozen" && phase != "competitor") { return }
-    c.mu.Lock()
-    activeA := c.active != nil && c.active.p.policy.folder == "A"
-    s.mut.RLock()
-    valid := s.netOwners > 0 && s.rollingOffer == p
-    s.mut.RUnlock()
-    c.mu.Unlock()
-    if !activeA || !valid || !stage10Selected.CompareAndSwap(nil, s) { return }
-    if phase == "waiting" {
-        stage10WaitCancel(ctx, phase)
-        return
+    if f.ID != "B" && f.ID != "C" { return }
+    if phase == "competitor" {
+        fmt.Fprintf(os.Stderr, "STAGE10_%s_QUEUED\n", f.ID)
     }
-    fmt.Fprintln(os.Stderr, "STAGE10_B_PREFIX_HELD")
-    deadline := time.NewTimer(15*time.Second)
-    defer deadline.Stop()
-    tick := time.NewTicker(5*time.Millisecond)
-    defer tick.Stop()
-    for {
-        select {
-        case <-ctx.Done(): return
-        case <-deadline.C:
-            fmt.Fprintln(os.Stderr, "STAGE10_GATE_TIMEOUT freeze")
-            return
-        case <-tick.C:
-            c.mu.Lock()
-            frozen := c.draining != nil && c.draining.p == p && p.mode == rollingFrozen && c.active == nil
-            c.mu.Unlock()
-            if frozen {
-                if phase == "competitor" {
-                    fmt.Fprintln(os.Stderr, "STAGE10_B_FROZEN_READY_C")
-                    stage10WaitCompetitor(ctx, c, p)
-                } else {
-                    stage10WaitCancel(ctx, phase)
-                }
-                return
-            }
-        }
+    if f.ID == "B" && phase == "waiting" {
+        stage10WaitCancel(ctx, phase)
     }
 }
 
-func stage10WaitCompetitor(ctx context.Context, c *rollingCoordinator, p *rollingProducer) {
-    deadline := time.NewTimer(15*time.Second)
-    defer deadline.Stop()
-    tick := time.NewTicker(5*time.Millisecond)
-    defer tick.Stop()
-    for {
-        select {
-        case <-ctx.Done(): return
-        case <-deadline.C:
-            fmt.Fprintln(os.Stderr, "STAGE10_GATE_TIMEOUT competitor")
-            return
-        case <-tick.C:
-            c.mu.Lock()
-            direct := p.mode == rollingDirect && p.reason == "ready_competitor"
-            c.mu.Unlock()
-            if direct {
-                fmt.Fprintln(os.Stderr, "STAGE10_B_DIRECT_READY_C")
-                return
-            }
-        }
-    }
+func stage10HoldPreparation(ctx context.Context, s *sharedPullerState) {
+    if stage10GatePhase() != "preparation" || s.folder != "B" || !s.hasCurFile ||
+        !stage10Selected.CompareAndSwap(nil, s) { return }
+    stage10WaitCancel(ctx, "preparation")
 }
 
 func stage10MarkReturn(s *sharedPullerState, count int) {
@@ -154,8 +107,11 @@ def instrument():
     changes = {
         "lib/model/rollingtarget.go": [
             ('\t\tsearchReason := "granted"', '\t\tstage10HoldGrant(ctx, s)\n\t\tsearchReason := "granted"'),
-            ('\t\tretireGrant()\n\t\treturnStart := time.Now()', '\t\tretireGrant()\n\t\tstage10MarkReturn(s, len(remaining))\n\t\treturnStart := time.Now()'),
-            ('\t\t\tsendStart := time.Now()', '\t\t\tstage10HoldPrefix(ctx, c, p, s)\n\t\t\tsendStart := time.Now()'),
+            ('\t\tdecision(searchReason, eligible)\n\t\treturnStart := time.Now()', '\t\tdecision(searchReason, eligible)\n\t\tstage10MarkReturn(s, len(remaining))\n\t\treturnStart := time.Now()'),
+            ('\tprepStart := time.Now()', '\tstage10HoldPreparation(ctx, s)\n\tprepStart := time.Now()'),
+        ],
+        "lib/model/rollingpipeline.go": [
+            ('\t\tif ok || !queued {\n\t\t\treturn entry, lease, ok\n\t\t}', '\t\tif ok || !queued {\n\t\t\treturn entry, lease, ok\n\t\t}\n\t\tstage10HoldQueue(ctx, f)'),
         ],
         "lib/model/folder_sendrecv.go": [
             ('\tselect {\n\tcase out <- ticket:\n\t\treturn true', '\tstage10HoldReturn(ctx, s)\n\tselect {\n\tcase out <- ticket:\n\t\treturn true'),
@@ -230,26 +186,30 @@ def execute(root, args, phase, report):
             write(src, "A", targets["A"])
             lab.wait("A owns Finder", lambda: "STAGE10_A_GRANTED" in dst.since(mark))
         write(src, "B", targets["B"])
-        if phase in ("frozen", "competitor"):
-            lab.wait("B reserved prefix", lambda: "STAGE10_B_PREFIX_HELD" in dst.since(mark))
+        if phase == "preparation":
             release.touch()
         if phase == "competitor":
-            lab.wait("B frozen", lambda: "STAGE10_B_FROZEN_READY_C" in dst.since(mark))
+            lab.wait("B queued", lambda: "STAGE10_B_QUEUED" in dst.since(mark))
             write(src, "C", targets["C"])
-            lab.wait("ready C displaces B", lambda: "STAGE10_C_GRANT" in dst.since(mark) and
-                     "STAGE10_B_DIRECT_READY_C" in dst.since(mark))
+            lab.wait("C queued", lambda: "STAGE10_C_QUEUED" in dst.since(mark))
+            log = dst.since(mark)
+            for f in ("B", "C"):
+                lab.check(f"STAGE10_{f}_GRANT" not in log, f"{f} granted before A release")
+                lab.check(f'Writing request for "{lab.FILE}" in {f}' not in log,
+                          f"{f} issued a ticket while waiting")
+            release.touch()
             for f in folders.FOLDERS:
                 lab.wait(f"competitor convergence {f}", lambda: ready(dst, f, targets[f]))
             log = dst.since(mark)
             lab.check("STAGE10_GATE_TIMEOUT" not in log, "gate timed out")
-            lab.check(log.count("STAGE10_B_FROZEN_READY_C") == log.count("STAGE10_C_GRANT") ==
-                      log.count("STAGE10_B_DIRECT_READY_C") == 1, "unexpected competitor transitions")
-            lab.check(log.index("STAGE10_B_FROZEN_READY_C") < log.index("STAGE10_C_GRANT"), "C did not start after B freeze")
-            lab.check("STAGE10_FINISH owners=0 debt=0 active=false offer=false error=<nil>" in log, "B did not finish without debt")
-            lab.check(dst.proc.pid == pid and dst.proc.poll() is None, "process restarted")
             for f in folders.FOLDERS:
+                lab.check(log.count(f"STAGE10_{f}_GRANT owners=0") == 1, f"{f} grant/ownership")
+                req = f'Writing request for "{lab.FILE}" in {f}'
+                lab.check(log.count(req) == 1, f"{f} incorrect network remainder")
+                lab.check(log.index(f"STAGE10_{f}_GRANT") < log.index(req), f"{f} early network")
                 lab.check(not dst.api(f"folder/errors?folder={f}")["errors"], f"folder {f} errors")
-            report.update(result="PASS", pid=pid, nextGrant="C", displaced="B")
+            lab.check(dst.proc.pid == pid and dst.proc.poll() is None, "process restarted")
+            report.update(result="PASS", pid=pid, grants=3, networkRequests=3)
             return
         marker = f"STAGE10_BOUNDARY {phase}"
         lab.wait("B boundary", lambda: marker in dst.since(mark))
@@ -258,7 +218,8 @@ def execute(root, args, phase, report):
         off(dst)
         cancel = f"STAGE10_CANCEL {phase} context canceled"
         finish = "STAGE10_FINISH owners=0 debt=0 active=false offer=false error="
-        lab.wait("B canceled and drained", lambda: cancel in dst.since(mark) and finish in dst.since(mark))
+        lab.wait("B canceled and drained", lambda: cancel in dst.since(mark) and
+                 (phase == "waiting" or finish in dst.since(mark)))
         release.touch(exist_ok=True)
         if phase != "return":
             lab.wait("A finishes", lambda: ready(dst, "A", targets["A"]))
@@ -268,8 +229,13 @@ def execute(root, args, phase, report):
         lab.wait("C finishes", lambda: ready(dst, "C", targets["C"]))
         log = dst.since(mark)
         lab.check("STAGE10_GATE_TIMEOUT" not in log, "gate timed out")
-        lab.check(log.count(marker) == log.count(cancel) == log.count(finish) == 1, "missing or duplicate ownership markers")
-        lab.check(log.index(marker) < log.index(cancel) < log.index(finish) < log.index("STAGE10_C_GRANT"), "incorrect transition order")
+        lab.check(log.count(marker) == log.count(cancel) == 1, "missing or duplicate cancellation markers")
+        if phase == "waiting":
+            lab.check(log.count(finish) == 0, "queued B unexpectedly owned a pull state")
+            lab.check(log.index(marker) < log.index(cancel) < log.index("STAGE10_C_GRANT"), "incorrect queue transition order")
+        else:
+            lab.check(log.count(finish) == 1, "missing or duplicate ownership marker")
+            lab.check(log.index(marker) < log.index(cancel) < log.index(finish) < log.index("STAGE10_C_GRANT"), "incorrect transition order")
         lab.check(dst.proc.pid == pid and dst.proc.poll() is None, "process restarted")
         for f in folders.FOLDERS:
             lab.check(not dst.api(f"folder/errors?folder={f}")["errors"], f"folder {f} errors")
@@ -293,7 +259,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     args.reports.mkdir(parents=True, exist_ok=True)
     passed = 0
-    for phase in ("waiting", "frozen", "return", "competitor"):
+    for phase in ("waiting", "preparation", "return", "competitor"):
         root = args.work / phase
         root.mkdir()
         report = {"phase": phase, "result": "FAIL"}

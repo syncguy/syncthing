@@ -61,13 +61,20 @@ def run_case(root, binary, copiers, limit, report):
                 cfg = n.api(f"config/folders/{folder}")
                 lab.check(cfg["copiers"] == copiers and cfg["weakHashMinSizeMiB"] == 1,
                           "actual config mismatch")
+        # Ten distinct images. With concurrency=1, seven queue behind the
+        # existing A image; with concurrency=3, distribute across all folders.
+        images = {f: {lab.FILE: FIXTURES[f]} for f in FOLDERS}
+        for i in range(7):
+            folder = "A" if limit == 1 else FOLDERS[i % 3]
+            images[folder][f"image-{i:02d}.bin"] = random.Random(2026121700 + i).randbytes(lab.MIB - 17)
         for generation in (0, 1):
             expected = {}
             marks = [n.mark() for n in nodes]
             for folder in FOLDERS:
-                data = (PREFIX if generation else b"") + FIXTURES[folder]
                 short = f"{folder}-short-generation-{generation}".encode()
-                expected[folder] = {lab.FILE: data, "short.txt": short}
+                expected[folder] = {name: (PREFIX if generation else b"") + data
+                                    for name, data in images[folder].items()}
+                expected[folder]["short.txt"] = short
                 for name, payload in expected[folder].items():
                     (nodes[0].data / folder / name).write_bytes(payload)
             # All three folders are submitted without waiting for the
@@ -93,12 +100,19 @@ def run_case(root, binary, copiers, limit, report):
             for folder in FOLDERS:
                 # Structured logs include the folder ID as a label. Inspect
                 # actual transfer logs separately for each named folder.
-                requests = len(re.findall(r'Writing request for "' + re.escape(lab.FILE) +
-                                          r'" in ' + folder + r'\b', log))
                 short_requests = len(re.findall(r'Writing request for "short.txt" in ' + folder + r'\b', log))
-                lab.check(requests > 0 and short_requests > 0, f"{folder} missing transfer")
-                results[folder] = {"requests": requests, "shortRequests": short_requests,
-                                   "sha256": lab.sha(expected[folder][lab.FILE])}
+                lab.check(short_requests > 0, f"{folder} ordinary file did not progress")
+                result = {"shortRequests": short_requests, "images": {}}
+                for name in images[folder]:
+                    requests = len(re.findall(r'Writing request for "' + re.escape(name) +
+                                              r'" in ' + folder + r'\b', log))
+                    # Prefix insertion of 17 bytes means precisely one
+                    # changed first block, all subsequent full blocks are shifted.
+                    want = 1 if generation else (len(images[folder][name]) + 131071) // 131072
+                    lab.check(requests == want, f"{folder}/{name}: network {requests}, expected {want}")
+                    result["images"][name] = {"requests": requests, "sha256": lab.sha(expected[folder][name])}
+                results[folder] = result
+            lab.check(sum(len(r["images"]) for r in results.values()) == 10, "incomplete ten-image run")
             report["generations"].append(results)
             print(json.dumps(results), flush=True)
         lab.check([n.proc.pid for n in nodes] == pids, "process changed")

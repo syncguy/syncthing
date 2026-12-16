@@ -34,7 +34,7 @@ func TestRollingFinderCopier(t *testing.T) {
 		{name: "enabled", threshold: 1, shifted: 8},
 		{name: "disabled"},
 		{name: "below_threshold", threshold: 2},
-		{name: "busy", threshold: 1, busy: true},
+		{name: "busy", threshold: 1, busy: true, shifted: 8},
 		{name: "mixed_and_false_hint", threshold: 1, mixed: true, shifted: 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,61 +83,31 @@ func TestRollingFinderCopier(t *testing.T) {
 			close(in)
 			state := cs.sharedPullerState
 			defer cleanupSharedPullerState(state)
-			early := 0
-			if tc.shifted > 0 {
-				early = 1 // short tail
-				if tc.mixed {
-					early++ // block with absent weak hint
-				}
-			}
-			earlyDone := make(chan error, 1)
+			done := make(chan struct{})
 			go func() {
-				for range early {
-					select {
-					case ticket := <-pulls:
-						if !state.beginTicket(ticket) {
-							earlyDone <- errors.New("early ticket not admitted")
-							return
-						}
-						block := ticket.block
-						buf := payload[block.Offset : block.Offset+int64(block.Size)]
-						err := f.verifyBuffer(buf, block)
-						if err == nil {
-							var dst *lockedWriterAt
-							dst, err = state.tempFile()
-							if err == nil {
-								var n int
-								n, err = dst.WriteAt(buf, block.Offset)
-								if err == nil && n != len(buf) {
-									err = io.ErrShortWrite
-								}
-							}
-						}
-						var result pullResult
-						if err != nil {
-							state.fail(err)
-						} else {
-							result = state.verifiedPullResult(block, buf)
-						}
-						finishPullTicket(t.Context(), ticket, out, result)
-						if err != nil {
-							earlyDone <- err
-							return
-						}
-					case <-time.After(10 * time.Second):
-						err := errors.New("early ticket not sent")
-						state.fail(err)
-						earlyDone <- err
-						return
-					}
-				}
-				earlyDone <- nil
+				defer close(done)
+				f.copierRoutine(t.Context(), in, pulls, out, iter)
 			}()
-			f.copierRoutine(t.Context(), in, pulls, out, iter)
-			iter.sealAndWait()
-			if err := <-earlyDone; err != nil {
-				t.Fatal(err)
+			if tc.busy {
+				stage10Wait(t, func() bool {
+					iter.coord.mu.Lock()
+					defer iter.coord.mu.Unlock()
+					return len(iter.coord.offers) == 1
+				})
+				if len(pulls) != 0 {
+					t.Fatal("network ticket before Finder grant")
+				}
+				iter.coord.mu.Lock()
+				g := iter.coord.active
+				iter.coord.mu.Unlock()
+				iter.coord.release(g)
 			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("copier failed to return")
+			}
+			iter.sealAndWait()
 			if len(pulls) > 0 {
 				select {
 				case <-out:
@@ -167,8 +137,8 @@ func TestRollingFinderCopier(t *testing.T) {
 			if p := state.Progress(); p.CopiedFromOriginShifted != tc.shifted || p.CopiedFromOrigin != tc.shifted || p.CopiedFromElsewhere != 0 {
 				t.Fatalf("unexpected progress: %+v, want %d shifted", p, tc.shifted)
 			}
-			if len(pulls) != len(target.Blocks)-tc.shifted-early {
-				t.Fatalf("network pulls: got %d, want %d", len(pulls), len(target.Blocks)-tc.shifted-early)
+			if len(pulls) != len(target.Blocks)-tc.shifted {
+				t.Fatalf("network pulls: got %d, want %d", len(pulls), len(target.Blocks)-tc.shifted)
 			}
 			if tc.shifted == 0 {
 				return

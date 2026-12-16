@@ -138,7 +138,7 @@ func rollingAdmissionTrace(reason string) rollingTraceReason {
 		return traceInapplicable
 	case "too_many_targets":
 		return traceBudget
-	case "cancelled", "deadline", "file_failed", "reserve_failed", "stale", "basis_changed":
+	case "cancelled", "deadline", "file_failed", "reserve_failed", "stale", "basis_changed", "prepare_failed":
 		return traceInterrupted
 	default:
 		return traceAdmission

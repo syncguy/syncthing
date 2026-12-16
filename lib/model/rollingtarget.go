@@ -9,7 +9,6 @@ package model
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -25,7 +24,6 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	started := time.Now()
 	var p *rollingProducer
 	var grantTime, returnTime time.Duration
-	var prefixSendWait atomic.Int64
 	outcome := func(reason string, prefix, searched int, remainder []protocol.BlockInfo, sent int) {
 		metricRollingDecisions.WithLabelValues(reason).Inc()
 		var wait, drain time.Duration
@@ -45,24 +43,55 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			"unmatched", len(remainder), "dispatched", sent, "discarded", len(remainder)-sent,
 			"remainderBytes", remainingBytes, "dispatchedBytes", dispatchedBytes, "discardedBytes", remainingBytes-dispatchedBytes,
 			"waitMs", wait.Milliseconds(), "drainMs", drain.Milliseconds(), "grantMs", grantTime.Milliseconds(),
-			"returnMs", returnTime.Milliseconds(), "prefixSendWaitMs", time.Duration(prefixSendWait.Load()).Milliseconds(),
+			"returnMs", returnTime.Milliseconds(), "prefixSendWaitMs", 0,
 			"targetBytes", s.file.Size, "basisBytes", s.curFile.Size, "elapsedMs", time.Since(started).Milliseconds())
 	}
-	if !s.hasCurFile || s.curFile.IsInvalid() || s.curFile.IsDeleted() || s.curFile.Type != protocol.FileInfoTypeFile {
+	eligible := 0
+	for _, block := range pending {
+		if block.Size == s.file.BlockSize() && block.WeakHash != 0 {
+			eligible++
+		} else {
+			s.recordRollingReason(block, traceInapplicable, false)
+		}
+	}
+	decision := func(reason string, searched int) {
+		queueRollingLog(f.sl, "Rolling Adler-32 decision", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
+			"reason", reason, "targets", len(pending), "eligibleTargets", eligible, "searchTargets", searched, "reservedPrefix", 0)
+	}
+	direct := func(reason string) bool {
+		s.rollingLease.releasePreparation()
+		decision(reason, 0)
 		sent := 0
 		for _, block := range pending {
-			s.recordRollingReason(block, traceInapplicable, false)
+			s.recordRollingReason(block, rollingAdmissionTrace(reason), true)
 			if !dispatchPull(ctx, s, block, pulls) {
 				break
 			}
 			sent++
 		}
-		outcome("invalid_basis", 0, 0, pending, sent)
+		outcome(reason, 0, 0, pending, sent)
 		return false
+	}
+	// Opening/truncating can be very slow on a physical disk. Finish it
+	// before publication and before starting the optional search budget.
+	prepStart := time.Now()
+	if _, err := s.tempFile(); err != nil {
+		s.fail(err)
+		s.rollingLease.releasePreparation()
+		decision("prepare_failed", 0)
+		outcome("prepare_failed", 0, 0, pending, 0)
+		return false
+	}
+	queueRollingLog(f.sl, "Rolling Adler-32 prepared", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "prepareMs", time.Since(prepStart).Milliseconds())
+	if !s.hasCurFile || s.curFile.IsInvalid() || s.curFile.IsDeleted() || s.curFile.Type != protocol.FileInfoTypeFile {
+		return direct("invalid_basis")
+	}
+	if eligible == 0 {
+		return direct("no_hashes")
 	}
 	p = &rollingProducer{
 		iter: iter, ctx: ctx,
-		width: int64(s.file.BlockSize()), count: len(pending),
+		width: int64(s.file.BlockSize()), count: eligible,
 		policy: rollingPolicyOffer{
 			folder: s.folder, bumped: s.rollingBumped,
 			targetBytes: s.file.Size, scanBytes: min(s.curFile.Size, int64(rollingScanBytes)),
@@ -91,17 +120,6 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		s.mut.RLock()
 		defer s.mut.RUnlock()
 		return s.netOwners, healthyLocked() && s.rollingOffer == p
-	}
-	var reserved *networkTicket
-	p.reserve = func(index int) bool {
-		ticket, err := s.reserveTicket(ctx, pending[index])
-		if err != nil {
-			s.fail(err)
-			return false
-		}
-		reserved = ticket
-		s.recordRollingReason(pending[index], traceReserved, false)
-		return true
 	}
 	p.claim = func(deadline time.Time) bool {
 		s.mut.Lock()
@@ -132,6 +150,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			s.rollingActive = false
 			s.updated = time.Now()
 			s.mut.Unlock()
+			s.rollingLease.releasePreparation()
 			release()
 		}
 		defer retireGrant()
@@ -153,16 +172,18 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			outcome(failedReason(err), first, 0, pending[first:], 0)
 			return
 		}
+		queueRollingLog(f.sl, "Rolling Adler-32 granted", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "searchTargets", eligible)
 		searchReason := "granted"
 		remaining := f.copyShiftedBlocksWithRelease(ctx, state, pending[first:], f.Filesystem(), retireGrant, func(reason string) {
 			searchReason = reason
 		}, grantedAt)
 		retireGrant()
+		decision(searchReason, eligible)
 		returnStart := time.Now()
 		if err := f.revalidateRolling(ctx, s); err != nil {
 			s.fail(err)
 			returnTime = time.Since(returnStart)
-			outcome(failedReason(err), first, len(pending)-first, remaining, 0)
+			outcome(failedReason(err), first, eligible, remaining, 0)
 			return
 		}
 		sent := 0
@@ -177,25 +198,12 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			reason = failedReason(err)
 		}
 		returnTime = time.Since(returnStart)
-		outcome(reason, first, len(pending)-first, remaining, sent)
+		outcome(reason, first, eligible, remaining, sent)
 	}
 	c := iter.coord
 	c.publish(p)
 	for {
-		index, mode := c.next(p)
-		if index >= 0 {
-			// This ticket was reserved under G -> S before releasing G.
-			// No coordinator can take this position even if send blocks.
-			sendStart := time.Now()
-			select {
-			case pulls <- reserved:
-			case <-ctx.Done():
-				s.fail(ctx.Err())
-				s.completeTicket(ctx, reserved, pullResult{})
-			}
-			prefixSendWait.Add(int64(time.Since(sendStart)))
-			reserved = nil
-		}
+		_, mode := c.next(p)
 		switch mode {
 		case rollingTaken:
 			return true
@@ -204,24 +212,13 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 				s.recordRollingReason(block, traceInterrupted, true)
 			}
 			s.fail(ctx.Err())
+			s.rollingLease.releasePreparation()
+			decision(p.reason, 0)
 			outcome(p.reason, p.next, 0, pending[p.next:], 0)
 			return false
 		case rollingDirect:
-			// An unregistered Direct producer owns its entire suffix;
-			// no further coordinator lock is needed.
-			returnStart := time.Now()
-			sent := 0
-			for _, block := range pending[p.next:] {
-				s.recordRollingReason(block, rollingAdmissionTrace(p.reason), true)
-				if !dispatchPull(ctx, s, block, pulls) {
-					break
-				}
-				sent++
-			}
-			returnTime = time.Since(returnStart)
-			outcome(p.reason, p.next, 0, pending[p.next:], sent)
-			return false
-		case rollingFrozen:
+			return direct(p.reason)
+		case rollingLive, rollingFrozen:
 			select {
 			case <-p.wake:
 			case <-ctx.Done():

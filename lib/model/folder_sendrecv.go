@@ -493,16 +493,29 @@ loop:
 
 	// Process the file queue.
 
+	var lease *rollingFileLease
+	defer func() { lease.close() }()
 nextFile:
 	for {
+		lease.close()
+		lease = nil
 		select {
 		case <-ctx.Done():
 			return fileDeletions, dirDeletions, ctx.Err()
 		default:
 		}
 
-		entry, ok := f.queue.popForPull()
+		var entry jobQueueEntry
+		var ok bool
+		if f.WeakHashMinSizeMiB > 0 && f.Type != config.FolderTypeReceiveEncrypted {
+			entry, lease, ok = f.popRollingFile(ctx)
+		} else {
+			entry, ok = f.queue.popForPull()
+		}
 		if !ok {
+			if err := ctx.Err(); err != nil {
+				return fileDeletions, dirDeletions, err
+			}
 			break
 		}
 		fileName := entry.name
@@ -521,6 +534,12 @@ nextFile:
 			// The item has changed type or status in the index while we
 			// were processing directories above.
 			f.queue.Done(fileName)
+			continue
+		}
+
+		if fi.Size != entry.size && (lease != nil || f.WeakHashEnabled(fi.Size)) {
+			entry.size = fi.Size
+			f.queue.requeueForPull(entry)
 			continue
 		}
 
@@ -579,15 +598,18 @@ nextFile:
 
 		// Verify we have space to handle the file before we start
 		// creating temp files etc.
-		if err := f.CheckAvailableSpace(uint64(fi.Size)); err != nil { //nolint:gosec
+		if err := f.CheckAvailableSpace(uint64(fi.Size) + lease.otherRemaining()); err != nil { //nolint:gosec
 			f.newPullError(fileName, err)
 			f.queue.Done(fileName)
 			continue
 		}
 
-		if err := f.handleFileWithGenerationCheck(ctx, fi, copyChan, f.WeakHashEnabled(fi.Size), entry.bumped); err != nil {
+		if err := f.handleFileWithPipeline(ctx, fi, copyChan, f.WeakHashEnabled(fi.Size), lease, entry.bumped); err != nil {
 			f.newPullError(fileName, err)
 			f.queue.Done(fileName)
+		} else {
+			// The published state owns both the preparation and file lease.
+			lease = nil
 		}
 	}
 
@@ -1454,7 +1476,11 @@ func (f *sendReceiveFolder) handleFile(ctx context.Context, file protocol.FileIn
 	return f.handleFileWithGenerationCheck(ctx, file, copyChan, false)
 }
 
-func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) (retErr error) {
+func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, bumped ...bool) error {
+	return f.handleFileWithPipeline(ctx, file, copyChan, verifyGeneration, nil, bumped...)
+}
+
+func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file protocol.FileInfo, copyChan chan<- copyBlocksState, verifyGeneration bool, lease *rollingFileLease, bumped ...bool) (retErr error) {
 	attemptID := nextFileIndexAttempt.Add(1)
 	f.evLogger.Log(events.ItemStarted, map[string]any{
 		"folder": f.folderID, "item": file.Name, "type": "file", "action": "update", "attemptID": attemptID, "attemptEpoch": fileIndexAttemptEpoch,
@@ -1529,7 +1555,13 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 		// Only discard a known existing, successfully inspected temp
 		// without usable blocks. An interrupted or failed inspection
 		// returns above, preserving all previously downloaded data.
-		if err := f.inWritableDir(f.mtimefs.Remove, tempName); err != nil && !fs.IsNotExist(err) {
+		unlock, err := lease.lockIO(ctx)
+		if err != nil {
+			return err
+		}
+		err = f.inWritableDir(f.mtimefs.Remove, tempName)
+		unlock()
+		if err != nil && !fs.IsNotExist(err) {
 			return fmt.Errorf("removing unused temporary file: %w", err)
 		}
 	}
@@ -1554,6 +1586,8 @@ func (f *sendReceiveFolder) handleFileWithGenerationCheck(ctx context.Context, f
 	}
 
 	s.verifyGeneration = verifyGeneration
+	s.rollingLease = lease
+	lease.accepted(s.acceptedBytes)
 	s.rollingBumped = len(bumped) > 0 && bumped[0]
 	s.bindFileContext(ctx, attemptID)
 	s.startProducer()
@@ -1805,10 +1839,10 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 		f.setState(FolderSyncing) // Does nothing if already FolderSyncing
 
-		// Only native misses with usable weak hashes need to wait for the
-		// rolling search. The disabled path retains the original pipeline.
-		rolling := f.WeakHashEnabled(state.file.Size) && state.hasCurFile &&
-			state.curFile.Type == protocol.FileInfoTypeFile && !state.curFile.IsDeleted()
+		// Every miss, including a short tail or absent weak hint, waits
+		// until Finder has made its decision. OFF retains the old pipeline.
+		rolling := state.rollingLease != nil || (f.WeakHashEnabled(state.file.Size) && state.hasCurFile &&
+			state.curFile.Type == protocol.FileInfoTypeFile && !state.curFile.IsDeleted() && !state.curFile.IsInvalid())
 		var pending []protocol.BlockInfo
 		if rolling {
 			pending = state.blocks[:0]
@@ -1856,7 +1890,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 				break
 			}
 
-			if rolling && block.Size == state.file.BlockSize() && block.WeakHash != 0 {
+			if rolling {
 				pending = append(pending, block)
 				continue
 			}
@@ -1888,6 +1922,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 			}
 		}
 
+		state.rollingLease.releasePreparation()
 		if err := ctx.Err(); err != nil {
 			state.fail(err)
 		}
@@ -2779,6 +2814,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				event["indexStatus"] = "install_unconfirmed"
 			}
 			f.evLogger.Log(events.ItemFinished, event)
+			state.rollingLease.close()
 		}
 	}
 }

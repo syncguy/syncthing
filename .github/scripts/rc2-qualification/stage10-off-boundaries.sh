@@ -5,8 +5,8 @@ set -o pipefail
 
 set -euo pipefail
 python3 .github/scripts/rc2-stage10-off-boundaries.py --instrument
-gofmt -w lib/model/rc2_stage10_off_gate.go lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go
-git diff -- lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go > "$RUNNER_TEMP/r-active-reports/ownership-instrumentation.diff"
+gofmt -w lib/model/rc2_stage10_off_gate.go lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go lib/model/rollingpipeline.go
+git diff -- lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go lib/model/rollingpipeline.go > "$RUNNER_TEMP/r-active-reports/ownership-instrumentation.diff"
 cp lib/model/rc2_stage10_off_gate.go "$RUNNER_TEMP/r-active-reports/ownership-gate.go.txt"
 go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/ownership-gated" ./cmd/syncthing
 sha256sum "$RUNNER_TEMP/r-active-bins/ownership-gated" | tee -a "$RUNNER_TEMP/r-active-reports/binary-sha256.txt"

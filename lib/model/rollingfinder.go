@@ -168,10 +168,6 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		metricRollingSearchBytes.WithLabelValues("read").Add(float64(stats.ActualReadBytes))
 		metricRollingSearchBytes.WithLabelValues("verified").Add(float64(int64(verified) * int64(state.file.BlockSize())))
 	}()
-	if len(blocks) > rollingMaxHashes {
-		reason = "too_many_targets"
-		return blocks
-	}
 	searchCtx, cancel := state.rollingSearchContext(ctx, grantedAt...)
 	defer cancel()
 	if err := searchCtx.Err(); err != nil {
@@ -185,6 +181,10 @@ func (f *sendReceiveFolder) copyShiftedBlocksWithRelease(ctx context.Context, st
 		if block.Size == state.file.BlockSize() && block.WeakHash != 0 {
 			hashes = append(hashes, block.WeakHash)
 		}
+	}
+	if len(hashes) > rollingMaxHashes {
+		reason = "too_many_targets"
+		return blocks
 	}
 	if len(hashes) == 0 {
 		reason = "no_hashes"

@@ -44,15 +44,40 @@ func (q *jobQueue) popForPull() (jobQueueEntry, bool) {
 	q.mut.Lock()
 	defer q.mut.Unlock()
 
-	if len(q.queued) == 0 {
-		return jobQueueEntry{}, false
+	return q.popMatchingLocked(func(jobQueueEntry) bool { return true })
+}
+
+func (q *jobQueue) popForPullMatching(ready func(jobQueueEntry) bool) (jobQueueEntry, bool, bool) {
+	q.mut.Lock()
+	defer q.mut.Unlock()
+	entry, ok := q.popMatchingLocked(ready)
+	return entry, ok, len(q.queued) > 0
+}
+
+func (q *jobQueue) popMatchingLocked(ready func(jobQueueEntry) bool) (jobQueueEntry, bool) {
+	for i, entry := range q.queued {
+		if !ready(entry) {
+			continue
+		}
+		if i == 0 {
+			q.queued = q.queued[1:]
+		} else {
+			copy(q.queued[i:], q.queued[i+1:])
+			q.queued[len(q.queued)-1] = jobQueueEntry{}
+			q.queued = q.queued[:len(q.queued)-1]
+		}
+		q.progress = append(q.progress, entry.name)
+		return entry, true
 	}
+	return jobQueueEntry{}, false
+}
 
-	entry := q.queued[0]
-	q.queued = q.queued[1:]
-	q.progress = append(q.progress, entry.name)
-
-	return entry, true
+// A changed global size must be admitted again with the new reservation.
+func (q *jobQueue) requeueForPull(entry jobQueueEntry) {
+	q.Done(entry.name)
+	q.mut.Lock()
+	defer q.mut.Unlock()
+	q.queued = append(q.queued, entry)
 }
 
 func (q *jobQueue) BringToFront(filename string) {

@@ -130,7 +130,7 @@ jobs:
         shell: bash
         timeout-minutes: 12
         run: bash .github/scripts/rc2-qualification/stage10-active-off.sh
-      - name: Actual config OFF at waiting, frozen and remainder
+      - name: Actual config OFF at queue wait, preparation and remainder
         shell: bash
         timeout-minutes: 12
         run: bash .github/scripts/rc2-qualification/stage10-off-boundaries.sh

@@ -37,8 +37,8 @@ type rollingIteration struct {
 // All hooks except run are short state-only operations invoked under the
 // coordinator lock. They may take the file lock, never the reverse. claim
 // atomically verifies zero network owners and unregisters this producer.
-// run owns the unreserved suffix and must release the slot after closing the
-// source, before returning unmatched positions to the network.
+// A ready producer cannot reserve any network position before its decision.
+// run releases the slot after closing the source, before network return.
 type rollingProducer struct {
 	iter        *rollingIteration
 	ctx         context.Context
@@ -146,41 +146,20 @@ func (c *rollingCoordinator) publish(p *rollingProducer) {
 	runRollingActions(actions)
 }
 
-// next reserves the position while the coordinator still owns the cursor.
-// A blocked sender already owns that ticket and it cannot be taken by Finder.
-// Taken is irreversible: the former producer must not release file ownership.
+// next observes the terminal admission decision. A live offer waits; neither
+// a busy Finder nor a detached remainder can turn it into network traffic.
 func (c *rollingCoordinator) next(p *rollingProducer) (int, rollingProducerMode) {
 	c.mu.Lock()
 	var actions []func()
-	index := -1
-	switch {
-	case p.mode == rollingTaken || p.mode == rollingGone:
-	case p.ctx.Err() != nil:
+	if p.mode != rollingTaken && p.mode != rollingGone && p.ctx.Err() != nil {
 		p.reason = "cancelled"
 		actions = c.withdrawLocked(p, rollingGone, actions)
-	case p.mode == rollingFrozen:
-	case p.next == p.count:
-		p.reason = "busy_exhausted"
-		actions = c.withdrawLocked(p, rollingGone, actions)
-	case !p.reserve(p.next):
-		p.reason = "reserve_failed"
-		actions = c.withdrawLocked(p, rollingGone, actions)
-	default:
-		index = p.next
-		p.next++
-		p.policy.eligibleBytes = int64(p.count-p.next) * p.width
-		if p.next == p.count {
-			if p.reason == "" {
-				p.reason = "busy_exhausted"
-			}
-			actions = c.withdrawLocked(p, rollingDirect, actions)
-		}
 	}
 	actions = c.reconcileLocked(actions)
 	mode := p.mode
 	c.mu.Unlock()
 	runRollingActions(actions)
-	return index, mode
+	return -1, mode
 }
 
 func (c *rollingCoordinator) changed() {

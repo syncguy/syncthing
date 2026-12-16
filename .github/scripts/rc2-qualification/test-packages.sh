@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Run from the repository root.
+set -e
+
+go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore

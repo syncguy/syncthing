@@ -27,14 +27,7 @@ jobs:
           cache: true
           check-latest: true
       - name: Generate protobuf with repository configuration
-        run: |
-          go install github.com/bufbuild/buf/cmd/buf@v1.61.0
-          "$(go env GOPATH)/bin/buf" generate
-          git diff --stat -- internal/gen
-          git diff --exit-code -- internal/gen
-          test -z "$(git status --porcelain -- internal/gen)"
-          sha256sum internal/gen/bep/bep.pb.go
-          base64 -w 4096 internal/gen/bep/bep.pb.go | sed 's/^/ADLER_PROTO:/'
+        run: bash .github/scripts/rc2-qualification/generate-protobuf.sh
       - name: Archive generated protobuf
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -44,182 +37,40 @@ jobs:
       - name: Check Go formatting
         id: gofmt
         shell: bash
-        run: |
-          set -o pipefail
-          go test -count=1 -v ./meta -run '^TestCheckGoFmt$' | tee /tmp/rolling-gofmt.txt
-          grep -q '^--- PASS: TestCheckGoFmt ' /tmp/rolling-gofmt.txt
+        run: bash .github/scripts/rc2-qualification/check-gofmt.sh
       - name: Check Rolling Adler-32 GUI and translations
-        run: |
-          node --check gui/default/syncthing/core/syncthingController.js
-          node <<'JS'
-          const assert = require('node:assert/strict');
-          const fs = require('node:fs');
-          const vm = require('node:vm');
-          const js = fs.readFileSync('gui/default/syncthing/core/syncthingController.js', 'utf8');
-          const from = js.indexOf('        function progressView(s) {');
-          const to = js.indexOf('        $scope.$on(Events.DOWNLOAD_PROGRESS', from);
-          assert(from >= 0 && to > from);
-          const view = vm.runInNewContext(js.slice(from, to) + '\nprogressView');
-          const snapshot = () => ({
-              total: 2, reused: 1, copiedFromOrigin: 1, copiedFromOriginShifted: 1,
-              copiedFromElsewhere: 0, pulled: 0, pulling: 0, bytesTotal: 100, bytesDone: 100, pendingBytes: 0,
-              sourcesV1: {temp: {blocks: 1, bytes: 83}, nativeOrigin: {blocks: 0, bytes: 0},
-                  nativeOther: {blocks: 0, bytes: 0}, zero: {blocks: 0, bytes: 0}, finderSame: {blocks: 0, bytes: 0},
-                  finderShifted: {blocks: 1, bytes: 17}, network: {blocks: 0, bytes: 0}}
-          });
-          assert.equal(view(snapshot()).exactSources, true);
-          assert.equal(view(snapshot()).copiedFromOriginShifted, 17);
-          for (const corrupt of [
-              s => { s.bytesDone = 101; }, s => { s.pendingBytes = 17; },
-              s => { delete s.sourcesV1.zero; }, s => { s.sourcesV1.temp.bytes = -1; },
-              s => { s.sourcesV1.temp.bytes = NaN; }, s => { s.bytesTotal = 2 ** 53; },
-              s => { s.sourcesV1.temp.blocks = 1.5; }, s => { s.pulling = 1; }
-          ]) {
-              const s = snapshot(); corrupt(s);
-              const p = view(s);
-              assert.equal(p.exactSources, false); assert.equal(p.invalidSources, true);
-              assert(p.reused + p.copiedFromOrigin + p.copiedFromElsewhere + p.pulled + p.pulling <= 100.000001);
-          }
-          const old = snapshot(); delete old.sourcesV1;
-          assert.equal(view(old).exactSources, false);
-          assert.equal(view(old).invalidSources, false);
-          const empty = snapshot();
-          empty.total = empty.reused = empty.copiedFromOrigin = empty.copiedFromOriginShifted = empty.bytesDone = empty.bytesTotal = 0;
-          empty.sourcesV1.temp = empty.sourcesV1.finderShifted = {blocks: 0, bytes: 0};
-          assert.equal(view(empty).exactSources, true);
-          assert.equal(view(empty).donePercent, 0);
-          console.log('Progress snapshot validation: PASS');
-          JS
-          python3 - <<'PY'
-          import json
-          from html.parser import HTMLParser
-          from pathlib import Path
-
-          class Inputs(HTMLParser):
-              def __init__(self):
-                  super().__init__()
-                  self.fields = []
-              def handle_starttag(self, tag, attrs):
-                  if tag == "input":
-                      self.fields.append(dict(attrs))
-              handle_startendtag = handle_starttag
-
-          root = Path("gui/default")
-          editor = (root / "syncthing/folder/editFolderModalView.html").read_text()
-          parser = Inputs()
-          parser.feed(editor)
-          field, = [f for f in parser.fields if f.get("name") == "weakHashMinSizeMiB"]
-          assert field["ng-model"] == "currentFolder.weakHashMinSizeMiB"
-          assert field["type"] == "number"
-          assert field["min"] == "0" and field["step"] == "1" and field["max"] == "8796093022207"
-          assert "required" in field
-          en = json.loads((root / "assets/lang/lang-en.json").read_text())
-          ru = json.loads((root / "assets/lang/lang-ru.json").read_text())
-          strings = ["Rolling Adler-32 minimum file size","Zero disables shifted-block search only. A positive value enables search for files of at least this size. Adler-32 signature collection is independent of this setting.","By block count","Find shifted blocks in the previous local file to reduce network traffic. Missing Adler-32 signatures are calculated when possible; received signatures are preserved. Searching may increase disk and CPU load.","The minimum file size must be a whole number from 0 to 8796093022207 MiB.","Copied from shifted blocks","Incomplete progress data"]
-          progress = (root / "syncthing/transfer/neededFilesModalView.html").read_text()
-          for key in strings:
-              assert en[key] == key and ru[key] and ru[key] != key, key
-              assert key in editor or key in progress, key
-          assert "Zero disables Rolling Adler-32. A positive value enables it for files of at least this size." not in editor
-          assert "Calculate Adler-32 signatures for new or changed files when scanning." not in editor
-          assert "currentFolder.type != 'receiveencrypted' && currentFolder.type != 'sendonly'" in editor
-          print("Rolling Adler-32 GUI field and EN/RU strings: PASS")
-          PY
+        run: bash .github/scripts/rc2-qualification/check-gui.sh
       - name: Test protocol, scanner, SQLite, model and configuration
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
-        run: go test -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore
+        run: bash .github/scripts/rc2-qualification/test-packages.sh
       - name: Inventory semaphore call sites
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          set -o pipefail
-          git grep -nE 'semaphore\.|\.(Take|Give|TakeWithContext|AcquireWithContext|AcquireFullWithContext|SetCapacity)\(' -- '*.go' ':!vendor/**' ':!**/*_test.go' ':!lib/semaphore/**'
+        run: bash .github/scripts/rc2-qualification/inventory-semaphores.sh
       - name: Check concurrent puller state
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
-        run: |
-          set -o pipefail
-          go test -race -count=1 -timeout=5m -v ./lib/model -run '^Test(RequestLimiterLifecycle|RequestLimiterOutstandingResponses|RequestLimiterTCPResponses|PullCaseOnlyRename|PullRenameVerifiedFallback|TemporarySyncCloseErrors|PullDeletionIOFailure|NativeVerifiedWrite|EncryptedRevertFailedRemove|InstallRecovery|DBUpdater|InstallReplacement|HandleFile|ReusedPositions|WeakHashPullerState|WeakHashLocal|RollingFinder|RollingCoordinator|RollingPolicy|AcceptedSourceProgress|ValidateAcceptedBlocks|FinalCloseRejectsDuplicateAcceptedBlock|NetworkTicket|ProgressEmitter|DeviceDownloadState|IndexReceipt|PullGeneration|SamePullGeneration|CheckPullGeneration|PerformFinishGuard|SendDownloadProgressMessages|PullOwnership|FileContextCancellation|PullCtxCancel|PullEmptyBlock|TempLifecycle)' | tee /tmp/rolling-race.txt
-          grep -q '^--- PASS: TestWeakHashPullerStateConcurrent' /tmp/rolling-race.txt
-          grep -q '^--- PASS: TestRollingFinderCopier' /tmp/rolling-race.txt
-          for testname in TestIndexReceiptMetadataFailure TestRollingFinderWriteDeadline TestRollingFinderDeadlineRemainder TestRollingFinderBlockedDiagnostic TestRollingFinderHeartbeat TestRollingCoordinatorAdmissionReasons TestRollingCoordinatorTimeout TestRollingCoordinatorReadyCompetitor TestIndexReceiptRenamePair TestIndexReceiptSources TestIndexReceiptReusedAndZeroThroughCommit TestRollingFinderGenerationAfterScan TestPullGenerationMissingDestination TestPullGenerationAfterCommit TestSamePullGeneration TestCheckPullGeneration TestPerformFinishGuardPreservesDestination TestNativeVerifiedWriteAfterSourceMutation TestEncryptedRevertFailedRemoveKeepsIndex TestTempLifecycleDurabilityFailurePreventsInstall TestInstallRecoverySQLiteRestart TestDBUpdaterCancelsBeforeScanNotification TestInstallReplacementRollback TestTempLifecycleIdentityBeforeWriteAndInstall TestTempLifecyclePreserveOnHashFailure TestHandleFileRejectsDescriptorsPreservesTemp TestReusedPositionsBeforePublication TestWeakHashLocalAcceptance TestWeakHashLocalZeroAcceptance TestRollingCoordinatorReservedPrefix TestRollingCoordinatorAlreadyReadyCompetitor TestRollingCoordinatorFailedCompetitorClaim TestRollingCoordinatorDeadlineAtClaim TestRollingPolicyP1 TestRollingPolicyFairness TestAcceptedSourceProgress TestValidateAcceptedBlocks TestFinalCloseRejectsDuplicateAcceptedBlock TestNetworkTicketAtomicCompletion TestNetworkTicketRejectsDescriptorAndForeignOwner TestNetworkTicketDuplicateDelivery TestProgressEmitter TestProgressEmitterServe TestProgressEmitterDisableReplay TestProgressEmitterInterruptedForget TestProgressEmitterBlockedSendDisable TestProgressEmitterIncomingPromotion TestProgressEmitterOutgoingPromotionGate TestDeviceDownloadStateReplayAndReset TestSendDownloadProgressMessages TestPullOwnershipFailureWaitsForLastOwner TestFileContextCancellationRetiresReservedTicket TestPullCtxCancel TestPullEmptyBlock TestTempLifecycleConcurrentOpen; do
-            grep -q "^--- PASS: ${testname} " /tmp/rolling-race.txt
-          done
+        run: bash .github/scripts/rc2-qualification/race-puller.sh
       - name: Check dynamic I/O capacity and cancellation under race detector
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
-        run: |
-          set -o pipefail
-          go test -race -count=3 -v ./lib/semaphore | tee /tmp/rolling-semaphore.txt
-          for testname in TestCapacityDebtExactGrant TestMultiSemaphoreCancellationRollback; do
-            test "$(grep -c "^--- PASS: ${testname} " /tmp/rolling-semaphore.txt)" -eq 3
-          done
+        run: bash .github/scripts/rc2-qualification/race-semaphore.sh
       - name: Check fake filesystem identity under race detector
         shell: bash
         if: ${{ always() && !cancelled() }}
-        run: |
-          set -o pipefail
-          go test -race -count=1 -timeout=2m -v ./lib/fs -run '^TestFakeFSObjectIdentity$' | tee /tmp/rolling-fs-race.txt
-          grep -q '^--- PASS: TestFakeFSObjectIdentity ' /tmp/rolling-fs-race.txt
-
+        run: bash .github/scripts/rc2-qualification/race-fs.sh
       - name: Check protocol request cancellation under race detector
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
-        run: |
-          set -o pipefail
-          go test -race -count=1 -timeout=5m -v ./lib/protocol -run '^Test(RequestCancellationRetiresAwaiting|ValidatePullBlockDescriptors|EncryptedPullBlockDescriptors)$' | tee /tmp/rolling-protocol-race.txt
-          grep -q '^--- PASS: TestRequestCancellationRetiresAwaiting ' /tmp/rolling-protocol-race.txt
-          grep -q '^--- PASS: TestValidatePullBlockDescriptors ' /tmp/rolling-protocol-race.txt
-          grep -q '^--- PASS: TestEncryptedPullBlockDescriptors ' /tmp/rolling-protocol-race.txt
+        run: bash .github/scripts/rc2-qualification/race-protocol.sh
       - name: Regression - cancel rolling scan on file failure
         if: ${{ !cancelled() && steps.gofmt.outcome == 'success' }}
         shell: bash
-        run: |
-          set -o pipefail
-          go test -race -count=10 -timeout=5m -v ./lib/model -run '^TestRollingFinder(CancelsOnFileFailure|AlreadyFailed)$' | tee /tmp/rolling-cancel.txt
-          test "$(grep -c '^--- PASS: TestRollingFinderCancelsOnFileFailure ' /tmp/rolling-cancel.txt)" -eq 10
-          test "$(grep -c '^--- PASS: TestRollingFinderAlreadyFailed ' /tmp/rolling-cancel.txt)" -eq 10
+        run: bash .github/scripts/rc2-qualification/race-cancel.sh
       - name: Bounded native memory comparison and progress baseline
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          baseline=32d648235d933b2e4945d7a33ab13dd64d74e4dd
-          baseline_dir="$RUNNER_TEMP/rh-memory-baseline"
-          git fetch --no-tags --depth=1 origin "$baseline"
-          git worktree add --detach "$baseline_dir" "$baseline"
-          trap 'git worktree remove --force "$baseline_dir"' EXIT
-          cp lib/model/rolling_memory_test.go "$baseline_dir/lib/model/rolling_memory_test.go"
-
-          go version
-          uname -m
-          grep -m1 'model name' /proc/cpuinfo
-          echo "Baseline SHA: $(git -C "$baseline_dir" rev-parse HEAD)"
-          echo "Current SHA: $(git rev-parse HEAD)"
-          echo "Benchmark harness:"
-          sha256sum lib/model/rolling_memory_test.go "$baseline_dir/lib/model/rolling_memory_test.go"
-
-          # Build outside the measured process; keep compiler memory out of RSS.
-          (cd "$baseline_dir" && go test -c -o "$RUNNER_TEMP/rh-baseline.test" ./lib/model)
-          go test -c -o "$RUNNER_TEMP/rh-current.test" ./lib/model
-
-          run_bench() {
-            local label="$1" executable="$2" dir="$3" pattern="$4" expected="$5" log
-            log="$RUNNER_TEMP/rh-$label.txt"
-            echo "=== $label ==="
-            (
-              cd "$dir"
-              GOMAXPROCS=1 /usr/bin/time -f 'max_rss_kib=%M elapsed_s=%e user_s=%U system_s=%S' \
-                "$executable" -test.run '^$' -test.bench "$pattern" \
-                -test.benchmem -test.benchtime=100ms -test.count=3 -test.cpu=1 -test.timeout=3m
-            ) 2>&1 | tee "$log"
-            test "$(grep -c '^BenchmarkRH' "$log")" -eq "$expected"
-          }
-
-          run_bench native-before "$RUNNER_TEMP/rh-baseline.test" "$baseline_dir/lib/model" '^BenchmarkRHNativeMiss$' 6
-          run_bench native-after "$RUNNER_TEMP/rh-current.test" "$PWD/lib/model" '^BenchmarkRHNativeMiss$' 6
-          run_bench progress "$RUNNER_TEMP/rh-current.test" "$PWD/lib/model" '^BenchmarkRHProgressTick$' 54
-
+        run: bash .github/scripts/rc2-qualification/benchmark-memory.sh
   group-10a-competition:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -238,32 +89,12 @@ jobs:
         shell: bash
         env:
           CGO_ENABLED: '1'
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/stage10a"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/stage10a/source.txt"
-          go version | tee "$RUNNER_TEMP/stage10a/go-version.txt"
-          go test -p 2 -race -count=3 -v -timeout 8m -run '^Test(RC2Stage10CancelOwnership|RollingCoordinator|RollingPolicy|RollingFinderDeadlineRemainder|RollingFinderBlockedDiagnostic|PullOwnership|FileContextCancellation)' ./lib/model 2>&1 | tee "$RUNNER_TEMP/stage10a/ownership.log"
-          test "$(grep -c '^--- PASS: TestRollingPolicyComparisonSameInput ' "$RUNNER_TEMP/stage10a/ownership.log")" = 3
-          for phase in waiting frozen return; do
-            test "$(grep -c "^    --- PASS: TestRC2Stage10CancelOwnership/$phase " "$RUNNER_TEMP/stage10a/ownership.log")" = 3
-          done
+        run: bash .github/scripts/rc2-qualification/stage10-ownership.sh
       - name: Three folders in the same process, real TCP
         shell: bash
         env:
           CGO_ENABLED: '0'
-        run: |
-          set -euo pipefail
-          go run build.go assets
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/stage10a-bin" ./cmd/syncthing
-          sha256sum "$RUNNER_TEMP/stage10a-bin" | tee "$RUNNER_TEMP/stage10a/binary-sha256.txt"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 900s python3 "$1" --binary "$2" --work "$3" --reports "$4"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-folders.py" "$RUNNER_TEMP/stage10a-bin" "$RUNNER_TEMP/stage10a-work" "$RUNNER_TEMP/stage10a" 2>&1 | tee "$RUNNER_TEMP/stage10a/matrix.log"
-          grep -Fx 'FINAL: three-folder TCP 4/4 PASS' "$RUNNER_TEMP/stage10a/matrix.log"
+        run: bash .github/scripts/rc2-qualification/stage10-three-folders.sh
       - name: Preserve competition evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -289,62 +120,15 @@ jobs:
           cache: true
       - name: Build exact and disposable gated R binaries
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/r-active-reports" "$RUNNER_TEMP/r-active-bins"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/r-active-reports/source.txt"
-          go run build.go assets
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/source" ./cmd/syncthing
-          cp .github/scripts/rolling-r-active-off-gate.go lib/model/rolling_r_active_off_gate.go
-          python3 - <<'PY'
-          from pathlib import Path
-          changes = {
-              "lib/model/rollingfinder.go": [("weakhash.NewFinderWithStats(searchCtx, fd,", "weakhash.NewFinderWithStats(searchCtx, qualificationReader(ctx, fd, before.Size()),")],
-              "lib/model/rollingcoordinator.go": [("func (c *rollingCoordinator) release(g *rollingGrant) {", "func (c *rollingCoordinator) release(g *rollingGrant) {\n\tdefer qualificationSlotReleased(c)")],
-          }
-          for path, replacements in changes.items():
-              p = Path(path)
-              s = p.read_text()
-              for old,new in replacements:
-                  assert s.count(old) == 1, old
-                  s = s.replace(old,new)
-              p.write_text(s)
-          PY
-          gofmt -w lib/model/rolling_r_active_off_gate.go lib/model/rollingfinder.go lib/model/rollingcoordinator.go
-          test "$(git diff --name-only)" = "$(printf 'lib/model/rollingcoordinator.go\nlib/model/rollingfinder.go')"
-          git diff -- lib/model/rollingfinder.go lib/model/rollingcoordinator.go > "$RUNNER_TEMP/r-active-reports/instrumentation.diff"
-          cp lib/model/rolling_r_active_off_gate.go "$RUNNER_TEMP/r-active-reports/gate.go.txt"
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/gated" ./cmd/syncthing
-          sha256sum "$RUNNER_TEMP/r-active-bins/"* | tee "$RUNNER_TEMP/r-active-reports/binary-sha256.txt"
+        run: bash .github/scripts/rc2-qualification/stage10-build-active-off.sh
       - name: Config OFF during actual scan and candidate read
         shell: bash
         timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-r-active-off.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/gated" "$RUNNER_TEMP/r-active-work" "$RUNNER_TEMP/r-active-reports" | tee "$RUNNER_TEMP/r-active-reports/matrix.log"
-          grep -Fx 'FINAL: active OFF 2/2 PASS' "$RUNNER_TEMP/r-active-reports/matrix.log"
+        run: bash .github/scripts/rc2-qualification/stage10-active-off.sh
       - name: Actual config OFF at waiting, frozen and remainder
         shell: bash
         timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/rc2-stage10-off-boundaries.py --instrument
-          gofmt -w lib/model/rc2_stage10_off_gate.go lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go
-          git diff -- lib/model/rollingtarget.go lib/model/folder_sendrecv.go lib/model/sharedpullerstate.go > "$RUNNER_TEMP/r-active-reports/ownership-instrumentation.diff"
-          cp lib/model/rc2_stage10_off_gate.go "$RUNNER_TEMP/r-active-reports/ownership-gate.go.txt"
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/r-active-bins/ownership-gated" ./cmd/syncthing
-          sha256sum "$RUNNER_TEMP/r-active-bins/ownership-gated" | tee -a "$RUNNER_TEMP/r-active-reports/binary-sha256.txt"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-off-boundaries.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/ownership-gated" "$RUNNER_TEMP/r-active-ownership-work" "$RUNNER_TEMP/r-active-reports/ownership" 2>&1 | tee "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
-          grep -Fx 'FINAL: ownership boundaries and ready competitor 4/4 PASS' "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
+        run: bash .github/scripts/rc2-qualification/stage10-off-boundaries.sh
       - name: Preserve active OFF evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -375,71 +159,20 @@ jobs:
           cache: true
       - name: Exact O, M and R binary identities
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/stage10b" "$RUNNER_TEMP/stage10b-bins"
-          git worktree add --detach "$RUNNER_TEMP/stage10b-original" "$ORIGINAL_SHA"
-          git worktree add --detach "$RUNNER_TEMP/stage10b-historical" "$HISTORICAL_SHA"
-          git worktree add --detach "$RUNNER_TEMP/stage10b-modified" "$GITHUB_SHA"
-          go version | tee "$RUNNER_TEMP/stage10b/go-version.txt"
-          for kind in original historical modified; do
-            case "$kind" in
-              original) sha="$ORIGINAL_SHA"; version=v2.2.0 ;;
-              historical) sha="$HISTORICAL_SHA"; version=v2.2.0-rh ;;
-              modified) sha="$GITHUB_SHA"; version=v2.2.0-rh ;;
-            esac
-            (
-              cd "$RUNNER_TEMP/stage10b-$kind"
-              test "$(git rev-parse HEAD)" = "$sha"
-              go run build.go assets
-              go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=$version" -o "$RUNNER_TEMP/stage10b-bins/$kind" ./cmd/syncthing
-            ) 2>&1 | tee "$RUNNER_TEMP/stage10b/build-$kind.log"
-            "$RUNNER_TEMP/stage10b-bins/$kind" --version | tee "$RUNNER_TEMP/stage10b/version-$kind.txt"
-            sha256sum "$RUNNER_TEMP/stage10b-bins/$kind" | tee -a "$RUNNER_TEMP/stage10b/binary-sha256.txt"
-          done
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          root = pathlib.Path(os.environ["RUNNER_TEMP"])
-          info = {"workflowCommit":os.environ["GITHUB_SHA"],"runner":"linux-amd64","CGO_ENABLED":0}
-          for kind, commit in (("original",os.environ["ORIGINAL_SHA"]),("historical",os.environ["HISTORICAL_SHA"]),("modified",os.environ["GITHUB_SHA"])):
-              info[kind] = {"commit":commit,"sha256":hashlib.sha256((root/"stage10b-bins"/kind).read_bytes()).hexdigest(),
-                            "version":(root/"stage10b"/("version-"+kind+".txt")).read_text().strip()}
-          (root/"stage10b"/"build-identity.json").write_text(json.dumps(info,indent=2))
-          print(json.dumps(info,indent=2))
-          PY
+        run: bash .github/scripts/rc2-qualification/stage10-build-compat.sh
       - name: Directed O/M/R compatibility, including OFF without BlockIndexing
         shell: bash
         timeout-minutes: 28
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 1550s python3 "$1" --original "$2" --historical "$3" --candidate "$4" --work "$5" --reports "$6"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-compat.py" "$RUNNER_TEMP/stage10b-bins/original" "$RUNNER_TEMP/stage10b-bins/historical" "$RUNNER_TEMP/stage10b-bins/modified" "$RUNNER_TEMP/stage10b-work" "$RUNNER_TEMP/stage10b" 2>&1 | tee "$RUNNER_TEMP/stage10b/matrix.log"
-          grep -Fx 'FINAL: O/M/R pair matrix 18/18 PASS' "$RUNNER_TEMP/stage10b/matrix.log"
+        run: bash .github/scripts/rc2-qualification/stage10-compat.sh
       - name: Clean rollback with unique generations and same home
         shell: bash
         timeout-minutes: 8
         if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --original "$2" --modified "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rolling-r-rollback-unique.py" "$RUNNER_TEMP/stage10b-bins/original" "$RUNNER_TEMP/stage10b-bins/modified" "$RUNNER_TEMP/stage10b-rollback" "$RUNNER_TEMP/stage10b" 2>&1 | tee "$RUNNER_TEMP/stage10b/rollback.log"
-          grep -Fx 'FINAL: unique rollback PASS' "$RUNNER_TEMP/stage10b/rollback.log"
+        run: bash .github/scripts/rc2-qualification/stage10-rollback.sh
       - name: Weak hint, encryption, temp, metadata and rename regressions
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          set -euo pipefail
-          go test -p 2 -count=1 -v -timeout 8m -run '^Test(RollingFinderCopier|WeakHash|WeakHintsInherited|WalkWeakSignaturePolicy|HandleFileWithTemp|Encrypted|EnDecrypt|ClusterConfigEncrypted|DeletedNotLocallyChangedReceiveEncrypted|IndexReceiptMetadataFailure|PullCaseOnlyRename|PullRenameVerifiedFallback|TempLifecycle)' ./lib/model ./lib/protocol ./lib/scanner ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/stage10b/regressions.log"
-          for name in TestRollingFinderCopier TestWeakHashTempReuseWhileSearchOff TestWeakHashMergeGeometryAndUnknownFields TestWalkWeakSignaturePolicy TestHandleFileWithTemp TestEncryptedFileInfoConsistency TestEncryptedShortResponse TestClusterConfigEncrypted TestIndexReceiptMetadataFailure TestPullCaseOnlyRenameRecovery TestPullRenameVerifiedFallback; do
-            grep -q "^--- PASS: $name " "$RUNNER_TEMP/stage10b/regressions.log"
-          done
+        run: bash .github/scripts/rc2-qualification/stage10-regressions.sh
       - name: Preserve compatibility evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -466,16 +199,7 @@ jobs:
           cache: true
       - name: Independent oracle, measured I/O, transport, prediction and K3
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/stage10c"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/stage10c/source.txt"
-          go version | tee "$RUNNER_TEMP/stage10c/go-version.txt"
-          go test -p 2 -race -count=3 -v -timeout 10m -run '^Test(RC2Stage10Finder|Finder|WalkWeakSignaturePolicy|RollingFinderCopier|PreferredRollingCandidate|RollingCandidateOrder|StandardBlockPullReorderer|RequestCancellationRetiresAwaiting|RequestLimiterTCPResponses|RequestLimiterOutstandingResponses|PullGeneration|NativeVerifiedWrite|RollingFinderGenerationAfterScan|RollingFinderSourceCloseFailure|RollingFinderDeadlineRemainder)' ./lib/model ./lib/weakhash ./lib/scanner ./lib/protocol 2>&1 | tee "$RUNNER_TEMP/stage10c/tests.log"
-          for name in TestRC2Stage10FinderOracle TestRC2Stage10FinderMeasuredIO TestFinderFirstTenAndBudgets TestFinderIndependentReadChunks TestWalkWeakSignaturePolicy TestPreferredRollingCandidate TestRollingCandidateOrder TestStandardBlockPullReordererPreparedDevices TestRequestCancellationRetiresAwaiting TestRequestLimiterTCPResponses TestNativeVerifiedWriteExternalMutationBoundary TestPullGenerationDuringRename TestRollingFinderGenerationAfterScan TestRollingFinderSourceCloseFailure; do
-            test "$(grep -c "^--- PASS: $name " "$RUNNER_TEMP/stage10c/tests.log")" = 3
-          done
+        run: bash .github/scripts/rc2-qualification/stage10-calculations.sh
       - name: Preserve calculation and transport evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -503,42 +227,14 @@ jobs:
           cache: true
       - name: Build exact GUI candidate and old backend
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/stage11-browser" "$RUNNER_TEMP/stage11-browser-bins"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/stage11-browser/source.txt"
-          go version | tee "$RUNNER_TEMP/stage11-browser/go-version.txt"
-          git worktree add --detach "$RUNNER_TEMP/stage11-browser-old" "$ORIGINAL_SHA"
-          go run build.go assets
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/stage11-browser-bins/candidate" ./cmd/syncthing
-          (
-            cd "$RUNNER_TEMP/stage11-browser-old"
-            test "$(git rev-parse HEAD)" = "$ORIGINAL_SHA"
-            git rev-parse HEAD | tee "$RUNNER_TEMP/stage11-browser/old-source.txt"
-            go run build.go assets
-            go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0" -o "$RUNNER_TEMP/stage11-browser-bins/original" ./cmd/syncthing
-          )
-          for binary in "$RUNNER_TEMP/stage11-browser-bins/"*; do
-            "$binary" --version | tee -a "$RUNNER_TEMP/stage11-browser/versions.txt"
-            sha256sum "$binary" | tee -a "$RUNNER_TEMP/stage11-browser/sha256.txt"
-          done
+        run: bash .github/scripts/rc2-qualification/stage11-build-browser.sh
       - name: Install pinned browser harness
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/stage11-pw"
-          "$RUNNER_TEMP/stage11-pw/bin/pip" install playwright==1.56.0
-          "$RUNNER_TEMP/stage11-pw/bin/python" -m playwright install chromium
-          "$RUNNER_TEMP/stage11-pw/bin/pip" freeze | tee "$RUNNER_TEMP/stage11-browser/python-packages.txt"
+        run: bash .github/scripts/rc2-qualification/stage11-install-browser.sh
       - name: Actual Chromium DOM, accessibility, EN/RU and original backend
         shell: bash
         timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/stage11-pw/bin/python" .github/scripts/rc2-stage11-browser.py --candidate "$RUNNER_TEMP/stage11-browser-bins/candidate" --original "$RUNNER_TEMP/stage11-browser-bins/original" --assets "$GITHUB_WORKSPACE/gui" --work "$RUNNER_TEMP/stage11-browser-work" --reports "$RUNNER_TEMP/stage11-browser" 2>&1 | tee "$RUNNER_TEMP/stage11-browser/browser.log"
-          grep -Fx 'FINAL: real GUI 34/34 PASS' "$RUNNER_TEMP/stage11-browser/browser.log"
-          grep -Fx 'FINAL: actual threshold forms 4/4 PASS' "$RUNNER_TEMP/stage11-browser/browser.log"
+        run: bash .github/scripts/rc2-qualification/stage11-browser.sh
       - name: Preserve DOM, AX and screenshot evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -567,106 +263,10 @@ jobs:
           cache: true
       - name: Compare exact revisions using identical harnesses
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          reports="$RUNNER_TEMP/stage11-cost"
-          mkdir -p "$reports"
-          {
-            go version
-            go env GOOS GOARCH CGO_ENABLED CC
-            uname -a
-            grep -m1 'model name' /proc/cpuinfo
-            git rev-parse HEAD
-          } | tee "$reports/environment.txt"
-          git worktree add --detach "$RUNNER_TEMP/stage11-before" "$BEFORE_M3"
-          git worktree add --detach "$RUNNER_TEMP/stage11-native-before" "$NATIVE_BASE"
-          cp lib/model/rc2_stage11_cost_test.go "$RUNNER_TEMP/stage11-before/lib/model/"
-          cp lib/model/rolling_memory_test.go "$RUNNER_TEMP/stage11-native-before/lib/model/"
-          sha256sum lib/model/rc2_stage11_cost_test.go "$RUNNER_TEMP/stage11-before/lib/model/rc2_stage11_cost_test.go" lib/model/rolling_memory_test.go "$RUNNER_TEMP/stage11-native-before/lib/model/rolling_memory_test.go" | tee "$reports/harness-sha256.txt"
-          (
-            cd "$RUNNER_TEMP/stage11-before"
-            test "$(git rev-parse HEAD)" = "$BEFORE_M3"
-            go test -p 2 -c -o "$RUNNER_TEMP/stage11-before.test" ./lib/model
-          )
-          (
-            cd "$RUNNER_TEMP/stage11-native-before"
-            test "$(git rev-parse HEAD)" = "$NATIVE_BASE"
-            go test -p 2 -c -o "$RUNNER_TEMP/stage11-native-before.test" ./lib/model
-          )
-          go test -p 2 -c -o "$RUNNER_TEMP/stage11-current.test" ./lib/model
-          printf 'progress baseline=%s\nnative baseline=%s\ncandidate=%s\n' "$BEFORE_M3" "$NATIVE_BASE" "$GITHUB_SHA" | tee "$reports/revisions.txt"
-          for rep in 1 2 3; do
-            order="before current"
-            if [ "$rep" = 2 ]; then order="current before"; fi
-            for kind in $order; do
-              dir="$GITHUB_WORKSPACE"
-              if [ "$kind" = before ]; then dir="$RUNNER_TEMP/stage11-before"; fi
-              (
-                cd "$dir"
-                "$RUNNER_TEMP/stage11-$kind.test" -test.run '^$' -test.bench '^BenchmarkRC2Stage11ProgressCost$' -test.benchtime=200x -test.benchmem -test.cpu=1 -test.timeout=4m
-              ) 2>&1 | tee "$reports/progress-$kind-$rep.txt"
-              test "$(grep -c '^BenchmarkRC2Stage11ProgressCost/' "$reports/progress-$kind-$rep.txt")" = 29
-            done
-            for kind in $order; do
-              dir="$GITHUB_WORKSPACE"
-              binary="$RUNNER_TEMP/stage11-current.test"
-              if [ "$kind" = before ]; then dir="$RUNNER_TEMP/stage11-native-before"; binary="$RUNNER_TEMP/stage11-native-before.test"; fi
-              (
-                cd "$dir"
-                /usr/bin/time -f 'max_rss_kib=%M elapsed_s=%e user_s=%U system_s=%S' "$binary" -test.run '^$' -test.bench '^BenchmarkRHNativeMiss$' -test.benchtime=100ms -test.benchmem -test.cpu=1 -test.timeout=3m
-              ) 2>&1 | tee "$reports/native-$kind-$rep.txt"
-              test "$(grep -c '^BenchmarkRHNativeMiss/' "$reports/native-$kind-$rep.txt")" = 2
-            done
-          done
+        run: bash .github/scripts/rc2-qualification/stage11-progress-cost.sh
       - name: Summarize all measured cases with three independent repetitions
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import csv, pathlib, os, statistics
-          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "stage11-cost"
-          rows = {}
-          for family, expected in (("progress",29),("native",2)):
-              for kind in ("before","current"):
-                  for rep in (1,2,3):
-                      path = root / f"{family}-{kind}-{rep}.txt"
-                      count = 0
-                      pending = None
-                      names = set()
-                      for line in path.read_text().splitlines():
-                          parts = line.split()
-                          if not parts:
-                              continue
-                          if parts[0].startswith("Benchmark"):
-                              assert pending is None, (path,pending,parts)
-                              pending = parts.pop(0).rsplit("-",1)[0]
-                          if pending is None or not parts or not parts[0].isdigit() or "ns/op" not in parts:
-                              continue
-                          assert len(parts) % 2 == 1 and int(parts[0]) > 0, (path,parts)
-                          metrics = {parts[i+1]:float(parts[i]) for i in range(1,len(parts),2)}
-                          required = {"ns/op","B/op","allocs/op"}
-                          if family == "progress":
-                              required |= {"mean-mutex-ns","p95-mutex-ns"}
-                          assert required <= metrics.keys(), (path,pending,metrics)
-                          assert pending not in names, (path,pending)
-                          names.add(pending)
-                          for key, val in metrics.items():
-                              rows.setdefault((family,pending,kind,key),[]).append(val)
-                          count += 1
-                          pending = None
-                      assert pending is None and count == expected, (path,count,pending)
-          with (root/"summary.csv").open("w",newline="") as stream:
-              w = csv.writer(stream)
-              w.writerow(["family","case","revision","unit","min","median","max","samples"])
-              for (family,name,kind,key), vals in sorted(rows.items()):
-                  assert len(vals)==3, (name,kind,key,vals)
-                  row=[family,name,kind,key,min(vals),statistics.median(vals),max(vals),";".join(map(str,vals))]
-                  w.writerow(row)
-                  if key in ("mean-mutex-ns","p95-mutex-ns") or family=="native":
-                      print("COST_SUMMARY", *row)
-          print("FINAL: comparable progress 29x2x3 and native 2x2x3 PASS")
-          PY
+        run: python3 .github/scripts/rc2-qualification/stage11-summarize-cost.py
       - name: Preserve comparable cost evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -694,50 +294,14 @@ jobs:
           cache: true
       - name: Native SQLite transaction and WAL measurements
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/stage11-small" "$RUNNER_TEMP/stage11-small-bins"
-          {
-            git rev-parse HEAD
-            go version
-            go env GOOS GOARCH CGO_ENABLED
-            uname -a
-            grep -m1 'model name' /proc/cpuinfo
-            go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
-          } | tee "$RUNNER_TEMP/stage11-small/environment.txt"
-          go test -p 2 -v -count=3 -timeout=5m -run '^TestRC2Stage11KVCost$' ./internal/db/sqlite 2>&1 | tee "$RUNNER_TEMP/stage11-small/kv.log"
-          test "$(grep -c 'KV_COST intent=false files=64' "$RUNNER_TEMP/stage11-small/kv.log")" = 3
-          test "$(grep -c 'KV_COST intent=true files=64' "$RUNNER_TEMP/stage11-small/kv.log")" = 3
+        run: bash .github/scripts/rc2-qualification/stage11-sqlite-cost.sh
       - name: Build exact O and R for small-file stand
         shell: bash
-        run: |
-          set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/stage11-small-old" "$ORIGINAL_SHA"
-          (
-            cd "$RUNNER_TEMP/stage11-small-old"
-            test "$(git rev-parse HEAD)" = "$ORIGINAL_SHA"
-            git rev-parse HEAD | tee "$RUNNER_TEMP/stage11-small/old-source.txt"
-            go run build.go assets
-            go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0" -o "$RUNNER_TEMP/stage11-small-bins/original" ./cmd/syncthing
-          )
-          go run build.go assets
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/stage11-small-bins/candidate" ./cmd/syncthing
-          for binary in "$RUNNER_TEMP/stage11-small-bins/"*; do
-            "$binary" --version | tee -a "$RUNNER_TEMP/stage11-small/versions.txt"
-            sha256sum "$binary" | tee -a "$RUNNER_TEMP/stage11-small/sha256.txt"
-          done
+        run: bash .github/scripts/rc2-qualification/stage11-build-small.sh
       - name: Three paired small-file TCP trials, two generations each
         shell: bash
         timeout-minutes: 12
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --original "$2" --candidate "$3" --work "$4" --reports "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage11-small-files.py" "$RUNNER_TEMP/stage11-small-bins/original" "$RUNNER_TEMP/stage11-small-bins/candidate" "$RUNNER_TEMP/stage11-small-work" "$RUNNER_TEMP/stage11-small" 2>&1 | tee "$RUNNER_TEMP/stage11-small/tcp.log"
-          grep -Fx 'FINAL: small-file TCP 6/6 PASS' "$RUNNER_TEMP/stage11-small/tcp.log"
+        run: bash .github/scripts/rc2-qualification/stage11-small-tcp.sh
       - name: Preserve SQLite and small-file evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -767,15 +331,7 @@ jobs:
         id: q_1
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/d3-directory"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/d3-directory/source.txt"
-          go version | tee "$RUNNER_TEMP/d3-directory/go-version.txt"
-          go run build.go assets
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$RUNNER_TEMP/d3-syncthing" ./cmd/syncthing
-          sha256sum "$RUNNER_TEMP/d3-syncthing" | tee "$RUNNER_TEMP/d3-directory/binary-sha256.txt"
+        run: bash .github/scripts/rc2-qualification/build-shared-tcp.sh
       - name: Preserve shared TCP binary identity
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -789,16 +345,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/d3-directory-0"
-          cp "$RUNNER_TEMP/d3-directory/"{source,go-version,binary-sha256}.txt "$RUNNER_TEMP/d3-directory-0/"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4" --threshold "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/d3-directory-0-work" "$RUNNER_TEMP/d3-directory-0" 0 2>&1 | tee "$RUNNER_TEMP/d3-directory-0/test.log"
-          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/d3-directory-0/test.log"
+        run: bash .github/scripts/rc2-qualification/test-directory-transition.sh d3 0
       - name: D3 RH 0 / Preserve D3.1 evidence even on FAIL
         id: q_3
         if: ${{ always() }}
@@ -813,16 +360,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/d3-directory-1"
-          cp "$RUNNER_TEMP/d3-directory/"{source,go-version,binary-sha256}.txt "$RUNNER_TEMP/d3-directory-1/"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4" --threshold "$5"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/d3-directory-1-work" "$RUNNER_TEMP/d3-directory-1" 1 2>&1 | tee "$RUNNER_TEMP/d3-directory-1/test.log"
-          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/d3-directory-1/test.log"
+        run: bash .github/scripts/rc2-qualification/test-directory-transition.sh d3 1
       - name: D3 RH 1 / Preserve D3.1 evidence even on FAIL
         id: q_5
         if: ${{ always() }}
@@ -837,16 +375,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/audit048-directory-0"
-          cp "$RUNNER_TEMP/d3-directory/"{source,go-version,binary-sha256}.txt "$RUNNER_TEMP/audit048-directory-0/"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4" --threshold "$5" --audit-same-content
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit048-directory-0-work" "$RUNNER_TEMP/audit048-directory-0" 0 2>&1 | tee "$RUNNER_TEMP/audit048-directory-0/test.log"
-          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/audit048-directory-0/test.log"
+        run: bash .github/scripts/rc2-qualification/test-directory-transition.sh audit 0
       - name: Audit 048-1 RH 0 / Preserve D3.1 evidence even on FAIL
         id: q_7
         if: ${{ always() }}
@@ -861,16 +390,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/audit048-directory-1"
-          cp "$RUNNER_TEMP/d3-directory/"{source,go-version,binary-sha256}.txt "$RUNNER_TEMP/audit048-directory-1/"
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4" --threshold "$5" --audit-same-content
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-d3-directory.py" "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit048-directory-1-work" "$RUNNER_TEMP/audit048-directory-1" 1 2>&1 | tee "$RUNNER_TEMP/audit048-directory-1/test.log"
-          grep -Fx 'FINAL: TestPullDirectoryToFileIntent PASS' "$RUNNER_TEMP/audit048-directory-1/test.log"
+        run: bash .github/scripts/rc2-qualification/test-directory-transition.sh audit 1
       - name: Audit 048-1 RH 1 / Preserve D3.1 evidence even on FAIL
         id: q_9
         if: ${{ always() }}
@@ -884,28 +404,13 @@ jobs:
         id: q_10
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/audit052-rest"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/audit052-rest/source.txt"
-          go version | tee "$RUNNER_TEMP/audit052-rest/go-version.txt"
-          cp "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit052-syncthing"
-          cmp "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit052-syncthing"
-          sha256sum "$RUNNER_TEMP/audit052-syncthing" | tee "$RUNNER_TEMP/audit052-rest/binary-sha256.txt"
+        run: bash .github/scripts/rc2-qualification/audit052-prepare.sh
       - name: Audit 052 REST / Actual REST stale restore and runner reconciliation
         id: q_11
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' && steps.q_10.outcome == 'success' }}
         shell: bash
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 420s python3 "$1" --binary "$2" --work "$3" --reports "$4"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-audit052-rest.py" "$RUNNER_TEMP/audit052-syncthing" "$RUNNER_TEMP/audit052-rest-work" "$RUNNER_TEMP/audit052-rest" 2>&1 | tee "$RUNNER_TEMP/audit052-rest/test.log"
-          grep -Fx 'FINAL: Audit052REST PASS' "$RUNNER_TEMP/audit052-rest/test.log"
+        run: bash .github/scripts/rc2-qualification/audit052-rest.sh
       - name: Audit 052 REST / Preserve REST evidence
         id: q_12
         if: ${{ always() }}
@@ -919,27 +424,13 @@ jobs:
         id: q_13
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/audit053"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/audit053/source.txt"
-          python3 .github/scripts/rc2-audit053-diagnostics.py | tee "$RUNNER_TEMP/audit053/diagnostics.log"
-          cp "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit053-syncthing"
-          cmp "$RUNNER_TEMP/d3-syncthing" "$RUNNER_TEMP/audit053-syncthing"
-          sha256sum "$RUNNER_TEMP/audit053-syncthing" | tee "$RUNNER_TEMP/audit053/binary-sha256.txt"
+        run: bash .github/scripts/rc2-qualification/audit053-prepare.sh
       - name: Audit 053 diagnostics / Nested type transition and correlated Finder evidence
         id: q_14
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && steps.q_1.outcome == 'success' && steps.q_13.outcome == 'success' }}
         shell: bash
         timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          sudo unshare --net -- bash -c '
-            set -eu
-            ip link set lo up
-            exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 540s python3 "$1" --binary "$2" --work "$3" --reports "$4"
-          ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-audit053-directory.py" "$RUNNER_TEMP/audit053-syncthing" "$RUNNER_TEMP/audit053-work" "$RUNNER_TEMP/audit053" 2>&1 | tee "$RUNNER_TEMP/audit053/test.log"
+        run: bash .github/scripts/rc2-qualification/audit053-directory.sh
       - name: Audit 053 diagnostics / Preserve diagnostic evidence
         id: q_15
         if: ${{ always() }}
@@ -956,13 +447,13 @@ jobs:
     env:
       CGO_ENABLED: '0'
       GOMAXPROCS: '2'
+      # Keep checkout and package verification on exact Git blob line endings.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
     steps:
-      - name: Preserve Git blob line endings (same as manual build)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         with:
@@ -977,11 +468,7 @@ jobs:
         id: q_16
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/audit053-package"
-          python .github/scripts/rc2-audit053-package.py --root "$GITHUB_WORKSPACE" --reports "$RUNNER_TEMP/audit053-package" | tee "$RUNNER_TEMP/audit053-package/test.log"
+        run: bash .github/scripts/rc2-qualification/audit053-package.sh
       - name: Audit 053 package / Preserve test report only
         id: q_17
         if: ${{ always() }}
@@ -995,31 +482,7 @@ jobs:
         id: q_18
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'd3-types'
-          New-Item -ItemType Directory -Path $reports -Force | Out-Null
-          git rev-parse HEAD | Set-Content "$reports/source.txt"
-          go version | Set-Content "$reports/go-version.txt"
-          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier|TestInstallRecoveryRescanNewTicket|TestInstallRecoveryRescanRetryTimer|TestRollingFinderSourceCloseFailure|TestPullDeletionIOFailure|TestTemporarySyncCloseErrors|TestNativeVerifiedWriteAfterSourceMutation|TestNativeVerifiedWriteExternalMutationBoundary|TestPullGenerationDuringRename|TestPullGenerationBeforeInstall|TestRequestLimiterLifecycle|TestRequestLimiterOutstandingResponses|TestRequestLimiterTCPResponses|TestDeviceDownloadStateFolderLifecycle|TestProgressEmitterFolderResubscribe|TestProgressEmitterRegistrationCadence|TestProgressEmitterTCPFolderLifecycle|TestProgressEmitterIncomingPromotion|TestProgressEmitterOutgoingPromotionGate|TestProgressEmitterBlockedSendDisable|TestProgressEmitterInterruptedForget|TestPullRenameVerifiedFallback|TestPullCaseOnlyRenameRejectsChangedSource|TestPullCaseOnlyRenameRecovery|TestIndexReceiptMetadataFailure|TestIndexReceiptReusedAndZeroThroughCommit|TestIndexReceiptRenamePair|TestIndexReceiptSources|TestRollingFinderWriteDeadline|TestRollingFinderDeadlineRemainder|TestRollingFinderBlockedDiagnostic|TestRollingFinderHeartbeat|TestRollingCoordinatorTimeout)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
-          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer', 'TestRollingFinderSourceCloseFailure', 'TestPullDeletionIOFailure', 'TestTemporarySyncCloseErrors', 'TestNativeVerifiedWriteAfterSourceMutation', 'TestNativeVerifiedWriteExternalMutationBoundary', 'TestPullGenerationDuringRename', 'TestPullGenerationBeforeInstall', 'TestRequestLimiterLifecycle', 'TestRequestLimiterOutstandingResponses', 'TestRequestLimiterTCPResponses', 'TestDeviceDownloadStateFolderLifecycle', 'TestProgressEmitterFolderResubscribe', 'TestProgressEmitterRegistrationCadence', 'TestProgressEmitterTCPFolderLifecycle', 'TestProgressEmitterIncomingPromotion', 'TestProgressEmitterOutgoingPromotionGate', 'TestProgressEmitterBlockedSendDisable', 'TestProgressEmitterInterruptedForget', 'TestPullRenameVerifiedFallback', 'TestPullCaseOnlyRenameRejectsChangedSource', 'TestPullCaseOnlyRenameRecovery', 'TestIndexReceiptMetadataFailure', 'TestIndexReceiptReusedAndZeroThroughCommit', 'TestIndexReceiptRenamePair', 'TestIndexReceiptSources', 'TestRollingFinderWriteDeadline', 'TestRollingFinderDeadlineRemainder', 'TestRollingFinderBlockedDiagnostic', 'TestRollingFinderHeartbeat', 'TestRollingCoordinatorTimeout')) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
-          }
-          go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchive(SameSecond|Rollback|CopyReserve|CopyFaults)$' ./lib/versioner 2>&1 | Tee-Object "$reports/archive.log"
-          if ($LASTEXITCODE -ne 0) { throw "Archive qualification failed" }
-          foreach ($test in @('TestReplacementArchiveSameSecond', 'TestReplacementArchiveRollback', 'TestReplacementArchiveCopyReserve', 'TestReplacementArchiveCopyFaults')) {
-            if (-not (Select-String -Path "$reports/archive.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
-          }
-          if ($env:RUNNER_OS -eq 'Linux') {
-            $env:ST_RC2_REQUIRE_CROSS_VOLUME = '1'
-            go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchiveCrossVolume$' ./lib/versioner 2>&1 | Tee-Object "$reports/cross-volume.log"
-            if ($LASTEXITCODE -ne 0) { throw "Native cross-volume qualification failed" }
-            if (-not (Select-String -Path "$reports/cross-volume.log" -Pattern '^--- PASS: TestReplacementArchiveCrossVolume ')) { throw "Missing native cross-volume PASS" }
-          }
-          go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"
-          if ($LASTEXITCODE -ne 0) { throw "Repeated ignored-child test failed" }
-          if (@(Select-String -Path "$reports/ignored-child-repeats.log" -Pattern '^    --- PASS: TestInstallTypeTransitionRecovery/ignored-child ').Count -ne 10) { throw "Missing ten ignored-child PASS results" }
+        run: '& ./.github/scripts/rc2-qualification/d3-native.ps1'
       - name: D3 native / Preserve native type transition evidence
         id: q_19
         if: ${{ always() }}
@@ -1035,25 +498,7 @@ jobs:
         shell: pwsh
         env:
           RISK: 048-2
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'audit048-2'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          if ($env:RISK -eq '048-2') {
-            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
-            $pkg = './lib/model'
-          } elseif ($env:RISK -eq '048-4') {
-            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions','TestAudit056EarlyRestoreCopy')
-            $pkg = './lib/versioner'
-          } else { throw "Unknown risk" }
-          $pattern = "^(" + ($tests -join "|") + ")$"
-          go test -p 2 -count=1 -v -timeout 8m -run $pattern $pkg 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Regression failed: $env:RISK" }
-          foreach ($test in $tests) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing expected test PASS: $test" }
-          }
+        run: '& ./.github/scripts/rc2-qualification/audit048-risk.ps1'
       - name: Audit 048-2 / Preserve regression evidence
         id: q_21
         if: ${{ always() }}
@@ -1069,25 +514,7 @@ jobs:
         shell: pwsh
         env:
           RISK: 048-4
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'audit048-4'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          if ($env:RISK -eq '048-2') {
-            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
-            $pkg = './lib/model'
-          } elseif ($env:RISK -eq '048-4') {
-            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions','TestAudit056EarlyRestoreCopy')
-            $pkg = './lib/versioner'
-          } else { throw "Unknown risk" }
-          $pattern = "^(" + ($tests -join "|") + ")$"
-          go test -p 2 -count=1 -v -timeout 8m -run $pattern $pkg 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Regression failed: $env:RISK" }
-          foreach ($test in $tests) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing expected test PASS: $test" }
-          }
+        run: '& ./.github/scripts/rc2-qualification/audit048-risk.ps1'
       - name: Audit 048-4 / Preserve regression evidence
         id: q_23
         if: ${{ always() }}
@@ -1103,17 +530,7 @@ jobs:
         shell: bash
         env:
           CGO_ENABLED: '1'
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/d3-rescan"
-          git rev-parse HEAD | tee "$RUNNER_TEMP/d3-rescan/source.txt"
-          go version | tee "$RUNNER_TEMP/d3-rescan/go-version.txt"
-          cp .github/scripts/rc2-d3-forced-rescan_test.go lib/model/rc2_d3_forced_rescan_test.go
-          gofmt -w lib/model/rc2_d3_forced_rescan_test.go
-          git diff --exit-code
-          go test -p 2 -race -count=1 -v -timeout 5m -run '^TestForcedRescanWhileInstallPending$' ./lib/model 2>&1 | tee "$RUNNER_TEMP/d3-rescan/test.log"
-          grep -q '^--- PASS: TestForcedRescanWhileInstallPending ' "$RUNNER_TEMP/d3-rescan/test.log"
+        run: bash .github/scripts/rc2-qualification/d3-forced-rescan.sh
       - name: D3 forced rescan / Preserve D3.2 evidence even on FAIL
         id: q_25
         if: ${{ always() }}
@@ -1134,13 +551,13 @@ jobs:
     env:
       CGO_ENABLED: ${{ matrix.cgo }}
       GOMAXPROCS: '2'
+      # Keep checkout and package verification on exact Git blob line endings.
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
     steps:
-      - name: Preserve Git blob line endings (same as manual build)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config --global core.autocrlf false
-          git config --global core.eol lf
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
         with:
@@ -1155,11 +572,7 @@ jobs:
         id: q_26
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.cgo == '0' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/audit053-package"
-          python .github/scripts/rc2-audit053-package.py --root "$GITHUB_WORKSPACE" --reports "$RUNNER_TEMP/audit053-package" | tee "$RUNNER_TEMP/audit053-package/test.log"
+        run: bash .github/scripts/rc2-qualification/audit053-package.sh
       - name: Audit 053 package / Preserve test report only
         id: q_27
         if: ${{ always() && matrix.cgo == '0' }}
@@ -1173,43 +586,7 @@ jobs:
         id: q_28
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'stage11-windows'
-          New-Item -ItemType Directory -Force $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
-          "Native test volume: $($drive.Name) filesystem=$($drive.DriveFormat)" | Tee-Object "$reports/environment.txt"
-          if ($drive.DriveFormat -ne 'NTFS') { throw "NOT TESTED: native NTFS unavailable" }
-          if ($env:CGO_ENABLED -eq '1') {
-            if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-              if (Test-Path 'C:\mingw64\bin\gcc.exe') { $env:PATH = "C:\mingw64\bin;$env:PATH" }
-            }
-            if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "NOT TESTED: GCC unavailable" }
-            gcc --version | Tee-Object -Append "$reports/environment.txt"
-          }
-          go env GOOS GOARCH CGO_ENABLED CC | Tee-Object -Append "$reports/environment.txt"
-          if ((go env GOOS) -ne 'windows' -or (go env GOARCH) -ne 'amd64' -or (go env CGO_ENABLED) -ne $env:CGO_ENABLED) { throw "NOT TESTED: backend environment mismatch" }
-          $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
-          if ($LASTEXITCODE -ne 0) { throw "go list failed" }
-          if ($env:CGO_ENABLED -eq '1' -and ($files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go')) { throw "CGO backend not selected" }
-          if ($env:CGO_ENABLED -eq '0' -and ($files -notmatch 'db_open_nocgo.go' -or $files -match 'db_open_cgo.go')) { throw "modernc backend not selected" }
-          $files | Tee-Object -Append "$reports/environment.txt"
-          go test -p 2 -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore 2>&1 | Tee-Object "$reports/tests.log"
-          if ($LASTEXITCODE -ne 0) { throw "Windows regressions failed" }
-          go test -p 2 -count=3 -v -timeout=5m -run '^Test(ProgressEmitterBlockedSendDisable|RC2Stage10CancelOwnership|RC2Stage10FinderMeasuredIO)$' ./lib/model 2>&1 | Tee-Object "$reports/targeted.log"
-          if ($LASTEXITCODE -ne 0) { throw "Windows targeted tests failed" }
-          foreach ($name in @('TestProgressEmitterBlockedSendDisable','TestRC2Stage10CancelOwnership','TestRC2Stage10FinderMeasuredIO')) {
-            if (@(Select-String -Path "$reports/targeted.log" -Pattern "^--- PASS: $name ").Count -ne 3) { throw "Missing repeated PASS: $name" }
-          }
-          go run build.go assets
-          if ($LASTEXITCODE -ne 0) { throw "Assets failed" }
-          go build -p 2 -trimpath -ldflags "-X github.com/syncthing/syncthing/lib/build.Version=v2.2.0-rh" -o "$env:RUNNER_TEMP/stage11-test.exe" ./cmd/syncthing
-          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
-          & "$env:RUNNER_TEMP/stage11-test.exe" --version | Tee-Object "$reports/version.txt"
-          if ($LASTEXITCODE -ne 0) { throw "Version failed" }
-          Get-FileHash -Algorithm SHA256 "$env:RUNNER_TEMP/stage11-test.exe" | Format-List | Out-File "$reports/binary-sha256.txt"
+        run: '& ./.github/scripts/rc2-qualification/stage11-windows.ps1'
       - name: Stage 11 / Preserve Windows backend evidence
         id: q_29
         if: ${{ always() }}
@@ -1223,31 +600,7 @@ jobs:
         id: q_30
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && matrix.cgo == '0' }}
         shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'd3-types'
-          New-Item -ItemType Directory -Path $reports -Force | Out-Null
-          git rev-parse HEAD | Set-Content "$reports/source.txt"
-          go version | Set-Content "$reports/go-version.txt"
-          go test -p 2 -count=1 -v -timeout 5m -run '^(TestInstallTypeTransitionRecovery|TestInstallRecoveryMtimeBoundary|TestInstallRecoveryExactGrant|TestInstallRecoveryCommitBoundaries|TestInstallRecoveryRevertBarrier|TestInstallRecoveryRescanNewTicket|TestInstallRecoveryRescanRetryTimer|TestRollingFinderSourceCloseFailure|TestPullDeletionIOFailure|TestTemporarySyncCloseErrors|TestNativeVerifiedWriteAfterSourceMutation|TestNativeVerifiedWriteExternalMutationBoundary|TestPullGenerationDuringRename|TestPullGenerationBeforeInstall|TestRequestLimiterLifecycle|TestRequestLimiterOutstandingResponses|TestRequestLimiterTCPResponses|TestDeviceDownloadStateFolderLifecycle|TestProgressEmitterFolderResubscribe|TestProgressEmitterRegistrationCadence|TestProgressEmitterTCPFolderLifecycle|TestProgressEmitterIncomingPromotion|TestProgressEmitterOutgoingPromotionGate|TestProgressEmitterBlockedSendDisable|TestProgressEmitterInterruptedForget|TestPullRenameVerifiedFallback|TestPullCaseOnlyRenameRejectsChangedSource|TestPullCaseOnlyRenameRecovery|TestIndexReceiptMetadataFailure|TestIndexReceiptReusedAndZeroThroughCommit|TestIndexReceiptRenamePair|TestIndexReceiptSources|TestRollingFinderWriteDeadline|TestRollingFinderDeadlineRemainder|TestRollingFinderBlockedDiagnostic|TestRollingFinderHeartbeat|TestRollingCoordinatorTimeout)$' ./lib/model 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Type transition test failed" }
-          foreach ($test in @('TestInstallTypeTransitionRecovery', 'TestInstallRecoveryMtimeBoundary', 'TestInstallRecoveryExactGrant', 'TestInstallRecoveryCommitBoundaries', 'TestInstallRecoveryRevertBarrier', 'TestInstallRecoveryRescanNewTicket', 'TestInstallRecoveryRescanRetryTimer', 'TestRollingFinderSourceCloseFailure', 'TestPullDeletionIOFailure', 'TestTemporarySyncCloseErrors', 'TestNativeVerifiedWriteAfterSourceMutation', 'TestNativeVerifiedWriteExternalMutationBoundary', 'TestPullGenerationDuringRename', 'TestPullGenerationBeforeInstall', 'TestRequestLimiterLifecycle', 'TestRequestLimiterOutstandingResponses', 'TestRequestLimiterTCPResponses', 'TestDeviceDownloadStateFolderLifecycle', 'TestProgressEmitterFolderResubscribe', 'TestProgressEmitterRegistrationCadence', 'TestProgressEmitterTCPFolderLifecycle', 'TestProgressEmitterIncomingPromotion', 'TestProgressEmitterOutgoingPromotionGate', 'TestProgressEmitterBlockedSendDisable', 'TestProgressEmitterInterruptedForget', 'TestPullRenameVerifiedFallback', 'TestPullCaseOnlyRenameRejectsChangedSource', 'TestPullCaseOnlyRenameRecovery', 'TestIndexReceiptMetadataFailure', 'TestIndexReceiptReusedAndZeroThroughCommit', 'TestIndexReceiptRenamePair', 'TestIndexReceiptSources', 'TestRollingFinderWriteDeadline', 'TestRollingFinderDeadlineRemainder', 'TestRollingFinderBlockedDiagnostic', 'TestRollingFinderHeartbeat', 'TestRollingCoordinatorTimeout')) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
-          }
-          go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchive(SameSecond|Rollback|CopyReserve|CopyFaults)$' ./lib/versioner 2>&1 | Tee-Object "$reports/archive.log"
-          if ($LASTEXITCODE -ne 0) { throw "Archive qualification failed" }
-          foreach ($test in @('TestReplacementArchiveSameSecond', 'TestReplacementArchiveRollback', 'TestReplacementArchiveCopyReserve', 'TestReplacementArchiveCopyFaults')) {
-            if (-not (Select-String -Path "$reports/archive.log" -Pattern "^--- PASS: $test ")) { throw "Missing $test PASS" }
-          }
-          if ($env:RUNNER_OS -eq 'Linux') {
-            $env:ST_RC2_REQUIRE_CROSS_VOLUME = '1'
-            go test -p 2 -count=1 -v -timeout 5m -run '^TestReplacementArchiveCrossVolume$' ./lib/versioner 2>&1 | Tee-Object "$reports/cross-volume.log"
-            if ($LASTEXITCODE -ne 0) { throw "Native cross-volume qualification failed" }
-            if (-not (Select-String -Path "$reports/cross-volume.log" -Pattern '^--- PASS: TestReplacementArchiveCrossVolume ')) { throw "Missing native cross-volume PASS" }
-          }
-          go test -p 2 -count=10 -v -timeout 5m -run '^TestInstallTypeTransitionRecovery$/^ignored-child$' ./lib/model 2>&1 | Tee-Object "$reports/ignored-child-repeats.log"
-          if ($LASTEXITCODE -ne 0) { throw "Repeated ignored-child test failed" }
-          if (@(Select-String -Path "$reports/ignored-child-repeats.log" -Pattern '^    --- PASS: TestInstallTypeTransitionRecovery/ignored-child ').Count -ne 10) { throw "Missing ten ignored-child PASS results" }
+        run: '& ./.github/scripts/rc2-qualification/d3-native.ps1'
       - name: D3 native / Preserve native type transition evidence
         id: q_31
         if: ${{ always() && matrix.cgo == '0' }}
@@ -1263,25 +616,7 @@ jobs:
         shell: pwsh
         env:
           RISK: 048-2
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'audit048-2'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          if ($env:RISK -eq '048-2') {
-            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
-            $pkg = './lib/model'
-          } elseif ($env:RISK -eq '048-4') {
-            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions','TestAudit056EarlyRestoreCopy')
-            $pkg = './lib/versioner'
-          } else { throw "Unknown risk" }
-          $pattern = "^(" + ($tests -join "|") + ")$"
-          go test -p 2 -count=1 -v -timeout 8m -run $pattern $pkg 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Regression failed: $env:RISK" }
-          foreach ($test in $tests) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing expected test PASS: $test" }
-          }
+        run: '& ./.github/scripts/rc2-qualification/audit048-risk.ps1'
       - name: Audit 048-2 / Preserve regression evidence
         id: q_33
         if: ${{ always() && matrix.cgo == '0' }}
@@ -1297,25 +632,7 @@ jobs:
         shell: pwsh
         env:
           RISK: 048-4
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'audit048-4'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          if ($env:RISK -eq '048-2') {
-            $tests = @('TestAudit048RenameRetainsModifiedSource','TestAudit048RenameGuardSurvivesReopen','TestAudit053RenameProtectionFault','TestAudit053DirectoryPreparationFailure','TestAudit056ObservedMismatchPreservesSource')
-            $pkg = './lib/model'
-          } elseif ($env:RISK -eq '048-4') {
-            $tests = @('TestAudit048MissingVersionPreservesCurrent','TestAudit048RestoreFaultRetainsBothVersions','TestAudit056EarlyRestoreCopy')
-            $pkg = './lib/versioner'
-          } else { throw "Unknown risk" }
-          $pattern = "^(" + ($tests -join "|") + ")$"
-          go test -p 2 -count=1 -v -timeout 8m -run $pattern $pkg 2>&1 | Tee-Object "$reports/test.log"
-          if ($LASTEXITCODE -ne 0) { throw "Regression failed: $env:RISK" }
-          foreach ($test in $tests) {
-            if (-not (Select-String -Path "$reports/test.log" -Pattern "^--- PASS: $test ")) { throw "Missing expected test PASS: $test" }
-          }
+        run: '& ./.github/scripts/rc2-qualification/audit048-risk.ps1'
       - name: Audit 048-4 / Preserve regression evidence
         id: q_35
         if: ${{ always() && matrix.cgo == '0' }}
@@ -1329,37 +646,7 @@ jobs:
         id: q_36
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && matrix.cgo == '1' }}
         shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'stage10d'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
-          "Native test volume: $($drive.Name) filesystem=$($drive.DriveFormat)" | Tee-Object "$reports/environment.txt"
-          if ($drive.DriveFormat -ne 'NTFS') { throw "NOT TESTED: native NTFS unavailable" }
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            if (Test-Path 'C:\mingw64\bin\gcc.exe') { $env:PATH = "C:\mingw64\bin;$env:PATH" }
-          }
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "NOT TESTED: native GCC unavailable" }
-          gcc --version | Tee-Object -Append "$reports/environment.txt"
-          go env GOOS GOARCH CGO_ENABLED CC | Tee-Object -Append "$reports/environment.txt"
-          if ((go env CGO_ENABLED) -ne '1' -or (go env GOOS) -ne 'windows') { throw "NOT TESTED: CGO/Windows unavailable" }
-          $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
-          if ($LASTEXITCODE -ne 0 -or $files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go') { throw "NOT TESTED: CGO SQLite driver not selected" }
-          $files | Tee-Object -Append "$reports/environment.txt"
-          go test -p 2 -count=1 -v -timeout 12m -run '^Test(RC2Stage10WindowsProcessRecovery|RC2Stage10WindowsLockedInstall|InstallRecoveryCommitBoundaries|InstallRecoveryMtimeBoundary|InstallTypeTransitionRecovery|PullCaseOnlyRenameRecovery|NativeVerifiedWriteExternalMutationBoundary)$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
-          if ($LASTEXITCODE -ne 0) { throw "Native qualification failed" }
-          foreach ($boundary in @('putkv','rename','chtimes','update','deletekv')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_RECOVER after $boundary parent pid=")) { throw "No parent recovery at $boundary" }
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestRC2Stage10WindowsProcessRecovery/$boundary ")) { throw "Missing process boundary PASS: $boundary" }
-          }
-          foreach ($name in @('TestRC2Stage10WindowsProcessRecovery','TestRC2Stage10WindowsLockedInstall','TestInstallRecoveryCommitBoundaries','TestInstallRecoveryMtimeBoundary','TestInstallTypeTransitionRecovery','TestPullCaseOnlyRenameRecovery','TestNativeVerifiedWriteExternalMutationBoundary')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^--- PASS: $name ")) { throw "Missing PASS: $name" }
-          }
-          go test -p 2 -count=1 -v -timeout 8m ./internal/db/sqlite 2>&1 | Tee-Object "$reports/sqlite.log"
-          if ($LASTEXITCODE -ne 0) { throw "SQLite CGO tests failed" }
+        run: '& ./.github/scripts/rc2-qualification/stage10-ntfs.ps1'
       - name: Stage 10d / Preserve Windows evidence
         id: q_37
         if: ${{ always() && matrix.cgo == '1' }}
@@ -1373,63 +660,7 @@ jobs:
         id: q_38
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' && matrix.cgo == '1' }}
         shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw "Wrong source revision" }
-          $reports = Join-Path $env:RUNNER_TEMP 'audit048-3'
-          New-Item -ItemType Directory -Force -Path $reports | Out-Null
-          git rev-parse HEAD | Tee-Object "$reports/source.txt"
-          go version | Tee-Object "$reports/go-version.txt"
-          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:TEMP))
-          "Native test volume: $($drive.Name) filesystem=$($drive.DriveFormat)" | Tee-Object "$reports/environment.txt"
-          if ($drive.DriveFormat -ne 'NTFS') { throw "NOT TESTED: native NTFS unavailable" }
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            if (Test-Path 'C:\mingw64\bin\gcc.exe') { $env:PATH = "C:\mingw64\bin;$env:PATH" }
-          }
-          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) { throw "NOT TESTED: native GCC unavailable" }
-          gcc --version | Tee-Object -Append "$reports/environment.txt"
-          go env GOOS GOARCH CGO_ENABLED CC | Tee-Object -Append "$reports/environment.txt"
-          if ((go env CGO_ENABLED) -ne '1' -or (go env GOOS) -ne 'windows') { throw "NOT TESTED: CGO/Windows unavailable" }
-          $files = go list -f '{{join .GoFiles " "}}' ./internal/db/sqlite
-          if ($LASTEXITCODE -ne 0 -or $files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go') { throw "NOT TESTED: CGO SQLite driver not selected" }
-          $files | Tee-Object -Append "$reports/environment.txt"
-          $secondary = $null
-          foreach ($candidate in [IO.DriveInfo]::GetDrives()) {
-            if ($candidate.Name -ne $drive.Name -and $candidate.IsReady -and $candidate.DriveType -eq 'Fixed' -and $candidate.DriveFormat -eq 'NTFS') {
-              $dir = Join-Path $candidate.RootDirectory.FullName "syncthing-audit053-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-              try {
-                $secondary = (New-Item -ItemType Directory -Path $dir -ErrorAction Stop).FullName
-                break
-              } catch { Write-Host "Secondary NTFS root not writable: $($candidate.Name)" }
-            }
-          }
-          if ($secondary) { $env:ST_AUDIT053_SECOND_VOLUME = $secondary }
-          else { "NOT TESTED: no writable independent NTFS volume" | Tee-Object -Append "$reports/environment.txt" }
-          try {
-            go test -p 2 -count=1 -v -timeout 12m -run '^(TestAudit048WindowsPreservedBasisRecovery|TestAudit052WindowsDirectoryDependencyRecovery|TestAudit053WindowsManualRestoreRecovery|TestAudit053WindowsRenameGuardProcessRecovery|TestAudit056WindowsObservedSourceRestart|TestAudit060WindowsDeferredCleanup|TestAudit060WindowsRestoreJournalClear)$' ./lib/model 2>&1 | Tee-Object "$reports/native.log"
-            $nativeExit = $LASTEXITCODE
-          } finally {
-            if ($secondary) { Remove-Item -LiteralPath $secondary -Recurse -Force }
-          }
-          if ($nativeExit -ne 0) { throw "Native regression failed" }
-          foreach ($boundary in @('archive-before-install','conflict-before-install')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "No child exit at $boundary" }
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestAudit048WindowsPreservedBasisRecovery/$boundary ")) { throw "Missing process boundary PASS: $boundary" }
-          }
-          foreach ($case in @('archive-missing','archive-replaced','archive-equal-substitute','simple-before-receipt','simple-after-install','staggered-before-receipt','staggered-before-install','staggered-after-install','trashcan-before-receipt','trashcan-before-install','trashcan-after-install')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: TestAudit048WindowsPreservedBasisRecovery/$case ")) { throw "Missing archive negative control: $case" }
-          }
-          if (@(Select-String -Path "$reports/native.log" -Pattern 'AUDIT052 independent Q advanced, recovered image committed once').Count -lt 10) { throw "Missing Q progression evidence" }
-          if (-not (Select-String -Path "$reports/native.log" -Pattern 'STAGE10_EXIT after dependent-child-removed pid=')) { throw "Missing child-removal process exit" }
-          if (-not (Select-String -Path "$reports/native.log" -Pattern '^--- PASS: TestAudit052WindowsDirectoryDependencyRecovery ')) { throw "Missing dependency recovery PASS" }
-          foreach ($test in @('TestAudit053WindowsManualRestoreRecovery','TestAudit053WindowsRenameGuardProcessRecovery','TestAudit056WindowsObservedSourceRestart')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^--- PASS: $test ")) { throw "Missing native PASS: $test" }
-          }
-          foreach ($case in @('TestAudit060WindowsDeferredCleanup/install','TestAudit060WindowsDeferredCleanup/restore','TestAudit060WindowsDeferredCleanup/control','TestAudit060WindowsRestoreJournalClear/before-delete','TestAudit060WindowsRestoreJournalClear/after-delete')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "^    --- PASS: $case ")) { throw "Missing audit 060 PASS: $case" }
-          }
-          foreach ($boundary in @('deferred-cleanup-install','deferred-cleanup-restore','restore-before-delete','restore-after-delete')) {
-            if (-not (Select-String -Path "$reports/native.log" -Pattern "STAGE10_EXIT after $boundary pid=")) { throw "Missing audit 060 process exit: $boundary" }
-          }
+        run: '& ./.github/scripts/rc2-qualification/audit048-native.ps1'
       - name: Audit 048-3 / Preserve Windows evidence
         id: q_39
         if: ${{ always() && matrix.cgo == '1' }}

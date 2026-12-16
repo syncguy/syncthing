@@ -245,8 +245,8 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 				if active != nil {
 					t.Fatal("search retained slot during network return")
 				}
-				// Deliberately block network return for two virtual seconds.
-				time.Sleep(2 * time.Second)
+				// Deliberately block network return beyond the old drain timeout.
+				time.Sleep(21 * time.Second)
 				for i := want; i < 8; i++ {
 					ticket := <-pulls
 					if ticket.index != i || ticket.block.Offset != int64(i)*protocol.MinBlockSize {
@@ -276,7 +276,7 @@ func TestRollingFinderDeadlineRemainder(t *testing.T) {
 					return true
 				})
 				if record.Message != "Rolling Adler-32 outcome" || fields["reason"].String() != "deadline" ||
-					fields["grantMs"].Int64() != 1000 || fields["returnMs"].Int64() != 2000 ||
+					fields["grantMs"].Int64() != 1000 || fields["returnMs"].Int64() != 21000 ||
 					fields["waitMs"].Int64() != 0 || fields["drainMs"].Int64() != 0 ||
 					fields["unmatched"].Int64() != int64(8-want) || fields["dispatched"].Int64() != int64(8-want) ||
 					fields["discarded"].Int64() != 0 || fields["dispatchedBytes"].Int64() != int64(8-want)*protocol.MinBlockSize ||

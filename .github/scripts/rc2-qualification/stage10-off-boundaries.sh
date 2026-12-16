@@ -15,4 +15,4 @@ sudo unshare --net -- bash -c '
   ip link set lo up
   exec runuser -u "$SUDO_USER" -- timeout --signal=TERM --kill-after=15s 650s python3 "$1" --source "$2" --gated "$3" --work "$4" --reports "$5"
 ' bash "$GITHUB_WORKSPACE/.github/scripts/rc2-stage10-off-boundaries.py" "$RUNNER_TEMP/r-active-bins/source" "$RUNNER_TEMP/r-active-bins/ownership-gated" "$RUNNER_TEMP/r-active-ownership-work" "$RUNNER_TEMP/r-active-reports/ownership" 2>&1 | tee "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
-grep -Fx 'FINAL: ownership boundaries and ready competitor 4/4 PASS' "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"
+grep -Fx 'FINAL: ownership boundaries and ready competitor 5/5 PASS' "$RUNNER_TEMP/r-active-reports/ownership-matrix.log"

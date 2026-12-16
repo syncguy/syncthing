@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import traceback
+import time
 import urllib.request
 
 spec = importlib.util.spec_from_file_location("folders", Path(__file__).with_name("rc2-stage10-folders.py"))
@@ -34,9 +35,9 @@ func stage10HoldGrant(ctx context.Context, s *sharedPullerState) {
     owners := s.netOwners
     s.mut.RUnlock()
     fmt.Fprintf(os.Stderr, "STAGE10_%s_GRANT owners=%d\n", s.folder, owners)
-    if s.folder != "A" || phase == "return" { return }
+    if s.folder != "A" || phase == "return" || phase == "slowprep" { return }
     fmt.Fprintln(os.Stderr, "STAGE10_A_GRANTED")
-    deadline := time.NewTimer(25*time.Second)
+    deadline := time.NewTimer(55*time.Second)
     defer deadline.Stop()
     tick := time.NewTicker(5*time.Millisecond)
     defer tick.Stop()
@@ -67,7 +68,7 @@ func stage10WaitCancel(ctx context.Context, phase string) {
 func stage10HoldQueue(ctx context.Context, f *sendReceiveFolder) {
     phase := stage10GatePhase()
     if f.ID != "B" && f.ID != "C" { return }
-    if phase == "competitor" {
+    if phase == "competitor" || phase == "slowprep" {
         fmt.Fprintf(os.Stderr, "STAGE10_%s_QUEUED\n", f.ID)
     }
     if f.ID == "B" && phase == "waiting" {
@@ -79,6 +80,27 @@ func stage10HoldPreparation(ctx context.Context, s *sharedPullerState) {
     if stage10GatePhase() != "preparation" || s.folder != "B" || !s.hasCurFile ||
         !stage10Selected.CompareAndSwap(nil, s) { return }
     stage10WaitCancel(ctx, "preparation")
+}
+
+// Test-only block after acquisition of the actual disk mutation permit,
+// before OpenFile/truncate. No production delay or debug setting changes.
+func stage10HoldOpen(s *sharedPullerState) {
+    if stage10GatePhase() != "slowprep" || s.folder != "A" || !s.hasCurFile { return }
+    fmt.Fprintln(os.Stderr, "STAGE10_A_PREPARING")
+    deadline := time.NewTimer(55*time.Second)
+    defer deadline.Stop()
+    tick := time.NewTicker(5*time.Millisecond)
+    defer tick.Stop()
+    for {
+        select {
+        case <-s.workContext(context.Background()).Done(): return
+        case <-deadline.C:
+            fmt.Fprintln(os.Stderr, "STAGE10_GATE_TIMEOUT open")
+            return
+        case <-tick.C:
+            if _, err := os.Stat(os.Getenv("ST_RC2_RELEASE_A")); err == nil { return }
+        }
+    }
 }
 
 func stage10MarkReturn(s *sharedPullerState, count int) {
@@ -117,6 +139,7 @@ def instrument():
             ('\tselect {\n\tcase out <- ticket:\n\t\treturn true', '\tstage10HoldReturn(ctx, s)\n\tselect {\n\tcase out <- ticket:\n\t\treturn true'),
         ],
         "lib/model/sharedpullerstate.go": [
+            ('\tvar writer *lockedWriterAt\n\terr = inWritableDir', '\tstage10HoldOpen(s)\n\tvar writer *lockedWriterAt\n\terr = inWritableDir'),
             ('\ts.finishQueued = true\n\treturn true', '\ts.finishQueued = true\n\tstage10FinishLocked(s)\n\treturn true'),
         ],
     }
@@ -184,15 +207,21 @@ def execute(root, args, phase, report):
         targets = {f: folders.PREFIX + folders.FIXTURES[f] for f in folders.FOLDERS}
         if phase != "return":
             write(src, "A", targets["A"])
-            lab.wait("A owns Finder", lambda: "STAGE10_A_GRANTED" in dst.since(mark))
+            marker = "STAGE10_A_PREPARING" if phase == "slowprep" else "STAGE10_A_GRANTED"
+            lab.wait("A holds pipeline", lambda: marker in dst.since(mark))
         write(src, "B", targets["B"])
         if phase == "preparation":
             release.touch()
-        if phase == "competitor":
+        if phase in ("competitor", "slowprep"):
             lab.wait("B queued", lambda: "STAGE10_B_QUEUED" in dst.since(mark))
             write(src, "C", targets["C"])
             lab.wait("C queued", lambda: "STAGE10_C_QUEUED" in dst.since(mark))
+            # Hold the actual gate beyond the historic 20-second drain limit.
+            time.sleep(21)
             log = dst.since(mark)
+            if phase == "slowprep":
+                lab.check("STAGE10_A_GRANT" not in log, "Finder granted before temp setup")
+                lab.check(f'Writing request for "{lab.FILE}" in A' not in log, "network before temp setup")
             for f in ("B", "C"):
                 lab.check(f"STAGE10_{f}_GRANT" not in log, f"{f} granted before A release")
                 lab.check(f'Writing request for "{lab.FILE}" in {f}' not in log,
@@ -259,7 +288,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     args.reports.mkdir(parents=True, exist_ok=True)
     passed = 0
-    for phase in ("waiting", "preparation", "return", "competitor"):
+    for phase in ("waiting", "preparation", "return", "competitor", "slowprep"):
         root = args.work / phase
         root.mkdir()
         report = {"phase": phase, "result": "FAIL"}
@@ -274,8 +303,8 @@ def main():
             for log in root.glob("*.log"):
                 (args.reports / f"{phase}-{log.name}").write_bytes(log.read_bytes())
         print(f"OFF-{phase}: {report['result']}", flush=True)
-    print(f"FINAL: ownership boundaries and ready competitor {passed}/4 PASS", flush=True)
-    lab.check(passed == 4, "ownership boundary matrix incomplete")
+    print(f"FINAL: ownership boundaries and ready competitor {passed}/5 PASS", flush=True)
+    lab.check(passed == 5, "ownership boundary matrix incomplete")
 
 
 if __name__ == "__main__":

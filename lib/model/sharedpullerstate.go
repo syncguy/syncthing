@@ -51,7 +51,7 @@ type sharedPullerState struct {
 	rollingBumped    bool // explicit queue priority, immutable after publication
 	rollingLease     *rollingFileLease
 	tuning           rollingTuning // immutable after publication of the Finder offer
-	checkTempObject  bool // set for states published by handleFile
+	checkTempObject  bool          // set for states published by handleFile
 	tempInitial      fs.FileInfo
 	tempFinal        fs.FileInfo // set by the sole finisher before installation
 

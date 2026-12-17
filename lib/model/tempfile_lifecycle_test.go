@@ -462,6 +462,105 @@ func TestTempLifecycleIdentityBeforeWriteAndInstall(t *testing.T) {
 	}
 }
 
+type tempReplacementDuringWritableFS struct {
+	fs.Filesystem
+	temp string
+	replacement []byte
+	replaced bool
+}
+
+func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error) {
+	info, err := f.Filesystem.Stat(name)
+	if err == nil && name == "." && !f.replaced {
+		f.replaced = true
+		before, statErr := f.Filesystem.Lstat(f.temp)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if err := f.Filesystem.Rename(f.temp, "discarded-original"); err != nil {
+			return nil, err
+		}
+		fd, err := f.Filesystem.Create(f.temp)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fd.Write(f.replacement); err != nil {
+			fd.Close()
+			return nil, err
+		}
+		if err := fd.Close(); err != nil {
+			return nil, err
+		}
+		if err := f.Filesystem.Chtimes(f.temp, before.ModTime(), before.ModTime()); err != nil {
+			return nil, err
+		}
+	}
+	return info, err
+}
+
+// Replace the inspected temp while inWritableDir prepares its parent.
+// Size and mtime stay equal: identity, rather than metadata, must reject it.
+func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	const w = protocol.MinBlockSize
+	oldData := bytes.Repeat([]byte{3}, w)
+	tempData := bytes.Repeat([]byte{7}, w)
+	replacement := bytes.Repeat([]byte{9}, w)
+	wantedSum := sha256.Sum256(bytes.Repeat([]byte{5}, w))
+	file := protocol.FileInfo{
+		Name: "image", Size: w, RawBlockSize: w,
+		Blocks: []protocol.BlockInfo{{Size: w, Hash: wantedSum[:]}},
+	}
+	writeFile(t, f.mtimefs, file.Name, oldData)
+	temp := fs.TempName(file.Name)
+	writeFile(t, f.mtimefs, temp, tempData)
+	initial, err := f.mtimefs.Lstat(temp)
+	must(t, err)
+	wrapped := &tempReplacementDuringWritableFS{
+		Filesystem: f.mtimefs, temp: temp, replacement: replacement,
+	}
+	original := f.mtimefs
+	f.mtimefs = wrapped
+	defer func() { f.mtimefs = original }()
+	p := newRollingPipeline()
+	p.mu.Lock()
+	lease := p.admitLocked(file.Size, 1)
+	p.mu.Unlock()
+	if lease == nil {
+		t.Fatal("first image not admitted")
+	}
+	defer lease.close()
+	in := make(chan copyBlocksState, 1)
+	err = f.handleFileWithPipeline(t.Context(), file, in, false, lease)
+	if err == nil || !wrapped.replaced || len(in) != 0 {
+		t.Fatalf("discard did not reject replacement: err=%v replaced=%t published=%d", err, wrapped.replaced, len(in))
+	}
+	lease.close()
+	p.mu.Lock()
+	next := p.admitLocked(file.Size, 1)
+	p.mu.Unlock()
+	if next == nil {
+		t.Fatal("failed discard retained the only active image slot")
+	}
+	next.close()
+	replacedInfo, err := original.Lstat(temp)
+	must(t, err)
+	if initial.IsRegular() != replacedInfo.IsRegular() || initial.Size() != replacedInfo.Size() || !initial.ModTime().Equal(replacedInfo.ModTime()) {
+		t.Fatal("replacement did not retain metadata")
+	}
+	for _, tc := range []struct{ name string; data []byte }{
+		{temp, replacement}, {file.Name, oldData},
+	} {
+		fd, err := original.Open(tc.name)
+		must(t, err)
+		got, readErr := io.ReadAll(fd)
+		must(t, errors.Join(readErr, fd.Close()))
+		if !bytes.Equal(got, tc.data) {
+			t.Fatalf("%s changed", tc.name)
+		}
+	}
+}
+
 // Wrap a real descriptor and inject failures at the durability barrier.
 // Close still closes the underlying descriptor exactly once.
 type tempDurabilityFaultFS struct {

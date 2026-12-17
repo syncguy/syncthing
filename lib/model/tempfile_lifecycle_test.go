@@ -467,6 +467,7 @@ type tempReplacementDuringWritableFS struct {
 	temp        string
 	replacement []byte
 	replaced    bool
+	removed     bool
 }
 
 func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error) {
@@ -496,6 +497,13 @@ func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error)
 		}
 	}
 	return info, err
+}
+
+func (f *tempReplacementDuringWritableFS) Remove(name string) error {
+	if name == f.temp {
+		f.removed = true
+	}
+	return f.Filesystem.Remove(name)
 }
 
 // Replace the inspected temp while inWritableDir prepares its parent.
@@ -542,8 +550,8 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	defer lease.close()
 	in := make(chan copyBlocksState, 1)
 	err = f.handleFileWithPipeline(t.Context(), file, in, false, lease)
-	if err == nil || !wrapped.replaced || len(in) != 0 {
-		t.Fatalf("discard did not reject replacement: err=%v replaced=%t published=%d", err, wrapped.replaced, len(in))
+	if err == nil || !wrapped.replaced || wrapped.removed || len(in) != 0 {
+		t.Fatalf("discard did not preserve replacement: err=%v replaced=%t removed=%t published=%d", err, wrapped.replaced, wrapped.removed, len(in))
 	}
 	lease.close()
 	p.mu.Lock()

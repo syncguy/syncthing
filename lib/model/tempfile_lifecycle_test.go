@@ -499,6 +499,12 @@ func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error)
 	return info, err
 }
 
+// The test filesystem may not implement native capacity (notably on Windows).
+// Supply a deterministic bounded capacity to reach the discard branch.
+func (f *tempReplacementDuringWritableFS) Usage(string) (fs.Usage, error) {
+	return fs.Usage{Total: 1 << 30, Free: 1 << 29}, nil
+}
+
 func (f *tempReplacementDuringWritableFS) Remove(name string) error {
 	if name == f.temp {
 		f.removed = true

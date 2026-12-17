@@ -501,7 +501,6 @@ func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error)
 // Replace the inspected temp while inWritableDir prepares its parent.
 // Size and mtime stay equal: identity, rather than metadata, must reject it.
 func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
-	_, f := setupSendReceiveFolder(t)
 	const w = protocol.MinBlockSize
 	oldData := bytes.Repeat([]byte{3}, w)
 	tempData := bytes.Repeat([]byte{7}, w)
@@ -511,6 +510,7 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 		Name: "image", Size: w, RawBlockSize: w,
 		Blocks: []protocol.BlockInfo{{Size: w, Hash: wantedSum[:]}},
 	}
+	_, f := setupSendReceiveFolder(t, file)
 	writeFile(t, f.mtimefs, file.Name, oldData)
 	temp := fs.TempName(file.Name)
 	writeFile(t, f.mtimefs, temp, tempData)

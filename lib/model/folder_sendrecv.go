@@ -1613,10 +1613,15 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 		if err != nil {
 			return err
 		}
-		err = checkTempSnapshot(f.mtimefs, tempName, tempInfo)
-		if err == nil {
-			err = f.inWritableDir(f.mtimefs.Remove, tempName)
-		}
+		// Directory preparation may change the object at this name.
+		// Verify inside inWritableDir, after its preparation and directly
+		// before removal. This is not an atomic compare-and-remove.
+		err = f.inWritableDir(func(name string) error {
+			if err := checkTempSnapshot(f.mtimefs, name, tempInfo); err != nil {
+				return err
+			}
+			return f.mtimefs.Remove(name)
+		}, tempName)
 		unlock()
 		if err != nil && !fs.IsNotExist(err) {
 			return fmt.Errorf("removing unused temporary file: %w", err)

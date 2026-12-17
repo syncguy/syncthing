@@ -511,6 +511,14 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 		Blocks: []protocol.BlockInfo{{Size: w, Hash: wantedSum[:]}},
 	}
 	_, f := setupSendReceiveFolder(t, file)
+	// The lease-backed path validates the exact indexed global generation
+	// before inspecting the temporary object.
+	global, ok, err := f.model.sdb.GetGlobalFile(f.folderID, file.Name)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing indexed global target")
+	}
+	file = global
 	writeFile(t, f.mtimefs, file.Name, oldData)
 	temp := fs.TempName(file.Name)
 	writeFile(t, f.mtimefs, temp, tempData)

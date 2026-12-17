@@ -257,7 +257,8 @@ func TestRollingQualificationENOSPCReleasesActiveImage(t *testing.T) {
 	}
 	qualificationReleased(t, state)
 	qualificationFailedFinish(t, f, state, oldData)
-	lease.close()
+	// The finisher must retire the lease itself; a manual close would
+	// conceal a leaked reservation and incorrectly pass the N=1 check.
 	p.mu.Lock()
 	next := p.admitLocked(state.file.Size, 1)
 	p.mu.Unlock()

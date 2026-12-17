@@ -545,6 +545,9 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	next.close()
 	replacedInfo, err := original.Lstat(temp)
 	must(t, err)
+	if original.SameFile(initial, replacedInfo) {
+		t.Fatal("replacement did not change file identity")
+	}
 	if initial.IsRegular() != replacedInfo.IsRegular() || initial.Size() != replacedInfo.Size() || !initial.ModTime().Equal(replacedInfo.ModTime()) {
 		t.Fatal("replacement did not retain metadata")
 	}

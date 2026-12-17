@@ -533,7 +533,7 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	initial, err := f.mtimefs.Lstat(temp)
 	must(t, err)
 	wrapped := &tempReplacementDuringWritableFS{
-		Filesystem: f.mtimefs,
+		Filesystem:  f.mtimefs,
 		temp:        temp,
 		replacement: replacement,
 	}

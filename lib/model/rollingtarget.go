@@ -9,6 +9,7 @@ package model
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/protocol"
@@ -16,6 +17,7 @@ import (
 
 // Exactly one active search across all production folders and models.
 var processFinder = newRollingCoordinator(time.Now)
+var nextRollingDecision atomic.Uint64
 
 // offerRolling transfers only the unreserved suffix, never a network ticket.
 // A true result means the caller no longer owns the producer reference.
@@ -24,8 +26,10 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	started := time.Now()
 	var p *rollingProducer
 	var grantTime, returnTime time.Duration
+	var decisionReason string
+	var decisionAt time.Time
+	var decisionID uint64
 	outcome := func(reason string, prefix, searched int, remainder []protocol.BlockInfo, sent int) {
-		metricRollingDecisions.WithLabelValues(reason).Inc()
 		var wait, drain time.Duration
 		if p != nil {
 			wait = max(0, p.decisionAt.Sub(p.publishedAt))
@@ -39,7 +43,7 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			}
 		}
 		queueRollingLog(f.sl, "Rolling Adler-32 outcome", "file", s.file.Name, "attempt", s.attemptID, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
-			"reason", reason, "targets", len(pending), "reservedPrefix", prefix, "searchTargets", searched,
+			"reason", reason, "decisionReason", decisionReason, "decisionID", decisionID, "decisionUnixNano", decisionAt.UnixNano(), "targets", len(pending), "reservedPrefix", prefix, "searchTargets", searched,
 			"unmatched", len(remainder), "dispatched", sent, "discarded", len(remainder)-sent,
 			"remainderBytes", remainingBytes, "dispatchedBytes", dispatchedBytes, "discardedBytes", remainingBytes-dispatchedBytes,
 			"waitMs", wait.Milliseconds(), "drainMs", drain.Milliseconds(), "grantMs", grantTime.Milliseconds(),
@@ -55,22 +59,56 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		}
 	}
 	decision := func(reason string, searched int) {
+		decisionReason, decisionAt, decisionID = reason, time.Now(), nextRollingDecision.Add(1)
+		metricRollingDecisions.WithLabelValues(reason).Inc()
 		queueRollingLog(f.sl, "Rolling Adler-32 decision", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
-			"reason", reason, "targets", len(pending), "eligibleTargets", eligible, "searchTargets", searched, "reservedPrefix", 0)
+			"reason", reason, "decisionID", decisionID, "decisionUnixNano", decisionAt.UnixNano(), "targets", len(pending), "eligibleTargets", eligible, "searchTargets", searched, "reservedPrefix", 0)
+	}
+	failedReason := func(err error) string {
+		if errors.Is(err, errPullGenerationChanged) {
+			return "stale"
+		}
+		if errors.Is(err, errRollingBasisModified) {
+			return "basis_changed"
+		}
+		return rollingDiagnosticReason(err, "file_failed")
+	}
+	// An accepted continuation holds the original producer reference until
+	// the last ticket has been sent or the attempt has failed. Its cursor is
+	// rotated by the iteration's single network sender, not by Finder.
+	submitReturn := func(reason string, first, searched int, remaining []protocol.BlockInfo, returnStart time.Time) {
+		sent := 0
+		iter.submitRemainder(func() bool {
+			if sent == 0 {
+				if err := f.revalidateRolling(ctx, s); err != nil {
+					s.fail(err)
+				}
+			}
+			if sent < len(remaining) && s.failed() == nil && dispatchPull(ctx, s, remaining[sent], pulls) {
+				sent++
+				if sent < len(remaining) {
+					return true
+				}
+			}
+			if err := s.failed(); err != nil {
+				reason = failedReason(err)
+			}
+			returnTime = time.Since(returnStart)
+			outcome(reason, first, searched, remaining, sent)
+			if s.releaseProducer() {
+				out <- s
+			}
+			return false
+		})
 	}
 	direct := func(reason string) bool {
-		s.rollingLease.releasePreparation()
 		decision(reason, 0)
-		sent := 0
+		s.rollingLease.releasePreparation()
 		for _, block := range pending {
 			s.recordRollingReason(block, rollingAdmissionTrace(reason), true)
-			if !dispatchPull(ctx, s, block, pulls) {
-				break
-			}
-			sent++
 		}
-		outcome(reason, 0, 0, pending, sent)
-		return false
+		submitReturn(reason, 0, 0, pending, time.Now())
+		return true
 	}
 	// Opening/truncating can be very slow on a physical disk. Finish it
 	// before publication and before starting the optional search budget.
@@ -85,7 +123,13 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		outcome("prepare_failed", 0, 0, pending, 0)
 		return false
 	}
-	queueRollingLog(f.sl, "Rolling Adler-32 prepared", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "prepareMs", time.Since(prepStart).Milliseconds())
+	var queueTime time.Duration
+	if l := s.rollingLease; l != nil && !l.queuedAt.IsZero() {
+		queueTime = l.admittedAt.Sub(l.queuedAt)
+	}
+	queueRollingLog(f.sl, "Rolling Adler-32 prepared", "file", s.file.Name, "attemptID", s.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
+		"prepareMs", time.Since(prepStart).Milliseconds(), "queueMs", queueTime.Milliseconds(), "inspectMs", s.rollingInspectTime.Milliseconds(),
+		"openMs", s.rollingOpenTime.Milliseconds(), "nativeMs", s.rollingNativeTime.Milliseconds())
 	if !s.hasCurFile || s.curFile.IsInvalid() || s.curFile.IsDeleted() || s.curFile.Type != protocol.FileInfoTypeFile {
 		return direct("invalid_basis")
 	}
@@ -139,8 +183,9 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		return true
 	}
 	p.run = func(first int, grantedAt time.Time, release func()) {
+		transferred := false
 		defer func() {
-			if s.releaseProducer() {
+			if !transferred && s.releaseProducer() {
 				out <- s
 			}
 		}()
@@ -159,20 +204,12 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 			release()
 		}
 		defer retireGrant()
-		failedReason := func(err error) string {
-			if errors.Is(err, errPullGenerationChanged) {
-				return "stale"
-			}
-			if errors.Is(err, errRollingBasisModified) {
-				return "basis_changed"
-			}
-			return rollingDiagnosticReason(err, "file_failed")
-		}
 		if err := f.revalidateRolling(ctx, s); err != nil {
 			for _, block := range pending[first:] {
 				s.recordRollingReason(block, traceInterrupted, true)
 			}
 			s.fail(err)
+			decision(failedReason(err), 0)
 			retireGrant()
 			outcome(failedReason(err), first, 0, pending[first:], 0)
 			return
@@ -185,25 +222,8 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 		retireGrant()
 		decision(searchReason, eligible)
 		returnStart := time.Now()
-		if err := f.revalidateRolling(ctx, s); err != nil {
-			s.fail(err)
-			returnTime = time.Since(returnStart)
-			outcome(failedReason(err), first, eligible, remaining, 0)
-			return
-		}
-		sent := 0
-		for _, block := range remaining {
-			if !dispatchPull(ctx, s, block, pulls) {
-				break
-			}
-			sent++
-		}
-		reason := searchReason
-		if err := s.failed(); err != nil {
-			reason = failedReason(err)
-		}
-		returnTime = time.Since(returnStart)
-		outcome(reason, first, eligible, remaining, sent)
+		transferred = true
+		submitReturn(searchReason, first, eligible, remaining, returnStart)
 	}
 	c := iter.coord
 	c.publish(p)

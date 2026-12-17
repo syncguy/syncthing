@@ -1,6 +1,7 @@
 {
     "Default Shifted Block Search": "Default Shifted Block Search",
     "Eligible remainder threshold, % of new file size": "Eligible remainder threshold, % of new file size",
+    "Maximum simultaneously processed images": "Maximum simultaneously processed images",
     "Maximum old file scan, GiB": "Maximum old file scan, GiB",
     "Progress": "Progress",
     "A device with that ID is already added.": "A device with that ID is already added.",
@@ -558,6 +559,7 @@
     "Your email app should open to let you choose the recipient and send it from your own address.": "Your email app should open to let you choose the recipient and send it from your own address.",
     "Zero disables Rolling Adler-32. A positive value enables it for files of at least this size.": "Zero disables Rolling Adler-32. A positive value enables it for files of at least this size.",
     "Zero disables shifted-block search only. A positive value enables search for files of at least this size. Adler-32 signature collection is independent of this setting.": "Zero disables shifted-block search only. A positive value enables search for files of at least this size. Adler-32 signature collection is independent of this setting.",
+    "Zero disables the additional image limit. One Finder remains active.": "Zero disables the additional image limit. One Finder remains active.",
     "Zero disables the small remainder skip. Applies to existing enabled folders.": "Zero disables the small remainder skip. Applies to existing enabled folders.",
     "days": "days",
     "deleted": "deleted",

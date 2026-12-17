@@ -12,21 +12,23 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/fs"
 )
 
 func TestRollingFinderPipelineCapacity(t *testing.T) {
 	p := newRollingPipeline()
 	p.mu.Lock()
-	a := p.admitLocked(100)
-	if a == nil || p.admitLocked(100) != nil {
+	a := p.admitLocked(100, 2)
+	if a == nil || p.admitLocked(100, 2) != nil {
 		t.Fatal("preparation must be exclusive")
 	}
 	p.mu.Unlock()
 	a.accepted(40)
 	a.releasePreparation()
 	p.mu.Lock()
-	b := p.admitLocked(200)
-	if b == nil || p.admitLocked(100) != nil {
+	b := p.admitLocked(200, 2)
+	if b == nil || p.admitLocked(100, 2) != nil {
 		t.Fatal("second file should be admitted, third must wait")
 	}
 	p.mu.Unlock()
@@ -35,13 +37,13 @@ func TestRollingFinderPipelineCapacity(t *testing.T) {
 	}
 	b.releasePreparation()
 	p.mu.Lock()
-	if p.admitLocked(100) != nil {
+	if p.admitLocked(100, 2) != nil {
 		t.Fatal("third file admitted while two remain active")
 	}
 	p.mu.Unlock()
 	a.close()
 	p.mu.Lock()
-	c := p.admitLocked(100)
+	c := p.admitLocked(100, 2)
 	p.mu.Unlock()
 	if c == nil {
 		t.Fatal("closed image did not release its capacity")
@@ -53,11 +55,11 @@ func TestRollingFinderPipelineCapacity(t *testing.T) {
 func TestRollingFinderPipelineWriteCancellation(t *testing.T) {
 	p := newRollingPipeline()
 	p.mu.Lock()
-	a := p.admitLocked(100)
+	a := p.admitLocked(100, 2)
 	p.mu.Unlock()
 	a.releasePreparation()
 	p.mu.Lock()
-	b := p.admitLocked(100)
+	b := p.admitLocked(100, 2)
 	p.mu.Unlock()
 	defer a.close()
 	defer b.close()
@@ -66,6 +68,7 @@ func TestRollingFinderPipelineWriteCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 	result := make(chan error, 1)
 	go func() {
 		release, err := b.lockIO(ctx)
@@ -74,11 +77,10 @@ func TestRollingFinderPipelineWriteCancellation(t *testing.T) {
 		}
 		result <- err
 	}()
-	cancel()
 	select {
 	case err := <-result:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatal("waiting mutation ignored cancellation", err)
+			t.Fatal("canceled mutation admitted", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("mutation wait stuck")
@@ -109,7 +111,7 @@ func TestRollingFinderPipelineLongMutation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newRollingPipeline()
 		p.mu.Lock()
-		a := p.admitLocked(100)
+		a := p.admitLocked(100, 2)
 		p.mu.Unlock()
 		defer a.close()
 		// A delayed preparation must keep the admission slot, even
@@ -118,7 +120,7 @@ func TestRollingFinderPipelineLongMutation(t *testing.T) {
 		must(t, err)
 		time.Sleep(rollingDrainTimeout + time.Second)
 		p.mu.Lock()
-		blocked := p.admitLocked(100) == nil
+		blocked := p.admitLocked(100, 2) == nil
 		p.mu.Unlock()
 		if !blocked {
 			t.Fatal("another image admitted during slow preparation")
@@ -126,7 +128,7 @@ func TestRollingFinderPipelineLongMutation(t *testing.T) {
 		preparation()
 		a.releasePreparation()
 		p.mu.Lock()
-		b := p.admitLocked(100)
+		b := p.admitLocked(100, 2)
 		p.mu.Unlock()
 		if b == nil {
 			t.Fatal("second image denied after preparation")
@@ -156,14 +158,14 @@ func TestRollingFinderPipelineLongMutation(t *testing.T) {
 			_, err := writerB.WriteAt([]byte("B"), 0)
 			doneB <- err
 		}()
-		cancelA() // Must not release the disk permit of a started write.
+		cancelA() // A started operation retains its active-file lease.
 		time.Sleep(rollingDrainTimeout + time.Second)
 		synctest.Wait()
-		if fdB.calls != 0 || len(doneA) != 0 || len(doneB) != 0 {
-			t.Fatal("started mutation was interrupted or overlapped")
+		if fdB.calls != 1 || len(doneA) != 0 || len(doneB) != 1 {
+			t.Fatal("independent write blocked, or started mutation interrupted")
 		}
 		p.mu.Lock()
-		blocked = p.admitLocked(100) == nil
+		blocked = p.admitLocked(100, 2) == nil
 		p.mu.Unlock()
 		if !blocked {
 			t.Fatal("third image admitted while started write is still blocked")
@@ -175,4 +177,134 @@ func TestRollingFinderPipelineLongMutation(t *testing.T) {
 			t.Fatal("mutation did not complete exactly once")
 		}
 	})
+}
+
+func TestRollingFinderPipelineConfiguredLimits(t *testing.T) {
+	for _, limit := range []int{0, 1, 2, 3} {
+		p := newRollingPipeline()
+		p.mu.Lock()
+		var leases []*rollingFileLease
+		for i := range 5 {
+			l := p.admitLocked(100, limit)
+			if limit > 0 && i >= limit {
+				if l != nil {
+					t.Fatalf("limit %d exceeded", limit)
+				}
+				break
+			}
+			if l == nil {
+				t.Fatalf("limit %d blocked at %d", limit, i)
+			}
+			leases = append(leases, l)
+			p.mu.Unlock()
+			l.releasePreparation()
+			p.mu.Lock()
+		}
+		p.mu.Unlock()
+		for _, l := range leases {
+			l.close()
+		}
+	}
+	p := newRollingPipeline()
+	p.mu.Lock()
+	a := p.admitLocked(100, 0)
+	p.mu.Unlock()
+	a.releasePreparation()
+	p.mu.Lock()
+	b := p.admitLocked(100, 0)
+	p.mu.Unlock()
+	b.releasePreparation()
+	p.mu.Lock()
+	if p.admitLocked(100, 2) != nil {
+		t.Fatal("lowered limit not enforced")
+	}
+	c := p.admitLocked(100, 0)
+	p.mu.Unlock()
+	if c == nil {
+		t.Fatal("restoring zero did not permit third image")
+	}
+	a.close()
+	b.close()
+	c.close()
+}
+
+func TestRollingFinderPipelineWaitingFolder(t *testing.T) {
+	p := newRollingPipeline()
+	a, b := new(sendReceiveFolder), new(sendReceiveFolder)
+	p.mu.Lock()
+	first := p.admitFolderLocked(a, 100, 0)
+	delete(p.waiting, a)
+	if p.admitFolderLocked(b, 100, 0) != nil {
+		t.Fatal("preparation not exclusive")
+	}
+	p.mu.Unlock()
+	first.releasePreparation()
+	p.mu.Lock()
+	if p.admitFolderLocked(a, 100, 0) != nil {
+		t.Fatal("younger folder overtook oldest waiting folder")
+	}
+	second := p.admitFolderLocked(b, 100, 0)
+	p.mu.Unlock()
+	if second == nil {
+		t.Fatal("oldest folder was starved")
+	}
+	first.close()
+	second.close()
+}
+
+func TestRollingFinderRequestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := rollingRequestContext(t.Context(), true)
+		defer cancel()
+		time.Sleep(rollingRequestTimeout)
+		<-ctx.Done()
+		err := rollingRequestError(t.Context(), ctx, ctx.Err())
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("peer deadline must be a retryable pull error", err)
+		}
+		parent, stop := context.WithCancel(t.Context())
+		child, finish := rollingRequestContext(parent, true)
+		stop()
+		defer finish()
+		<-child.Done()
+		if !errors.Is(rollingRequestError(parent, child, child.Err()), context.Canceled) {
+			t.Fatal("folder cancellation lost")
+		}
+	})
+}
+
+type rollingUsageFS struct {
+	fs.Filesystem
+	usage fs.Usage
+	err   error
+}
+
+func (f rollingUsageFS) Usage(string) (fs.Usage, error) {
+	return f.usage, f.err
+}
+
+func TestRollingFinderUnknownAndReservedSpace(t *testing.T) {
+	p := newRollingPipeline()
+	p.mu.Lock()
+	a := p.admitLocked(100, 0)
+	p.mu.Unlock()
+	a.releasePreparation()
+	a.accepted(40)
+	p.mu.Lock()
+	b := p.admitLocked(100, 0)
+	p.mu.Unlock()
+	defer a.close()
+	defer b.close()
+	f := &sendReceiveFolder{folder: &folder{mtimefs: rollingUsageFS{err: errors.New("unknown")}}}
+	if f.checkRollingSpace(b) == nil {
+		t.Fatal("unknown capacity admitted")
+	}
+	f.mtimefs = rollingUsageFS{usage: fs.Usage{Free: 159, Total: 1000}}
+	if f.checkRollingSpace(b) == nil {
+		t.Fatal("overcommitted outstanding bytes")
+	}
+	f.mtimefs = rollingUsageFS{usage: fs.Usage{Free: 160, Total: 1000}}
+	if err := f.checkRollingSpace(b); err != nil {
+		t.Fatal(err)
+	}
 }

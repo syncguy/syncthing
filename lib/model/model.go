@@ -3196,6 +3196,9 @@ func (m *model) CommitConfiguration(from, to config.Configuration) bool {
 
 	m.globalRequestLimiter.SetCapacity(1024 * to.Options.MaxConcurrentIncomingRequestKiB())
 	m.folderIOLimiter.SetCapacity(to.Options.MaxFolderConcurrency())
+	if from.Options.RollingMaxActiveImages != to.Options.RollingMaxActiveImages {
+		processRollingPipeline.configurationChanged()
+	}
 
 	// Some options don't require restart as those components handle it fine
 	// by themselves. Compare the options structs containing only the

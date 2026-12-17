@@ -1965,7 +1965,8 @@ angular.module('syncthing.core')
             }
             var opts = $scope.advancedConfig.options;
             return Number.isInteger(opts.rollingScanMaxGiB) && opts.rollingScanMaxGiB >= 1 && opts.rollingScanMaxGiB <= 128 &&
-                Number.isInteger(opts.rollingMinRemainingPct) && opts.rollingMinRemainingPct >= 0 && opts.rollingMinRemainingPct <= 100;
+                Number.isInteger(opts.rollingMinRemainingPct) && opts.rollingMinRemainingPct >= 0 && opts.rollingMinRemainingPct <= 100 &&
+                ($scope.config.options.rollingMaxActiveImages === undefined || (Number.isSafeInteger(opts.rollingMaxActiveImages) && opts.rollingMaxActiveImages >= 0));
         };
 
         $scope.saveAdvanced = function () {
@@ -3520,7 +3521,7 @@ angular.module('syncthing.core')
 
         $scope.inputTypeFor = function (key, value) {
             // Rolling Finder has dedicated validated folder and instance fields.
-            if (key.substr(0, 1) === '_' || key === 'weakHashMinSizeMiB' || key === 'rollingScanMaxGiB' || key === 'rollingMinRemainingPct') {
+            if (key.substr(0, 1) === '_' || key === 'weakHashMinSizeMiB' || key === 'rollingScanMaxGiB' || key === 'rollingMinRemainingPct' || key === 'rollingMaxActiveImages') {
                 return 'skip';
             }
             if (value === null) {

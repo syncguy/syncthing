@@ -322,7 +322,7 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 		})
 	}
 
-	fileDeletions, dirDeletions, err := f.processNeeded(ctx, dbUpdateChan, copyChan, scanChan)
+	fileDeletions, dirDeletions, err := f.processNeeded(ctx, dbUpdateChan, copyChan, scanChan, rollingPreparation{iter: rollingIter, pulls: pullChan, out: finisherChan, cancel: cancel})
 	if err != nil {
 		cancel()
 	}
@@ -372,7 +372,16 @@ func (f *sendReceiveFolder) pullerIteration(ctx context.Context, scanChan chan<-
 	return changed, err
 }
 
-func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan<- dbUpdateJob, copyChan chan<- copyBlocksState, scanChan chan<- string) (map[string]protocol.FileInfo, []protocol.FileInfo, error) {
+// A single admitted RH image is prepared independently of ordinary copiers.
+// The direct hand-off carries one state; admission remains in jobQueue.
+type rollingPreparation struct {
+	iter   *rollingIteration
+	pulls  chan<- pullBlockState
+	out    chan<- *sharedPullerState
+	cancel context.CancelFunc
+}
+
+func (f *sendReceiveFolder) processNeeded(ctx context.Context, dbUpdateChan chan<- dbUpdateJob, copyChan chan<- copyBlocksState, scanChan chan<- string, preparation ...rollingPreparation) (_ map[string]protocol.FileInfo, _ []protocol.FileInfo, retErr error) {
 	var dirDeletions []protocol.FileInfo
 	fileDeletions := map[string]protocol.FileInfo{}
 	buckets := map[string][]protocol.FileInfo{}
@@ -495,6 +504,13 @@ loop:
 
 	var lease *rollingFileLease
 	defer func() { lease.close() }()
+	var prepWg sync.WaitGroup
+	defer func() {
+		if retErr != nil && len(preparation) > 0 {
+			preparation[0].cancel()
+		}
+		prepWg.Wait()
+	}()
 nextFile:
 	for {
 		lease.close()
@@ -596,9 +612,28 @@ nextFile:
 			continue
 		}
 
-		// Verify we have space to handle the file before we start
-		// creating temp files etc.
-		if err := f.CheckAvailableSpace(uint64(fi.Size) + lease.otherRemaining()); err != nil { //nolint:gosec
+		// RH inspection, including hashing a partial .tmp, must not
+		// occupy the ordinary queue parser or sole ordinary copier.
+		if lease != nil && len(preparation) > 0 {
+			prep := preparation[0]
+			admitted := lease
+			lease = nil
+			prepWg.Go(func() {
+				single := make(chan copyBlocksState, 1)
+				if err := f.handleFileWithPipeline(ctx, fi, single, true, admitted, entry.bumped); err != nil {
+					f.newPullError(fileName, err)
+					f.queue.Done(fileName)
+					admitted.close()
+					return
+				}
+				close(single)
+				f.copierRoutine(ctx, single, prep.pulls, prep.out, prep.iter)
+			})
+			continue
+		}
+
+		// The ordinary path keeps its existing disk-space policy.
+		if err := f.CheckAvailableSpace(uint64(fi.Size)); err != nil { //nolint:gosec
 			f.newPullError(fileName, err)
 			f.queue.Done(fileName)
 			continue
@@ -1498,6 +1533,12 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 		return err
 	}
 
+	if lease != nil {
+		if err := checkPullGeneration(ctx, f.model.sdb, f.folderID, file, curFile, hasCurFile); err != nil {
+			return err
+		}
+	}
+
 	have, _ := blockDiff(curFile.Blocks, file.Blocks)
 
 	tempName := fs.TempName(file.Name)
@@ -1515,6 +1556,7 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 	blocks := append([]protocol.BlockInfo{}, file.Blocks...)
 	reused := make([]int, 0, len(file.Blocks))
 	var tempInfo fs.FileInfo
+	inspectStart := time.Now()
 
 	if f.Type != config.FolderTypeReceiveEncrypted {
 		blocks, reused, tempInfo, err = f.reuseBlocks(ctx, blocks, reused, file, tempName, lease)
@@ -1542,6 +1584,15 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 	if err := s.failed(); err != nil {
 		return err
 	}
+	s.rollingInspectTime = time.Since(inspectStart)
+	if lease != nil {
+		// Credit only verified positions in the existing temporary file.
+		// The reservation is conservative across all mounted filesystems.
+		lease.accepted(s.acceptedBytes)
+		if err := f.checkRollingSpace(lease); err != nil {
+			return err
+		}
+	}
 
 	// The sharedpullerstate will know which flags to use when opening the
 	// temp file depending if we are reusing any blocks or not.
@@ -1559,7 +1610,10 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 		if err != nil {
 			return err
 		}
-		err = f.inWritableDir(f.mtimefs.Remove, tempName)
+		err = checkTempSnapshot(f.mtimefs, tempName, tempInfo)
+		if err == nil {
+			err = f.inWritableDir(f.mtimefs.Remove, tempName)
+		}
 		unlock()
 		if err != nil && !fs.IsNotExist(err) {
 			return fmt.Errorf("removing unused temporary file: %w", err)
@@ -1587,7 +1641,6 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 
 	s.verifyGeneration = verifyGeneration
 	s.rollingLease = lease
-	lease.accepted(s.acceptedBytes)
 	s.rollingBumped = len(bumped) > 0 && bumped[0]
 	s.bindFileContext(ctx, attemptID)
 	s.startProducer()
@@ -1832,6 +1885,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 
 	for state := range in {
 		ctx := state.workContext(ctx)
+		nativeStart := time.Now()
 		// Reused positions must not be advertised before verifying that
 		// the writer still names the object that supplied their hashes.
 		if state.checkTempObject && state.reused > 0 {
@@ -1918,6 +1972,7 @@ func (f *sendReceiveFolder) copierRoutine(ctx context.Context, in <-chan copyBlo
 		} else if state.failed() != nil || ctx.Err() != nil {
 			metricRollingDecisions.WithLabelValues("file_failed").Inc()
 		}
+		state.rollingNativeTime = time.Since(nativeStart)
 		if len(pending) > 0 && state.failed() == nil && ctx.Err() == nil {
 			if f.offerRolling(ctx, iter, state, pending, pullChan, out) {
 				// The detached worker now owns the file and the suffix.
@@ -2267,7 +2322,14 @@ loop:
 		state.activeRequests++
 		state.updated = time.Now()
 		state.mut.Unlock()
-		buf, lastError = f.model.RequestGlobal(ctx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
+		requestCtx, cancel := rollingRequestContext(ctx, state.rollingLease != nil)
+		requestStart := time.Now()
+		buf, lastError = f.model.RequestGlobal(requestCtx, selected.ID, f.folderID, state.file.Name, blockNo, state.block.Offset, state.block.Size, state.block.Hash, selected.FromTemporary)
+		if state.rollingLease != nil {
+			state.rollingRequestNanos.Add(int64(time.Since(requestStart)))
+		}
+		lastError = rollingRequestError(ctx, requestCtx, lastError)
+		cancel()
 		state.mut.Lock()
 		state.activeRequests--
 		state.updated = time.Now()
@@ -2287,10 +2349,14 @@ loop:
 		// folders, the hash is not SHA256 as it's an encrypted hash token.
 		// In that case we can't verify the block integrity so we'll take it
 		// on trust. (The other side can and will verify.)
+		verifyStart := time.Now()
 		if len(buf) != state.block.Size {
 			lastError = fmt.Errorf("length mismatch %d != %d", len(buf), state.block.Size)
 		} else if f.Type != config.FolderTypeReceiveEncrypted {
 			lastError = f.verifyBuffer(buf, state.block)
+		}
+		if state.rollingLease != nil {
+			state.rollingVerifyNanos.Add(int64(time.Since(verifyStart)))
 		}
 		if lastError != nil {
 			f.sl.DebugContext(ctx, "Block hash mismatch", slogutil.FilePath(state.file.Name), "offset", state.block.Offset, "size", state.block.Size)
@@ -2303,7 +2369,17 @@ loop:
 		}
 
 		// Save the block data we got from the cluster
-		err = f.limitedWriteAt(ctx, fd, buf, state.block.Offset)
+		if state.rollingLease != nil {
+			waitStart := time.Now()
+			err = f.withLimiter(ctx, func() error {
+				state.rollingWriteWaitNanos.Add(int64(time.Since(waitStart)))
+				writeStart := time.Now()
+				defer func() { state.rollingWriteNanos.Add(int64(time.Since(writeStart))) }()
+				return writeExactAt(fd, buf, state.block.Offset)
+			})
+		} else {
+			err = f.limitedWriteAt(ctx, fd, buf, state.block.Offset)
+		}
 		if err != nil {
 			state.fail(fmt.Errorf("save: %w", err))
 		} else {
@@ -2824,6 +2900,12 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				event["indexStatus"] = "install_unconfirmed"
 			}
 			f.evLogger.Log(events.ItemFinished, event)
+			if state.rollingLease != nil {
+				queueRollingLog(f.sl, "Rolling Adler-32 transfer", "file", state.file.Name, "attemptID", state.attemptID, "attemptEpoch", fileIndexAttemptEpoch,
+					"requestMs", time.Duration(state.rollingRequestNanos.Load()).Milliseconds(), "verifyMs", time.Duration(state.rollingVerifyNanos.Load()).Milliseconds(),
+					"writeWaitMs", time.Duration(state.rollingWriteWaitNanos.Load()).Milliseconds(), "writeMs", time.Duration(state.rollingWriteNanos.Load()).Milliseconds(),
+					"closeMs", state.rollingCloseTime.Milliseconds())
+			}
 			state.rollingLease.close()
 		}
 	}

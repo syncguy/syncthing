@@ -14,7 +14,6 @@ import (
 
 const rollingDrainTimeout = 20 * time.Second
 const rollingReadyWait = 65 * time.Minute
-const rollingDetachedLimit = 2
 
 type rollingProducerMode uint8
 
@@ -29,10 +28,15 @@ const (
 // rollingIteration owns the extra workers and watchers. Seal only after all
 // original producers have exited, and wait before closing the pull channel.
 type rollingIteration struct {
-	coord    *rollingCoordinator
-	wg       sync.WaitGroup
-	sealed   bool // under coord.mu
-	detached int  // under coord.mu
+	coord  *rollingCoordinator
+	wg     sync.WaitGroup
+	sealed bool // under coord.mu
+
+	// Active file continuations only, not admission candidates. A single
+	// sender per iteration rotates these cursors, independently of Finder.
+	returnMu  sync.Mutex
+	returns   []func() bool
+	returning bool
 }
 
 // All hooks except run are short state-only operations invoked under the
@@ -225,7 +229,7 @@ func (c *rollingCoordinator) eligibleLocked(p *rollingProducer) (net int, valid,
 	if !good {
 		return net, false, false
 	}
-	return net, true, p.iter.detached < rollingDetachedLimit
+	return net, true, true
 }
 
 func (c *rollingCoordinator) bestLocked(readyOnly bool) *rollingProducer {
@@ -255,7 +259,10 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 	for {
 		for p := range c.offers {
 			_, valid, eligible := c.eligibleLocked(p)
-			if !valid {
+			if !c.now().Before(p.publishedAt.Add(rollingReadyWait)) {
+				p.reason = "ready_timeout"
+				actions = c.withdrawLocked(p, rollingDirect, actions)
+			} else if !valid {
 				p.reason = "below_policy"
 				if p.ctx.Err() != nil || p.iter.sealed {
 					p.reason = "cancelled"
@@ -337,7 +344,6 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 		p.decisionAt = g.grantedAt
 		c.active = g
 		c.lastFolder = p.policy.folder
-		p.iter.detached++
 		p.iter.wg.Add(1)
 		for other := range c.offers {
 			_, _, eligible := c.eligibleLocked(other)
@@ -384,13 +390,42 @@ func (c *rollingCoordinator) release(g *rollingGrant) {
 func (c *rollingCoordinator) runGrant(g *rollingGrant) {
 	p := g.p
 	defer p.iter.wg.Done()
-	defer func() {
-		c.mu.Lock()
-		p.iter.detached--
-		actions := c.reconcileLocked(nil)
-		c.mu.Unlock()
-		runRollingActions(actions)
-	}()
 	defer c.release(g)
 	p.run(g.first, g.grantedAt, func() { c.release(g) })
+}
+
+// submitRemainder transfers the existing producer to a shared sender. Each
+// step sends at most one ticket (or retires its producer). No Finder worker
+// or copier waits for the network channel. The caller remains a live
+// iteration producer until submission, so sealAndWait cannot miss a sender.
+func (i *rollingIteration) submitRemainder(step func() bool) {
+	i.returnMu.Lock()
+	i.returns = append(i.returns, step)
+	if !i.returning {
+		i.returning = true
+		i.wg.Add(1)
+		go i.sendRemainders()
+	}
+	i.returnMu.Unlock()
+}
+
+func (i *rollingIteration) sendRemainders() {
+	defer i.wg.Done()
+	for {
+		i.returnMu.Lock()
+		if len(i.returns) == 0 {
+			i.returning = false
+			i.returnMu.Unlock()
+			return
+		}
+		step := i.returns[0]
+		i.returns[0] = nil
+		i.returns = i.returns[1:]
+		i.returnMu.Unlock()
+		if step() {
+			i.returnMu.Lock()
+			i.returns = append(i.returns, step)
+			i.returnMu.Unlock()
+		}
+	}
 }

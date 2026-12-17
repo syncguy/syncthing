@@ -22,6 +22,7 @@ type jobQueueEntry struct {
 	size     int64
 	modified int64
 	bumped   bool
+	queuedAt time.Time
 }
 
 func newJobQueue() *jobQueue {
@@ -31,7 +32,7 @@ func newJobQueue() *jobQueue {
 func (q *jobQueue) Push(file string, size int64, modified time.Time) {
 	q.mut.Lock()
 	// The range of UnixNano covers a range of reasonable timestamps.
-	q.queued = append(q.queued, jobQueueEntry{name: file, size: size, modified: modified.UnixNano()})
+	q.queued = append(q.queued, jobQueueEntry{name: file, size: size, modified: modified.UnixNano(), queuedAt: time.Now()})
 	q.mut.Unlock()
 }
 

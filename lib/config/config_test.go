@@ -1709,18 +1709,18 @@ func TestCopyMatching(t *testing.T) {
 
 func TestRollingFinderOptions(t *testing.T) {
 	for _, tc := range []struct {
-		xml       string
-		scan, pct int
+		xml               string
+		scan, pct, active int
 	}{
-		{xml: "", scan: 64, pct: 2},
-		{xml: "<rollingScanMaxGiB>96</rollingScanMaxGiB><rollingMinRemainingPct>0</rollingMinRemainingPct>", scan: 96, pct: 0},
-		{xml: "<rollingScanMaxGiB>129</rollingScanMaxGiB><rollingMinRemainingPct>-1</rollingMinRemainingPct>", scan: 64, pct: 2},
+		{xml: "", scan: 64, pct: 2, active: 0},
+		{xml: "<rollingScanMaxGiB>96</rollingScanMaxGiB><rollingMinRemainingPct>0</rollingMinRemainingPct><rollingMaxActiveImages>3</rollingMaxActiveImages>", scan: 96, pct: 0, active: 3},
+		{xml: "<rollingScanMaxGiB>129</rollingScanMaxGiB><rollingMinRemainingPct>-1</rollingMinRemainingPct><rollingMaxActiveImages>-1</rollingMaxActiveImages>", scan: 64, pct: 2, active: 0},
 	} {
 		cfg, _, err := ReadXML(strings.NewReader(fmt.Sprintf("<configuration version=\"%d\"><options>%s</options></configuration>", CurrentVersion, tc.xml)), device1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Options.RollingScanMaxGiB != tc.scan || cfg.Options.RollingMinRemainingPct != tc.pct {
+		if cfg.Options.RollingScanMaxGiB != tc.scan || cfg.Options.RollingMinRemainingPct != tc.pct || cfg.Options.RollingMaxActiveImages != tc.active {
 			t.Fatalf("invalid settings: %+v", cfg.Options)
 		}
 		b, err := json.Marshal(cfg)
@@ -1731,7 +1731,7 @@ func TestRollingFinderOptions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reloaded.Options.RollingScanMaxGiB != tc.scan || reloaded.Options.RollingMinRemainingPct != tc.pct {
+		if reloaded.Options.RollingScanMaxGiB != tc.scan || reloaded.Options.RollingMinRemainingPct != tc.pct || reloaded.Options.RollingMaxActiveImages != tc.active {
 			t.Fatal("settings did not survive JSON round trip")
 		}
 	}

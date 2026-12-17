@@ -15,6 +15,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -54,6 +55,15 @@ type sharedPullerState struct {
 	checkTempObject  bool          // set for states published by handleFile
 	tempInitial      fs.FileInfo
 	tempFinal        fs.FileInfo // set by the sole finisher before installation
+
+	rollingInspectTime    time.Duration
+	rollingNativeTime     time.Duration
+	rollingOpenTime       time.Duration
+	rollingCloseTime      time.Duration
+	rollingRequestNanos   atomic.Int64
+	rollingVerifyNanos    atomic.Int64
+	rollingWriteWaitNanos atomic.Int64
+	rollingWriteNanos     atomic.Int64
 
 	// Opening may perform slow filesystem operations, never under mut.
 	openOnce sync.Once
@@ -219,6 +229,11 @@ func (w *lockedWriterAt) WriteAt(p []byte, off int64) (n int, err error) {
 	}
 	w.mut.RLock()
 	defer w.mut.RUnlock()
+	if w.lease != nil {
+		if err := w.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	return w.fd.WriteAt(p, off)
 }
 
@@ -294,6 +309,8 @@ func (s *sharedPullerState) tempFile() (*lockedWriterAt, error) {
 // Publish even if another worker failed during the open: the finisher must
 // still close the descriptor. No filesystem operation holds the state lock.
 func (s *sharedPullerState) openWriter() {
+	started := time.Now()
+	defer func() { s.rollingOpenTime = time.Since(started) }()
 	if s.failed() != nil {
 		return
 	}
@@ -1028,7 +1045,9 @@ func (s *sharedPullerState) finalClose() (bool, error) {
 			}
 			s.fail(err)
 		}
+		closeStart := time.Now()
 		s.fail(writer.SyncClose(s.fsync))
+		s.rollingCloseTime = time.Since(closeStart)
 		if opened != nil && s.failed() == nil {
 			info, err := s.fs.Lstat(s.tempName)
 			if err == nil {

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """CI-only exact source instrumentation and actual folder configuration OFF."""
 import argparse
+import random
+import xml.etree.ElementTree as ET
 import importlib.util
 import json
 from pathlib import Path
@@ -68,11 +70,31 @@ func stage10WaitCancel(ctx context.Context, phase string) {
 func stage10HoldQueue(ctx context.Context, f *sendReceiveFolder) {
     phase := stage10GatePhase()
     if f.ID != "B" && f.ID != "C" { return }
-    if phase == "competitor" || phase == "slowprep" {
+    if phase == "competitor" || phase == "slowprep" || phase == "slowinspect" {
         fmt.Fprintf(os.Stderr, "STAGE10_%s_QUEUED\n", f.ID)
     }
     if f.ID == "B" && phase == "waiting" {
         stage10WaitCancel(ctx, phase)
+    }
+}
+
+func stage10HoldInspect(ctx context.Context, f *sendReceiveFolder, name string) {
+    if stage10GatePhase() != "slowinspect" || f.ID != "A" { return }
+    if _, err := f.mtimefs.Lstat(name); err != nil { return }
+    fmt.Fprintln(os.Stderr, "STAGE10_A_INSPECTING")
+    tick := time.NewTicker(5*time.Millisecond)
+    defer tick.Stop()
+    timer := time.NewTimer(55*time.Second)
+    defer timer.Stop()
+    for {
+        select {
+        case <-ctx.Done(): return
+        case <-timer.C:
+            fmt.Fprintln(os.Stderr, "STAGE10_GATE_TIMEOUT inspect")
+            return
+        case <-tick.C:
+            if _, err := os.Stat(os.Getenv("ST_RC2_RELEASE_A")); err == nil { return }
+        }
     }
 }
 
@@ -125,6 +147,41 @@ func stage10FinishLocked(s *sharedPullerState) {
 }
 '''
 
+RESPONSE_GATE = r'''package protocol
+
+import (
+    "fmt"
+    "os"
+    "time"
+)
+
+// Instrumentation only: hold a real response after the source has read
+// and verified the request. Pings and other peer requests continue.
+func stage10PingDuringHold() {
+    gate := os.Getenv("ST_RC2_TCP_GATE")
+    if gate == "" { return }
+    if _, err := os.Stat(gate); err == nil {
+        fmt.Fprintln(os.Stderr, "STAGE10_TCP_PING")
+    }
+}
+
+func (c *rawConnection) stage10HoldResponse(req *Request) {
+    gate := os.Getenv("ST_RC2_TCP_GATE")
+    if gate == "" || req.Name != os.Getenv("ST_RC2_TCP_NAME") { return }
+    if _, err := os.Stat(gate); err != nil { return }
+    fmt.Fprintf(os.Stderr, "STAGE10_TCP_HOLD %s %s %d\n", req.Folder, req.Name, req.Offset)
+    tick := time.NewTicker(25*time.Millisecond)
+    defer tick.Stop()
+    for {
+        select {
+        case <-c.closed: return
+        case <-tick.C:
+            if _, err := os.Stat(gate); err != nil { return }
+        }
+    }
+}
+'''
+
 def instrument():
     changes = {
         "lib/model/rollingtarget.go": [
@@ -132,10 +189,18 @@ def instrument():
             ('\t\tdecision(searchReason, eligible)\n\t\treturnStart := time.Now()', '\t\tdecision(searchReason, eligible)\n\t\tstage10MarkReturn(s, len(remaining))\n\t\treturnStart := time.Now()'),
             ('\tprepStart := time.Now()', '\tstage10HoldPreparation(ctx, s)\n\tprepStart := time.Now()'),
         ],
+        "lib/protocol/protocol.go": [
+            ('time.NewTicker(PingSendInterval / 2)', 'time.NewTicker(3 * time.Second)'),
+            ('if d < PingSendInterval/2 {', 'if d < 3*time.Second {'),
+            ('\t\t\tc.ping()\n', '\t\t\tc.ping()\n\t\t\tstage10PingDuringHold()\n'),
+            ('\tresp := &Response{\n\t\tID:   req.ID,\n\t\tData: res.Data(),', '\tc.stage10HoldResponse(req)\n\tresp := &Response{\n\t\tID:   req.ID,\n\t\tData: res.Data(),'),
+        ],
         "lib/model/rollingpipeline.go": [
+            ('const rollingRequestTimeout = 15 * time.Minute', 'const rollingRequestTimeout = 45 * time.Second'),
             ('\t\tif ok || !queued {\n\t\t\treturn entry, lease, ok\n\t\t}', '\t\tif ok || !queued {\n\t\t\treturn entry, lease, ok\n\t\t}\n\t\tstage10HoldQueue(ctx, f)'),
         ],
         "lib/model/folder_sendrecv.go": [
+            ('\thashTemp := func() ([]protocol.BlockInfo, fs.FileInfo, error) {', '\tstage10HoldInspect(ctx, f, tempName)\n\thashTemp := func() ([]protocol.BlockInfo, fs.FileInfo, error) {'),
             ('\tselect {\n\tcase out <- ticket:\n\t\treturn true', '\tstage10HoldReturn(ctx, s)\n\tselect {\n\tcase out <- ticket:\n\t\treturn true'),
         ],
         "lib/model/sharedpullerstate.go": [
@@ -151,6 +216,7 @@ def instrument():
             s = s.replace(old, new)
         p.write_text(s)
     Path("lib/model/rc2_stage10_off_gate.go").write_text(GATE)
+    Path("lib/protocol/rc2_stage10_tcp_gate.go").write_text(RESPONSE_GATE)
 
 
 def ready(node, folder, data):
@@ -206,20 +272,26 @@ def execute(root, args, phase, report):
         pid = dst.proc.pid
         targets = {f: folders.PREFIX + folders.FIXTURES[f] for f in folders.FOLDERS}
         if phase != "return":
+            if phase in ("slowprep", "slowinspect"):
+                (src.data / "A" / "short.txt").write_bytes(b"small while preparation held")
+            if phase == "slowinspect":
+                (dst.data / "A" / (".syncthing." + lab.FILE + ".tmp")).write_bytes(targets["A"][:128*1024])
             write(src, "A", targets["A"])
-            marker = "STAGE10_A_PREPARING" if phase == "slowprep" else "STAGE10_A_GRANTED"
+            marker = {"slowprep": "STAGE10_A_PREPARING", "slowinspect": "STAGE10_A_INSPECTING"}.get(phase, "STAGE10_A_GRANTED")
             lab.wait("A holds pipeline", lambda: marker in dst.since(mark))
+            if phase in ("slowprep", "slowinspect"):
+                lab.wait("small file during slow preparation", lambda: file_ready(dst, "A", "short.txt", b"small while preparation held"))
         write(src, "B", targets["B"])
         if phase == "preparation":
             release.touch()
-        if phase in ("competitor", "slowprep"):
+        if phase in ("competitor", "slowprep", "slowinspect"):
             lab.wait("B queued", lambda: "STAGE10_B_QUEUED" in dst.since(mark))
             write(src, "C", targets["C"])
             lab.wait("C queued", lambda: "STAGE10_C_QUEUED" in dst.since(mark))
             # Hold the actual gate beyond the historic 20-second drain limit.
             time.sleep(21)
             log = dst.since(mark)
-            if phase == "slowprep":
+            if phase in ("slowprep", "slowinspect"):
                 lab.check("STAGE10_A_GRANT" not in log, "Finder granted before temp setup")
                 lab.check(f'Writing request for "{lab.FILE}" in A' not in log, "network before temp setup")
             for f in ("B", "C"):
@@ -234,11 +306,13 @@ def execute(root, args, phase, report):
             for f in folders.FOLDERS:
                 lab.check(log.count(f"STAGE10_{f}_GRANT owners=0") == 1, f"{f} grant/ownership")
                 req = f'Writing request for "{lab.FILE}" in {f}'
-                lab.check(log.count(req) == 1, f"{f} incorrect network remainder")
-                lab.check(log.index(f"STAGE10_{f}_GRANT") < log.index(req), f"{f} early network")
+                expected = 0 if f == "A" and phase == "slowinspect" else 1
+                lab.check(log.count(req) == expected, f"{f} incorrect network remainder")
+                if expected:
+                    lab.check(log.index(f"STAGE10_{f}_GRANT") < log.index(req), f"{f} early network")
                 lab.check(not dst.api(f"folder/errors?folder={f}")["errors"], f"folder {f} errors")
             lab.check(dst.proc.pid == pid and dst.proc.poll() is None, "process restarted")
-            report.update(result="PASS", pid=pid, grants=3, networkRequests=3)
+            report.update(result="PASS", pid=pid, grants=3, networkRequests=2 if phase == "slowinspect" else 3)
             return
         marker = f"STAGE10_BOUNDARY {phase}"
         lab.wait("B boundary", lambda: marker in dst.since(mark))
@@ -276,6 +350,139 @@ def execute(root, args, phase, report):
             node.stop()
 
 
+
+def configure_star(node, nodes, index, single):
+    folders.configure(node, nodes, 1, 3)
+    tree = ET.parse(node.config)
+    root = tree.getroot()
+    peers = nodes[1:] if index == 0 else [nodes[0]]
+    node.peers = peers
+    for device in root.findall("device"):
+        root.remove(device)
+    for peer in [node] + peers:
+        el = ET.SubElement(root, "device", id=peer.id, name=peer.name,
+                           compression="never", introducer="false")
+        lab.setxml(el, "address", f"tcp://127.0.0.1:{peer.bep}")
+        lab.setxml(el, "numConnections", 1)
+    member = "A" if single else folders.FOLDERS[index - 1] if index else None
+    for folder in list(root.findall("folder")):
+        f = folder.get("id")
+        if (single and f != "A") or (index and f != member):
+            root.remove(folder)
+            continue
+        folder.set("type", "receiveonly" if index == 0 else "sendonly")
+        for old in folder.findall("device"):
+            folder.remove(old)
+        members = nodes if single and not index else [node] + peers if index else [node, nodes[folders.FOLDERS.index(f) + 1]]
+        for n in members:
+            ET.SubElement(folder, "device", id=n.id)
+        lab.setxml(folder, "order", "alphabetic")
+        if single:
+            # Start the receiver's iteration after the three indices arrive.
+            lab.setxml(folder, "pullerDelayS", 10)
+    lab.setxml(root.find("options"), "rollingMaxActiveImages", 0)
+    tree.write(node.config, encoding="utf-8", xml_declaration=True)
+
+
+def file_ready(node, folder, name, data):
+    p = node.data / folder / name
+    if not p.is_file() or p.read_bytes() != data:
+        return False
+    fi = node.api(f"db/file?folder={folder}&file={name}")
+    local, glob = fi.get("local") or {}, fi.get("global") or {}
+    return bool(local.get("version") and local.get("version") == glob.get("version") and
+                local.get("blocksHash") == glob.get("blocksHash"))
+
+
+def execute_tcp(root, args, single, report):
+    nodes = []
+    gate_paths = [root / "hold-a", root / "hold-b"]
+    names = ["image-a.bin", "image-b.bin", "image-c.bin"]
+    fs = ["A"] * 3 if single else list(folders.FOLDERS)
+    payloads = [random.Random(721 + i).randbytes(lab.MIB - 17) for i in range(3)]
+    targets = [folders.PREFIX + data for data in payloads]
+    try:
+        nodes = [lab.Node(root, i, "mod", args.gated.resolve()) for i in range(4)]
+        dst = nodes[0]
+        for i, node in enumerate(nodes):
+            configure_star(node, nodes, i, single)
+        for i, node in enumerate(nodes):
+            if i in (1, 2):
+                lab.ENV["ST_RC2_TCP_GATE"] = str(gate_paths[i-1].resolve())
+                lab.ENV["ST_RC2_TCP_NAME"] = names[i-1]
+            try:
+                node.start()
+            finally:
+                lab.ENV.pop("ST_RC2_TCP_GATE", None)
+                lab.ENV.pop("ST_RC2_TCP_NAME", None)
+        lab.all_connected(nodes)
+        for i in range(3):
+            (nodes[i+1].data / fs[i] / names[i]).write_bytes(payloads[i])
+            nodes[i+1].api(f"db/scan?folder={fs[i]}", "POST")
+        for i in range(3):
+            lab.wait(f"initial {names[i]}", lambda i=i: file_ready(dst, fs[i], names[i], payloads[i]))
+        pid = dst.proc.pid
+        mark = dst.mark()
+        source_marks = [nodes[i+1].mark() for i in range(3)]
+        for gate in gate_paths:
+            gate.touch()
+        opt = dst.api("config/options")
+        opt["rollingMaxActiveImages"] = 2
+        dst.api("config/options", "PUT", opt)
+        lab.wait("limit 2", lambda: dst.api("config/options")["rollingMaxActiveImages"] == 2)
+        if single:
+            (nodes[3].data / fs[2] / names[2]).write_bytes(targets[2])
+            (nodes[3].data / fs[2] / "short.txt").write_bytes(b"ordinary")
+        for i in (0, 1):
+            (nodes[i+1].data / fs[i] / names[i]).write_bytes(targets[i])
+            nodes[i+1].api(f"db/scan?folder={fs[i]}", "POST")
+        if single:
+            nodes[3].api(f"db/scan?folder={fs[2]}", "POST")
+        for i in (0, 1):
+            lab.wait(f"response {names[i]} held", lambda i=i: f"STAGE10_TCP_HOLD {fs[i]} {names[i]}" in nodes[i+1].since(source_marks[i]))
+        # A and B are actual outstanding TCP requests, not a Go-channel gate.
+        # Dynamic limit 2 blocks C until the same live instance restores zero.
+        if not single:
+            (nodes[3].data / fs[2] / names[2]).write_bytes(targets[2])
+            (nodes[3].data / fs[2] / "short.txt").write_bytes(b"ordinary")
+            nodes[3].api(f"db/scan?folder={fs[2]}", "POST")
+        lab.wait("short bypass", lambda: file_ready(dst, fs[2], "short.txt", b"ordinary"))
+        lab.check((dst.data / fs[2] / names[2]).read_bytes() == payloads[2], "C bypassed configured 2-file limit")
+        opt["rollingMaxActiveImages"] = 0
+        dst.api("config/options", "PUT", opt)
+        lab.wait("fast C before held replies", lambda: file_ready(dst, fs[2], names[2], targets[2]))
+        for i in (0, 1):
+            lab.check((dst.data / fs[i] / names[i]).read_bytes() == payloads[i], "held file installed")
+            lab.check(gate_paths[i].exists(), "gate unexpectedly released")
+        lab.check(dst.proc.pid == pid, "receiver restarted")
+        lab.check(f'Writing request for "{names[2]}" in {fs[2]}' in dst.since(mark), "fast network source not exercised")
+        time.sleep(21)
+        # B remains connected but withholds its block. A is physically
+        # disconnected in the multiple-folder case; in the single-folder case
+        # it is released normally. Receiver times out B at the instrumented
+        # deadline (production is 15 minutes, not 45 seconds).
+        if not single:
+            nodes[1].stop()
+        gate_paths[0].unlink()
+        if not single:
+            nodes[1].start()
+        lab.wait("A independent recovery", lambda: file_ready(dst, fs[0], names[0], targets[0]), timeout=125)
+        lab.wait("live peer request timeout", lambda: "rolling block request exceeded 45s" in dst.since(mark), timeout=95)
+        lab.check(nodes[2].api("system/connections")["connections"][dst.id]["connected"], "B was not still connected")
+        lab.check("STAGE10_TCP_PING" in nodes[2].since(source_marks[1]), "no ping while response held")
+        gate_paths[1].unlink()
+        lab.wait("B retry without rescan", lambda: file_ready(dst, fs[1], names[1], targets[1]), timeout=170)
+        for f in set(fs):
+            lab.wait(f"{f} final Need=0", lambda f=f: dst.api(f"db/status?folder={f}")["needTotalItems"] == 0 and dst.api(f"db/status?folder={f}")["needBytes"] == 0)
+        lab.check(dst.proc.pid == pid, "receiver restarted")
+        report.update(result="PASS", limits=[0,2,0], heldReplies=2, fastIndependent=True,
+                      singleFolder=single, sha256=[lab.sha(data) for data in targets])
+    finally:
+        for gate in gate_paths:
+            gate.unlink(missing_ok=True)
+        for node in reversed(nodes):
+            node.stop()
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--instrument", action="store_true")
@@ -288,7 +495,7 @@ def main():
     args.work.mkdir(parents=True, exist_ok=False)
     args.reports.mkdir(parents=True, exist_ok=True)
     passed = 0
-    for phase in ("waiting", "preparation", "return", "competitor", "slowprep"):
+    for phase in ("waiting", "preparation", "return", "competitor", "slowprep", "slowinspect"):
         root = args.work / phase
         root.mkdir()
         report = {"phase": phase, "result": "FAIL"}
@@ -303,8 +510,21 @@ def main():
             for log in root.glob("*.log"):
                 (args.reports / f"{phase}-{log.name}").write_bytes(log.read_bytes())
         print(f"OFF-{phase}: {report['result']}", flush=True)
-    print(f"FINAL: ownership boundaries and ready competitor {passed}/5 PASS", flush=True)
-    lab.check(passed == 5, "ownership boundary matrix incomplete")
+    print(f"FINAL: ownership boundaries and ready competitor {passed}/6 PASS", flush=True)
+    lab.check(passed == 6, "ownership boundary matrix incomplete")
+    for single in (True, False):
+        name = "tcp-single" if single else "tcp-multiple"
+        root = args.work / name
+        root.mkdir()
+        report = {"result": "FAIL", "singleFolder": single}
+        try:
+            execute_tcp(root, args, single, report)
+        finally:
+            (args.reports / f"{name}.json").write_text(json.dumps(report, indent=2))
+            for log in root.glob("*.log"):
+                (args.reports / f"{name}-{log.name}").write_bytes(log.read_bytes())
+        print(f"{name}: {report['result']}", flush=True)
+    print("FINAL: independent held TCP sources 2/2 PASS", flush=True)
 
 
 if __name__ == "__main__":

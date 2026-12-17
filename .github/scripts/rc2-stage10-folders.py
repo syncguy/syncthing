@@ -44,7 +44,7 @@ def configure(node, nodes, copiers, limit):
     tree.write(node.config, encoding="utf-8", xml_declaration=True)
 
 
-def run_case(root, binary, copiers, limit, report):
+def run_case(root, binary, copiers, limit, report, single=False):
     nodes = []
     try:
         nodes = [lab.Node(root, i, "mod", binary) for i in range(2)]
@@ -64,8 +64,10 @@ def run_case(root, binary, copiers, limit, report):
         # Ten distinct images. With concurrency=1, seven queue behind the
         # existing A image; with concurrency=3, distribute across all folders.
         images = {f: {lab.FILE: FIXTURES[f]} for f in FOLDERS}
+        if single:
+            images = {"A": {f"image-{f}.bin": FIXTURES[f] for f in FOLDERS}, "B": {}, "C": {}}
         for i in range(7):
-            folder = "A" if limit == 1 else FOLDERS[i % 3]
+            folder = "A" if single or limit == 1 else FOLDERS[i % 3]
             images[folder][f"image-{i:02d}.bin"] = random.Random(2026121700 + i).randbytes(lab.MIB - 17)
         for generation in (0, 1):
             expected = {}
@@ -118,7 +120,7 @@ def run_case(root, binary, copiers, limit, report):
         # Existing folder, no restart. A 1/24 (4.17%) eligible remainder
         # is below 5% of the basis. A global 5% threshold skips it; 2%
         # searches and finds the single shifted position without any TCP.
-        if copiers == 1 and limit == 3:
+        if copiers == 1 and limit == 3 and not single:
             block = 128 * 1024
             src, dst = nodes
             old = (src.data / "A" / lab.FILE).read_bytes()
@@ -187,6 +189,16 @@ def main():
         print(f"{name}: {report['result']}", flush=True)
     print(f"FINAL: three-folder TCP {passed}/4 PASS", flush=True)
     lab.check(passed == 4, "three-folder matrix incomplete")
+    root = args.work / "ten-one-folder"
+    root.mkdir()
+    report = {"copiers": 1, "limit": 3, "result": "FAIL", "generations": []}
+    try:
+        run_case(root, args.binary.resolve(), 1, 3, report, single=True)
+    finally:
+        (args.reports / "ten-one-folder.json").write_text(json.dumps(report, indent=2))
+        for log in root.glob("*.log"):
+            (args.reports / ("ten-one-folder-" + log.name)).write_bytes(log.read_bytes())
+    print("FINAL: ten images in one folder PASS", flush=True)
 
 
 if __name__ == "__main__":

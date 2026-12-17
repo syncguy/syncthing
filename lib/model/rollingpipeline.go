@@ -8,15 +8,16 @@ package model
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Conservative one-disk profile, shared by all receive folders. The
-// preparation slot covers temp inspection, native copying and Finder. A
-// second file may own network remainder work, but not another preparation.
-// No lock is held while waiting for TCP. The jobQueue remains the only queue.
+// One preparation/Finder across receive folders. The optional active-file
+// limit is independent of network and write concurrency. Waiting folders
+// carry only admission age; the jobQueue remains the only file queue.
 var processRollingPipeline = newRollingPipeline()
 
 type rollingPipeline struct {
@@ -24,27 +25,29 @@ type rollingPipeline struct {
 	prep    *rollingFileLease
 	active  map[*rollingFileLease]struct{}
 	changed chan struct{}
-	io      chan struct{}
+	waiting map[*sendReceiveFolder]uint64
+	serial  uint64
 }
 
 type rollingFileLease struct {
 	pipeline   *rollingPipeline
 	remaining  atomic.Int64
 	admittedAt time.Time
+	queuedAt   time.Time
 }
 
 func newRollingPipeline() *rollingPipeline {
 	return &rollingPipeline{
 		active:  make(map[*rollingFileLease]struct{}),
 		changed: make(chan struct{}),
-		io:      make(chan struct{}, 1),
+		waiting: make(map[*sendReceiveFolder]uint64),
 	}
 }
 
 // Called with p.mu held. Admission is before any temp inspection or space
 // check. Keep one remaining-byte reservation for every admitted image.
-func (p *rollingPipeline) admitLocked(size int64) *rollingFileLease {
-	if p.prep != nil || len(p.active) >= 2 {
+func (p *rollingPipeline) admitLocked(size int64, limit int) *rollingFileLease {
+	if p.prep != nil || (limit > 0 && len(p.active) >= limit) {
 		return nil
 	}
 	l := &rollingFileLease{pipeline: p, admittedAt: time.Now()}
@@ -104,46 +107,77 @@ func (l *rollingFileLease) otherRemaining() uint64 {
 	var remaining uint64
 	for other := range p.active {
 		if other != l {
-			remaining += uint64(max(0, other.remaining.Load()))
+			bytes := uint64(max(0, other.remaining.Load()))
+			if bytes > ^uint64(0)-remaining {
+				return ^uint64(0)
+			}
+			remaining += bytes
 		}
 	}
 	return remaining
 }
 
-// Serialize actual temp mutations, including truncate and flush. Never
-// interrupt a started I/O operation or release its permit before it returns.
+// Actual writes use the existing per-folder limiter and each writer's
+// close barrier. No process-wide disk permit is held by a different image.
 func (l *rollingFileLease) lockIO(ctx context.Context) (func(), error) {
-	if l == nil {
-		return func() {}, nil
-	}
-	select {
-	case l.pipeline.io <- struct{}{}:
+	if l != nil {
 		if err := ctx.Err(); err != nil {
-			<-l.pipeline.io
 			return nil, err
 		}
-		return func() { <-l.pipeline.io }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
+	return func() {}, nil
 }
 
-// Select an ordinary queued file when a large image cannot yet be admitted.
-// The reservation and the removal from the original queue are atomic with
-// respect to the other folders sharing this process-wide disk profile.
+// Admission is FIFO among continuously waiting folders, independent of P1
+// among published Finder offers. Register only a contender, not another file
+// queue. Drop the registration on ordinary-file bypass or cancellation.
+func (p *rollingPipeline) admitFolderLocked(f *sendReceiveFolder, size int64, limit int) *rollingFileLease {
+	if _, ok := p.waiting[f]; !ok {
+		p.serial++
+		p.waiting[f] = p.serial
+	}
+	for _, serial := range p.waiting {
+		if serial < p.waiting[f] {
+			return nil
+		}
+	}
+	return p.admitLocked(size, limit)
+}
+
+func (p *rollingPipeline) forgetFolder(f *sendReceiveFolder) {
+	p.mu.Lock()
+	if _, ok := p.waiting[f]; ok {
+		delete(p.waiting, f)
+		p.signalLocked()
+	}
+	p.mu.Unlock()
+}
+
+func (p *rollingPipeline) configurationChanged() {
+	p.mu.Lock()
+	p.signalLocked()
+	p.mu.Unlock()
+}
+
+// Select ordinary queued work when an eligible image cannot yet be admitted.
 func (f *sendReceiveFolder) popRollingFile(ctx context.Context) (jobQueueEntry, *rollingFileLease, bool) {
 	p := processRollingPipeline
+	defer p.forgetFolder(f)
 	for {
 		if ctx.Err() != nil {
 			return jobQueueEntry{}, nil, false
 		}
 		p.mu.Lock()
+		limit := f.model.cfg.Options().RollingMaxActiveImages
 		var lease *rollingFileLease
 		entry, ok, queued := f.queue.popForPullMatching(func(entry jobQueueEntry) bool {
 			if !f.WeakHashEnabled(entry.size) {
 				return true
 			}
-			lease = p.admitLocked(entry.size)
+			lease = p.admitFolderLocked(f, entry.size, limit)
+			if lease != nil {
+				lease.queuedAt = entry.queuedAt
+			}
 			return lease != nil
 		})
 		changed := p.changed
@@ -157,4 +191,39 @@ func (f *sendReceiveFolder) popRollingFile(ctx context.Context) (jobQueueEntry, 
 			return jobQueueEntry{}, nil, false
 		}
 	}
+}
+
+// Unlike the ordinary minDiskFree policy, a RH admission requires a known
+// capacity even when the configured reserve is zero. Credit verified temp
+// bytes only; other admitted obligations are conservatively process-wide.
+func (f *sendReceiveFolder) checkRollingSpace(l *rollingFileLease) error {
+	usage, err := f.mtimefs.Usage(".")
+	if err != nil {
+		return fmt.Errorf("checking rolling temporary space: %w", err)
+	}
+	required := uint64(max(0, l.remaining.Load()))
+	other := l.otherRemaining()
+	if other > ^uint64(0)-required || required+other > usage.Free {
+		return errors.New("insufficient free space for rolling temporary files")
+	}
+	return f.CheckAvailableSpace(required + other)
+}
+
+// This is a request-specific liveness deadline, not a Finder/drain budget.
+// A slow but working 16 MiB block has fifteen minutes to arrive. Parent
+// cancellation remains distinguishable from a timed-out peer.
+const rollingRequestTimeout = 15 * time.Minute
+
+func rollingRequestContext(ctx context.Context, rolling bool) (context.Context, context.CancelFunc) {
+	if rolling {
+		return context.WithTimeout(ctx, rollingRequestTimeout)
+	}
+	return ctx, func() {}
+}
+
+func rollingRequestError(parent, request context.Context, err error) error {
+	if parent.Err() == nil && errors.Is(request.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("rolling block request exceeded %s", rollingRequestTimeout)
+	}
+	return err
 }

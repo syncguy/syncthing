@@ -84,6 +84,7 @@ type OptionsConfiguration struct {
 	// Rolling Finder budgets apply to existing enabled receive folders.
 	RollingScanMaxGiB      int `json:"rollingScanMaxGiB" xml:"rollingScanMaxGiB" default:"64"`
 	RollingMinRemainingPct int `json:"rollingMinRemainingPct" xml:"rollingMinRemainingPct" default:"2"`
+	RollingMaxActiveImages int `json:"rollingMaxActiveImages" xml:"rollingMaxActiveImages" default:"0"`
 
 	// Legacy deprecated
 	DeprecatedUPnPEnabled        bool     `json:"-" xml:"upnpEnabled,omitempty"`        // Deprecated: Do not use.
@@ -111,6 +112,7 @@ func (opts OptionsConfiguration) Copy() OptionsConfiguration {
 func (opts *OptionsConfiguration) prepare(guiPWIsSet bool) {
 	structutil.FillNilSlices(opts)
 	opts.RollingScanMaxGiB, opts.RollingMinRemainingPct = opts.RollingFinderSettings()
+	opts.RollingMaxActiveImages = max(0, opts.RollingMaxActiveImages)
 
 	opts.RawListenAddresses = stringutil.UniqueTrimmedStrings(opts.RawListenAddresses)
 	opts.RawGlobalAnnServers = stringutil.UniqueTrimmedStrings(opts.RawGlobalAnnServers)

@@ -126,10 +126,10 @@ func TestRollingCoordinatorReservedPrefix(t *testing.T) {
 	g = c.active
 	c.mu.Unlock()
 	c.release(g)
-	assertRollingMode(t, c, third, rollingLive)
-	// Both detached returns still occupy their capacity; the third
-	// retains its complete set of positions until capacity is available.
-	_ = z
+	// Both earlier producers are still blocked in their returns. Neither
+	// may prevent the third from taking the now-free Finder.
+	waitRollingTestGrant(t, z, 0)
+	assertRollingMode(t, c, third, rollingTaken)
 }
 
 func TestRollingCoordinatorTimeout(t *testing.T) {
@@ -312,4 +312,50 @@ func TestRollingCoordinatorPreparedWaitBudget(t *testing.T) {
 		t.Fatalf("reason=%q", p.reason)
 	}
 	i.sealAndWait()
+}
+
+func TestRollingCoordinatorBlockedReturnsDoNotHoldSearch(t *testing.T) {
+	c := newRollingCoordinator(time.Now)
+	i := &rollingIteration{coord: c}
+	t.Cleanup(i.sealAndWait)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	})
+	done := make(chan int, 3)
+	i.submitRemainder(func() bool {
+		close(entered)
+		<-gate
+		done <- 1
+		return false
+	})
+	<-entered
+	i.submitRemainder(func() bool {
+		done <- 2
+		return false
+	})
+	p, o := newRollingTestProducer(t, i, "C", 0)
+	c.publish(p)
+	waitRollingTestGrant(t, o, 0)
+	// Both return cursors still exist; the third Finder is already active.
+	i.submitRemainder(func() bool {
+		done <- 3
+		return false
+	})
+	close(gate)
+	for want := 1; want <= 3; want++ {
+		select {
+		case got := <-done:
+			if got != want {
+				t.Fatalf("remainder order %d, want %d", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("remainder sender stuck")
+		}
+	}
 }

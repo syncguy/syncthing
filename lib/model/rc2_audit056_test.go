@@ -93,7 +93,11 @@ func audit056ObservedMismatch(t *testing.T, m *testModel, f *sendReceiveFolder, 
 	must(t, err)
 	writeFile(t, f.mtimefs, source, modified)
 	must(t, f.mtimefs.Chtimes(source, info.ModTime(), info.ModTime()))
-	probe := &audit056ReadFS{Filesystem: f.mtimefs, source: source, first: modified[:protocol.MinBlockSize]}
+	// The fake filesystem intentionally has no Usage implementation.
+	// This scenario exercises source preservation, not unknown capacity.
+	// Give the fixture an explicit capacity; production must still reject
+	// unknown capacity before touching an RH temporary file.
+	probe := &audit056ReadFS{Filesystem: rollingUsageFS{Filesystem: f.mtimefs, usage: fs.Usage{Free: 1 << 40, Total: 1 << 40}}, source: source, first: modified[:protocol.MinBlockSize]}
 	f.mtimefs = probe
 
 	target := basis

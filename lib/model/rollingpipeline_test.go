@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
+	"github.com/syncthing/syncthing/lib/protocol"
 )
 
 func TestRollingFinderPipelineCapacity(t *testing.T) {
@@ -315,5 +316,47 @@ func TestRollingFinderUnknownAndReservedSpace(t *testing.T) {
 	a.setVolume("")
 	if b.otherRemaining() != 60 {
 		t.Fatal("unknown volume must reserve conservatively")
+	}
+}
+
+func TestRollingFinderVolumeKey(t *testing.T) {
+	ffs := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+	if err := ffs.MkdirAll("nested", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, nested := rollingVolumeKey(ffs, "."), rollingVolumeKey(ffs, "nested")
+	if root == "" || root != nested {
+		t.Fatalf("native filesystem volume not identified: %q / %q", root, nested)
+	}
+	if rollingVolumeKey(ffs, "missing") != "" {
+		t.Fatal("missing directory has a volume identity")
+	}
+}
+
+func TestRollingFinderPipelineIndexReceipt(t *testing.T) {
+	m, f := setupSendReceiveFolder(t)
+	t.Cleanup(m.evCancel)
+	for _, status := range []string{"committed", "commit_unconfirmed", "index_skipped"} {
+		p := newRollingPipeline()
+		p.mu.Lock()
+		lease := p.admitLocked(100, 1)
+		p.mu.Unlock()
+		lease.accepted(100)
+		lease.releasePreparation()
+		receipt := &fileIndexReceipt{installed: time.Now(), rollingLease: lease}
+		p.mu.Lock()
+		next := p.admitLocked(100, 1)
+		p.mu.Unlock()
+		if next != nil {
+			t.Fatal("installation released the active limit before index result")
+		}
+		f.resolveIndexReceipt(protocol.FileInfo{Name: "receipt.bin"}, receipt, status, nil)
+		p.mu.Lock()
+		next = p.admitLocked(100, 1)
+		p.mu.Unlock()
+		if next == nil {
+			t.Fatalf("index result %s did not release the lease", status)
+		}
+		next.close()
 	}
 }

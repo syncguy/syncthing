@@ -140,7 +140,6 @@ func TestRC2Stage10CancelOwnership(t *testing.T) {
 	}
 }
 
-
 // Exercise actual offerRolling producers with a saturated remainder channel.
 // No receiver is available until both network remainders have been accepted
 // and a third, fully local image has independently reached the finisher.

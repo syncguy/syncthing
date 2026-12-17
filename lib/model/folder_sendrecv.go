@@ -134,6 +134,7 @@ type fileIndexReceipt struct {
 	metadata          bool
 	cleanupArchive    bool
 	resolved          bool // database worker only
+	rollingLease      *rollingFileLease
 
 	reused, copied, pulled, origin, shifted, minBlocks int
 	sources                                            PullerSourcesV1
@@ -2850,7 +2851,7 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 				err = ctx.Err()
 			}
 			if err == nil {
-				receipt = &fileIndexReceipt{attemptID: state.attemptID, verifyGeneration: state.verifyGeneration, dependencyContext: ctx}
+				receipt = &fileIndexReceipt{attemptID: state.attemptID, verifyGeneration: state.verifyGeneration, dependencyContext: ctx, rollingLease: state.rollingLease}
 				state.mut.RLock()
 				receipt.reused = state.reused
 				receipt.copied = state.copyTotal
@@ -2908,7 +2909,11 @@ func (f *sendReceiveFolder) finisherRoutine(ctx context.Context, in <-chan *shar
 					"writeWaitMs", time.Duration(state.rollingWriteWaitNanos.Load()).Milliseconds(), "writeMs", time.Duration(state.rollingWriteNanos.Load()).Milliseconds(),
 					"closeMs", state.rollingCloseTime.Milliseconds())
 			}
-			state.rollingLease.close()
+			// The installed file still counts until the DB worker resolves its
+			// receipt. On an earlier failure no successful receipt owns it.
+			if err != nil {
+				state.rollingLease.close()
+			}
 		}
 	}
 }
@@ -3098,6 +3103,7 @@ func (f *sendReceiveFolder) resolveIndexReceipt(file protocol.FileInfo, receipt 
 		return
 	}
 	receipt.resolved = true
+	defer receipt.rollingLease.close()
 	f.sl.Info("File index result", slogutil.FilePath(file.Name), "attemptID", receipt.attemptID, "attemptEpoch", fileIndexAttemptEpoch, "indexStatus", status, "elapsedMs", time.Since(receipt.installed).Milliseconds(), "sourcesV1", receipt.sources, slogutil.Error(err))
 	f.evLogger.Log(events.ItemIndexResult, map[string]any{
 		"folder": f.folderID, "item": file.Name, "attemptID": receipt.attemptID, "attemptEpoch": fileIndexAttemptEpoch,

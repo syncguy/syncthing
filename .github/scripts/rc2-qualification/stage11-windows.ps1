@@ -25,9 +25,9 @@ if ($env:CGO_ENABLED -eq '0' -and ($files -notmatch 'db_open_nocgo.go' -or $file
 $files | Tee-Object -Append "$reports/environment.txt"
 go test -p 2 -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore 2>&1 | Tee-Object "$reports/tests.log"
 if ($LASTEXITCODE -ne 0) { throw "Windows regressions failed" }
-go test -p 2 -count=3 -v -timeout=5m -run '^Test(ProgressEmitterBlockedSendDisable|RC2Stage10CancelOwnership|RC2Stage10FinderMeasuredIO)$' ./lib/model 2>&1 | Tee-Object "$reports/targeted.log"
+go test -p 2 -count=3 -v -timeout=5m -run '^Test(ProgressEmitterBlockedSendDisable|RC2Stage10CancelOwnership|RC2Stage10SaturatedRemainderChannel|RollingFinderVolumeKey|RC2Stage10FinderMeasuredIO)$' ./lib/model 2>&1 | Tee-Object "$reports/targeted.log"
 if ($LASTEXITCODE -ne 0) { throw "Windows targeted tests failed" }
-foreach ($name in @('TestProgressEmitterBlockedSendDisable','TestRC2Stage10CancelOwnership','TestRC2Stage10FinderMeasuredIO')) {
+foreach ($name in @('TestProgressEmitterBlockedSendDisable','TestRC2Stage10CancelOwnership','TestRC2Stage10SaturatedRemainderChannel','TestRollingFinderVolumeKey','TestRC2Stage10FinderMeasuredIO')) {
   if (@(Select-String -Path "$reports/targeted.log" -Pattern "^--- PASS: $name ").Count -ne 3) { throw "Missing repeated PASS: $name" }
 }
 go run build.go assets

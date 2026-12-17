@@ -207,6 +207,11 @@ func (f *sendReceiveFolder) popRollingFile(ctx context.Context) (jobQueueEntry, 
 // capacity even when the configured reserve is zero. Credit verified temp
 // bytes only; unknown volume identities conservatively count against all.
 func (f *sendReceiveFolder) checkRollingSpace(l *rollingFileLease, parent string) error {
+	// Snapshot reservations before sampling free space. Completion of a
+	// concurrent write between the two samples is conservative in this
+	// order; sampling free space first could count those bytes twice.
+	required := uint64(max(0, l.remaining.Load()))
+	other := l.otherRemaining()
 	usage, err := f.mtimefs.Usage(parent)
 	if err != nil {
 		return fmt.Errorf("checking rolling temporary space: %w", err)
@@ -214,8 +219,6 @@ func (f *sendReceiveFolder) checkRollingSpace(l *rollingFileLease, parent string
 	if usage.Total == 0 {
 		return errors.New("unknown rolling temporary filesystem capacity")
 	}
-	required := uint64(max(0, l.remaining.Load()))
-	other := l.otherRemaining()
 	if other > ^uint64(0)-required || required+other > usage.Free {
 		return errors.New("insufficient free space for rolling temporary files")
 	}

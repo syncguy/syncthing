@@ -151,6 +151,9 @@ func TestAudit053RenameProtectionFault(t *testing.T) {
 func TestAudit053DirectoryPreparationFailure(t *testing.T) {
 	m, f := setupSendReceiveFolder(t)
 	t.Cleanup(m.evCancel)
+	// Supply a known virtual capacity so the intended network-fault
+	// fixture reaches preparation, rather than failing the space preflight.
+	f.mtimefs = rollingUsageFS{Filesystem: f.mtimefs, usage: fs.Usage{Free: 1 << 40, Total: 1 << 40}}
 	f.BlockIndexing = true
 	f.WeakHashMinSizeMiB = 1
 	f.MaxConflicts = 5

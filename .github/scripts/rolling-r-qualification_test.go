@@ -12,6 +12,7 @@ import (
 	"errors"
 	"hash/adler32"
 	"io"
+	"syscall"
 	"math/rand"
 	"testing"
 
@@ -221,4 +222,48 @@ func TestRollingQualificationWriteFailure(t *testing.T) {
 			t.Logf("%s write after one successful block: no false completion, slot released", name)
 		})
 	}
+}
+
+func TestRollingQualificationENOSPCReleasesActiveImage(t *testing.T) {
+	f, state, oldData, _ := qualificationFixture(t)
+	p := newRollingPipeline()
+	p.mu.Lock()
+	lease := p.admitLocked(state.file.Size, 1)
+	p.mu.Unlock()
+	if lease == nil {
+		t.Fatal("first image not admitted")
+	}
+	defer lease.close()
+	lease.releasePreparation()
+	state.rollingLease = lease
+	dst, err := state.tempFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := &qualificationFaultWriter{File: dst.fd, err: syscall.ENOSPC}
+	dst.fd = writer
+	pending := state.blocks[:8]
+	released := 0
+	_ = f.copyShiftedBlocksWithRelease(t.Context(), state, pending, f.Filesystem(), func() { released++ }, nil)
+	if writer.calls != 2 || released != 1 || !errors.Is(state.failed(), syscall.ENOSPC) {
+		t.Fatalf("ENOSPC not propagated: calls=%d released=%d err=%v", writer.calls, released, state.failed())
+	}
+	p.mu.Lock()
+	blocked := p.admitLocked(state.file.Size, 1)
+	p.mu.Unlock()
+	if blocked != nil {
+		blocked.close()
+		t.Fatal("failed image released its active slot before failed finish")
+	}
+	qualificationReleased(t, state)
+	qualificationFailedFinish(t, f, state, oldData)
+	lease.close()
+	p.mu.Lock()
+	next := p.admitLocked(state.file.Size, 1)
+	p.mu.Unlock()
+	if next == nil {
+		t.Fatal("ENOSPC retained capacity; next image cannot enter with N=1")
+	}
+	next.releasePreparation()
+	next.close()
 }

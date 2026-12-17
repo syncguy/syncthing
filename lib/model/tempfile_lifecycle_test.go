@@ -533,7 +533,7 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	}
 	defer lease.close()
 	in := make(chan copyBlocksState, 1)
-	err = f.handleFileWithPipeline(t.Context(), file, in, false, nil)
+	err = f.handleFileWithPipeline(t.Context(), file, in, false, lease)
 	if err == nil || !wrapped.replaced || len(in) != 0 {
 		t.Fatalf("discard did not reject replacement: err=%v replaced=%t published=%d", err, wrapped.replaced, len(in))
 	}

@@ -464,9 +464,9 @@ func TestTempLifecycleIdentityBeforeWriteAndInstall(t *testing.T) {
 
 type tempReplacementDuringWritableFS struct {
 	fs.Filesystem
-	temp string
+	temp        string
 	replacement []byte
-	replaced bool
+	replaced    bool
 }
 
 func (f *tempReplacementDuringWritableFS) Stat(name string) (fs.FileInfo, error) {
@@ -517,7 +517,9 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	initial, err := f.mtimefs.Lstat(temp)
 	must(t, err)
 	wrapped := &tempReplacementDuringWritableFS{
-		Filesystem: f.mtimefs, temp: temp, replacement: replacement,
+		Filesystem: f.mtimefs,
+		temp:        temp,
+		replacement: replacement,
 	}
 	original := f.mtimefs
 	f.mtimefs = wrapped
@@ -551,7 +553,10 @@ func TestTempLifecycleReplacementDuringDiscard(t *testing.T) {
 	if initial.IsRegular() != replacedInfo.IsRegular() || initial.Size() != replacedInfo.Size() || !initial.ModTime().Equal(replacedInfo.ModTime()) {
 		t.Fatal("replacement did not retain metadata")
 	}
-	for _, tc := range []struct{ name string; data []byte }{
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
 		{temp, replacement}, {file.Name, oldData},
 	} {
 		fd, err := original.Open(tc.name)

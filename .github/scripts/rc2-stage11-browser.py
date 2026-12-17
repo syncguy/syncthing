@@ -364,9 +364,13 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
                 page.evaluate("""() => {const s = angular.element(document.documentElement).scope();
                     s.$apply(() => s.advanced());}""")
                 expect(advanced).to_be_visible()
-                advanced.locator("#advancedDefaultsHeading").click()
                 group = advanced.locator("#advancedDefaultRollingHeading")
-                group.click()
+                if not group.is_visible():
+                    advanced.locator("#advancedDefaultsHeading").click()
+                expect(group).to_be_visible()
+                if not active.is_visible():
+                    group.click()
+                expect(active).to_be_visible()
                 expect(active).to_have_value("3")
                 expect(scan).to_have_value("96")
                 expect(pct).to_have_value("0")

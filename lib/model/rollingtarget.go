@@ -77,6 +77,22 @@ func (f *sendReceiveFolder) offerRolling(ctx context.Context, iter *rollingItera
 	// the last ticket has been sent or the attempt has failed. Its cursor is
 	// rotated by the iteration's single network sender, not by Finder.
 	submitReturn := func(reason string, first, searched int, remaining []protocol.BlockInfo, returnStart time.Time) {
+		// A fully local image has no network work to schedule. In
+		// particular, a saturated pull channel must not delay finishing it.
+		if len(remaining) == 0 {
+			if err := f.revalidateRolling(ctx, s); err != nil {
+				s.fail(err)
+			}
+			if err := s.failed(); err != nil {
+				reason = failedReason(err)
+			}
+			returnTime = time.Since(returnStart)
+			outcome(reason, first, searched, remaining, 0)
+			if s.releaseProducer() {
+				out <- s
+			}
+			return
+		}
 		sent := 0
 		iter.submitRemainder(func() bool {
 			if sent == 0 {

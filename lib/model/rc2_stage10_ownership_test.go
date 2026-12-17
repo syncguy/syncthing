@@ -113,8 +113,11 @@ func TestRC2Stage10CancelOwnership(t *testing.T) {
 				t.Fatalf("owners=%d debt=%d active=%t offer=%v finish=%d failure=%v", owners, debt, active, offer, len(out), state.failed())
 			}
 			c.mu.Lock()
-			empty := c.active == nil && c.draining == nil && len(c.offers) == 0 && iter.detached == 0
+			empty := c.active == nil && c.draining == nil && len(c.offers) == 0
 			c.mu.Unlock()
+			iter.returnMu.Lock()
+			empty = empty && !iter.returning && len(iter.returns) == 0
+			iter.returnMu.Unlock()
 			if !empty {
 				t.Fatal("coordinator retained canceled work")
 			}
@@ -134,5 +137,64 @@ func TestRC2Stage10CancelOwnership(t *testing.T) {
 			}
 			t.Logf("phase=%s owners=0 debt=0 next grant=8/8", phase)
 		})
+	}
+}
+
+
+// Exercise actual offerRolling producers with a saturated remainder channel.
+// No receiver is available until both network remainders have been accepted
+// and a third, fully local image has independently reached the finisher.
+func TestRC2Stage10SaturatedRemainderChannel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	iter := &rollingIteration{coord: newRollingCoordinator(time.Now)}
+	defer func() {
+		cancel()
+		iter.sealAndWait()
+	}()
+	pulls := make(chan pullBlockState)
+	out := make(chan *sharedPullerState, 3)
+	var waiting []copyBlocksState
+	for i := 0; i < 2; i++ {
+		f, state := rollingDeadlineFixture(t)
+		state.stopFileContext()
+		state.bindFileContext(ctx, state.attemptID)
+		pending := slices.Clone(state.blocks)
+		for j := range pending {
+			pending[j].WeakHash = 0
+		}
+		if !f.offerRolling(ctx, iter, state, pending, pulls, out) {
+			t.Fatal("network remainder not accepted")
+		}
+		waiting = append(waiting, state)
+	}
+	stage10Wait(t, func() bool {
+		waiting[0].mut.RLock()
+		defer waiting[0].mut.RUnlock()
+		return waiting[0].netOwners == 1
+	})
+	f, local := rollingDeadlineFixture(t)
+	if !f.offerRolling(ctx, iter, local, local.blocks, pulls, out) {
+		t.Fatal("third Finder not admitted")
+	}
+	select {
+	case finished := <-out:
+		if finished != local.sharedPullerState || local.failed() != nil || local.Progress().CopiedFromOriginShifted != 8 {
+			t.Fatal("fully local image did not finish independently")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("saturated network delayed fully local image")
+	}
+	cancel()
+	iter.sealAndWait()
+	for _, state := range waiting {
+		state.mut.RLock()
+		owners, debt := state.netOwners, state.netBytes
+		state.mut.RUnlock()
+		if owners != 0 || debt != 0 {
+			t.Fatalf("network ownership leaked: %d owners, %d bytes", owners, debt)
+		}
+	}
+	if len(out) != 2 {
+		t.Fatalf("expected two canceled finishers, got %d", len(out))
 	}
 }

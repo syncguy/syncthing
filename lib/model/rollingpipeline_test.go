@@ -296,15 +296,24 @@ func TestRollingFinderUnknownAndReservedSpace(t *testing.T) {
 	defer a.close()
 	defer b.close()
 	f := &sendReceiveFolder{folder: &folder{mtimefs: rollingUsageFS{err: errors.New("unknown")}}}
-	if f.checkRollingSpace(b) == nil {
+	if f.checkRollingSpace(b, ".") == nil {
 		t.Fatal("unknown capacity admitted")
 	}
 	f.mtimefs = rollingUsageFS{usage: fs.Usage{Free: 159, Total: 1000}}
-	if f.checkRollingSpace(b) == nil {
+	if f.checkRollingSpace(b, ".") == nil {
 		t.Fatal("overcommitted outstanding bytes")
 	}
 	f.mtimefs = rollingUsageFS{usage: fs.Usage{Free: 160, Total: 1000}}
-	if err := f.checkRollingSpace(b); err != nil {
+	if err := f.checkRollingSpace(b, "."); err != nil {
 		t.Fatal(err)
+	}
+	a.setVolume("volume-a")
+	b.setVolume("volume-b")
+	if b.otherRemaining() != 0 {
+		t.Fatal("different volume was charged twice")
+	}
+	a.setVolume("")
+	if b.otherRemaining() != 60 {
+		t.Fatal("unknown volume must reserve conservatively")
 	}
 }

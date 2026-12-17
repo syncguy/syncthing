@@ -316,13 +316,16 @@ func (c *rollingCoordinator) reconcileLocked(actions []func()) []func() {
 				return append(actions, func() { go c.watch(d) })
 			}
 		}
-		var deadline time.Time
-		if d := c.draining; d != nil && d.p == p {
+		readyDeadline := p.publishedAt.Add(rollingReadyWait)
+		deadline := readyDeadline
+		if d := c.draining; d != nil && d.p == p && d.deadline.Before(deadline) {
 			deadline = d.deadline
 		}
 		if !p.claim(deadline) {
 			p.reason = "claim_failed"
-			if !deadline.IsZero() && !c.now().Before(deadline) {
+			if !c.now().Before(readyDeadline) {
+				p.reason = "ready_timeout"
+			} else if !c.now().Before(deadline) {
 				p.reason = "drain_timeout"
 			}
 			actions = c.withdrawLocked(p, rollingDirect, actions)

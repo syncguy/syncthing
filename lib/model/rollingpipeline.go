@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/config"
 )
 
 // One preparation/Finder across receive folders. The optional active-file
@@ -34,6 +36,7 @@ type rollingFileLease struct {
 	remaining  atomic.Int64
 	admittedAt time.Time
 	queuedAt   time.Time
+	volume     string // protected by pipeline.mu; empty is unknown
 }
 
 func newRollingPipeline() *rollingPipeline {
@@ -97,6 +100,13 @@ func (l *rollingFileLease) accepted(bytes int64) {
 	}
 }
 
+func (l *rollingFileLease) setVolume(volume string) {
+	p := l.pipeline
+	p.mu.Lock()
+	l.volume = volume
+	p.mu.Unlock()
+}
+
 func (l *rollingFileLease) otherRemaining() uint64 {
 	if l == nil {
 		return 0
@@ -106,7 +116,7 @@ func (l *rollingFileLease) otherRemaining() uint64 {
 	defer p.mu.Unlock()
 	var remaining uint64
 	for other := range p.active {
-		if other != l {
+		if other != l && (l.volume == "" || other.volume == "" || l.volume == other.volume) {
 			bytes := uint64(max(0, other.remaining.Load()))
 			if bytes > ^uint64(0)-remaining {
 				return ^uint64(0)
@@ -195,18 +205,22 @@ func (f *sendReceiveFolder) popRollingFile(ctx context.Context) (jobQueueEntry, 
 
 // Unlike the ordinary minDiskFree policy, a RH admission requires a known
 // capacity even when the configured reserve is zero. Credit verified temp
-// bytes only; other admitted obligations are conservatively process-wide.
-func (f *sendReceiveFolder) checkRollingSpace(l *rollingFileLease) error {
-	usage, err := f.mtimefs.Usage(".")
+// bytes only; unknown volume identities conservatively count against all.
+func (f *sendReceiveFolder) checkRollingSpace(l *rollingFileLease, parent string) error {
+	usage, err := f.mtimefs.Usage(parent)
 	if err != nil {
 		return fmt.Errorf("checking rolling temporary space: %w", err)
+	}
+	if usage.Total == 0 {
+		return errors.New("unknown rolling temporary filesystem capacity")
 	}
 	required := uint64(max(0, l.remaining.Load()))
 	other := l.otherRemaining()
 	if other > ^uint64(0)-required || required+other > usage.Free {
 		return errors.New("insufficient free space for rolling temporary files")
 	}
-	return f.CheckAvailableSpace(required + other)
+	usage.Free -= required + other
+	return config.CheckFreeSpace(f.MinDiskFree, usage)
 }
 
 // This is a request-specific liveness deadline, not a Finder/drain budget.

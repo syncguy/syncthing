@@ -1587,9 +1587,11 @@ func (f *sendReceiveFolder) handleFileWithPipeline(ctx context.Context, file pro
 	s.rollingInspectTime = time.Since(inspectStart)
 	if lease != nil {
 		// Credit only verified positions in the existing temporary file.
-		// The reservation is conservative across all mounted filesystems.
+		// Account for all outstanding reservations on the same target volume.
 		lease.accepted(s.acceptedBytes)
-		if err := f.checkRollingSpace(lease); err != nil {
+		parent := filepath.Dir(tempName)
+		lease.setVolume(rollingVolumeKey(f.mtimefs, parent))
+		if err := f.checkRollingSpace(lease, parent); err != nil {
 			return err
 		}
 	}

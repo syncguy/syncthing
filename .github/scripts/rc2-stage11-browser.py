@@ -247,11 +247,25 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
                 desc = bar.get_attribute("aria-describedby")
                 tip = modal.locator("#" + desc)
                 expect(tip).to_have_count(1)
+                readout = modal.locator(".rh-readout")
+                expect(readout).to_be_visible()
+                expect(readout).to_contain_text(tr("Shifted blocks"))
+                lab.check(readout.evaluate("el => el.scrollWidth <= el.clientWidth + 1"),
+                          "clipped progress readout")
+                fill = bar.locator(".rh-shifted")
+                fraction = fill.evaluate("el => parseFloat(el.style.width)")
+                lab.check(0 <= fraction <= 100, "invalid shifted segment")
+                if case in ("exact", "all-shifted", "no-shifted", "empty"):
+                    lab.check(fraction == (100 if case in ("exact", "all-shifted") else 0),
+                              "incorrect shifted segment")
                 if case in ("exact", "old-wire"):
                     bar.focus()
                     expect(bar).to_be_focused()
                     expect(tip).to_be_visible()
                     expect(tip).to_contain_text(tr("Copied from shifted blocks"))
+                    expect(readout).to_be_hidden()
+                    lab.check(tip.evaluate("el => el.scrollWidth <= el.clientWidth + 1"),
+                              "clipped progress tooltip")
                     page.screenshot(path=str(reports / (record["case"] + "-focus.png")))
                     page.keyboard.press("Escape")
                     expect(tip).to_be_hidden()

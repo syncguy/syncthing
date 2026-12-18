@@ -4,11 +4,12 @@
 
     <div id="download-legend" ng-if="downloadProgressEnabled()">
       <div class="progress">
-        <div class="progress-bar progress-bar-success" style="width: 20%"><span translate class="show">Reused</span></div>
-        <div class="progress-bar" style="width: 20%"><span translate class="show">Copied from original</span></div>
-        <div class="progress-bar progress-bar-info" style="width: 20%"><span translate class="show">Copied from elsewhere</span></div>
-        <div class="progress-bar progress-bar-warning" style="width: 20%"><span translate class="show">Downloaded</span></div>
-        <div class="progress-bar progress-bar-danger" style="width: 20%"><span translate class="show">Downloading</span></div>
+        <div class="progress-bar progress-bar-success"><span translate class="show">Reused</span></div>
+        <div class="progress-bar"><span translate class="show">Copied from original</span></div>
+        <div class="progress-bar rh-shifted"><span translate class="show">Shifted blocks</span></div>
+        <div class="progress-bar progress-bar-info"><span translate class="show">Copied from elsewhere</span></div>
+        <div class="progress-bar progress-bar-warning"><span translate class="show">Downloaded</span></div>
+        <div class="progress-bar progress-bar-danger"><span translate class="show">Downloading</span></div>
       </div>
 
       <hr />
@@ -46,13 +47,26 @@
                    ng-attr-aria-valuetext="{{'Progress' | translate}}: {{progress[neededFolder][f.name].donePercent | number:2}}%; {{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}; {{'Downloaded' | translate}}: {{progress[neededFolder][f.name].exactSources ? ((progress[neededFolder][f.name].networkBytes | binary) + 'B') : ((progress[neededFolder][f.name].pulled | number:2) + '% (' + ('By block count' | translate) + ')')}}{{progress[neededFolder][f.name].invalidSources ? '; ' + ('Incomplete progress data' | translate) : ''}}"
                    ng-attr-aria-describedby="rh-progress-{{$id}}">
                 <div class="progress-bar progress-bar-success" ng-style="{'width': progress[neededFolder][f.name].reused.toFixed(6) + '%'}"></div>
-                <div class="progress-bar" ng-style="{'width': progress[neededFolder][f.name].copiedFromOrigin.toFixed(6) + '%'}"></div>
+                <div class="progress-bar" ng-style="{'width': progress[neededFolder][f.name].copiedFromOrigin.toFixed(6) + '%'}">
+                  <span aria-hidden="true" class="rh-shifted" ng-style="{'width': progress[neededFolder][f.name].shiftedWithinOrigin.toFixed(6) + '%'}"></span>
+                </div>
                 <div class="progress-bar progress-bar-info" ng-style="{'width': progress[neededFolder][f.name].copiedFromElsewhere.toFixed(6) + '%'}"></div>
                 <div class="progress-bar progress-bar-warning" ng-style="{'width': progress[neededFolder][f.name].pulled.toFixed(6) + '%'}"></div>
                 <div class="progress-bar progress-bar-danger" ng-style="{'width': progress[neededFolder][f.name].pulling.toFixed(6) + '%'}"></div>
                 <span class="show frontal">
                   <span ng-if="!progress[neededFolder][f.name].exactSources">≈ </span>{{progress[neededFolder][f.name].bytesDone | binary}}B / {{progress[neededFolder][f.name].bytesTotal | binary}}B
                 </span>
+              </div>
+              <div class="rh-readout" aria-hidden="true" ng-hide="rhTip">
+                <span><span translate>Progress</span></span>
+                <strong>{{progress[neededFolder][f.name].donePercent | number:2}}%</strong>
+                <span><span translate>Shifted blocks</span></span>
+                <strong>{{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%<span ng-if="progress[neededFolder][f.name].exactSources"> ({{progress[neededFolder][f.name].shiftedBytes | binary}}B)</span></strong>
+                <span><span translate>Downloaded</span></span>
+                <strong ng-if="progress[neededFolder][f.name].exactSources">{{progress[neededFolder][f.name].networkBytes | binary}}B</strong>
+                <strong ng-if="!progress[neededFolder][f.name].exactSources">{{progress[neededFolder][f.name].pulled | number:2}}%</strong>
+                <span class="rh-note" ng-if="!progress[neededFolder][f.name].exactSources" translate>By block count</span>
+                <span class="rh-note" ng-if="progress[neededFolder][f.name].invalidSources" translate>Incomplete progress data</span>
               </div>
               <div ng-attr-id="rh-progress-{{$id}}" class="small-data" ng-show="rhTip" role="tooltip">{{'Progress' | translate}}: {{progress[neededFolder][f.name].donePercent | number:2}}%; {{'Copied from shifted blocks' | translate}}: {{progress[neededFolder][f.name].copiedFromOriginShifted | number:2}}%{{progress[neededFolder][f.name].exactSources ? ' (' + (progress[neededFolder][f.name].shiftedBytes | binary) + 'B)' : ' (' + ('By block count' | translate) + ')'}}; {{'Downloaded' | translate}}: {{progress[neededFolder][f.name].exactSources ? ((progress[neededFolder][f.name].networkBytes | binary) + 'B') : ((progress[neededFolder][f.name].pulled | number:2) + '% (' + ('By block count' | translate) + ')')}}{{progress[neededFolder][f.name].invalidSources ? '; ' + ('Incomplete progress data' | translate) : ''}}</div>
             </div>

@@ -34,4 +34,20 @@ empty.total = empty.reused = empty.copiedFromOrigin = empty.copiedFromOriginShif
 empty.sourcesV1.temp = empty.sourcesV1.finderShifted = {blocks: 0, bytes: 0};
 assert.equal(view(empty).exactSources, true);
 assert.equal(view(empty).donePercent, 0);
+assert.equal(view(empty).shiftedWithinOrigin, 0);
+assert.equal(view(snapshot()).shiftedWithinOrigin, 100);
+const mixed = snapshot();
+Object.assign(mixed, { total: 10000, reused: 0, copiedFromOrigin: 7827,
+    copiedFromOriginShifted: 6918, bytesTotal: 10000, bytesDone: 7827 });
+mixed.sourcesV1.temp = { blocks: 0, bytes: 0 };
+mixed.sourcesV1.nativeOrigin = { blocks: 909, bytes: 909 };
+mixed.sourcesV1.finderShifted = { blocks: 6918, bytes: 6918 };
+for (const exact of [true, false]) {
+    if (!exact) delete mixed.sourcesV1;
+    const p = view(mixed);
+    assert.equal(p.exactSources, exact);
+    assert.equal(p.donePercent, 78.27);
+    assert.equal(p.copiedFromOriginShifted, 69.18);
+    assert(Math.abs(p.copiedFromOrigin * p.shiftedWithinOrigin / 100 - 69.18) < 1e-8);
+}
 console.log('Progress snapshot validation: PASS');

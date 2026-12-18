@@ -84,6 +84,7 @@
     "Continuously watching for changes is now available within Syncthing. This will detect changes on disk and issue a scan on only the modified paths. The benefits are that changes are propagated quicker and that less full scans are required.": "В Syncthing теперь доступно непрерывное отслеживание изменений на диске, что позволяет выполнять сканирование только изменившихся путей. Благодаря этому полное сканирование выполняется реже, а изменения распространяются быстрее.",
     "Copied from elsewhere": "Скопировано из другого места",
     "Copied from original": "Скопировано с оригинала",
+    "Shifted blocks": "Со смещением",
     "Copied from shifted blocks": "Переиспользовано смещённых блоков",
     "Copied!": "Скопировано!",
     "Copy": "Скопировать",

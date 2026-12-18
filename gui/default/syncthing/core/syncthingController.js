@@ -501,6 +501,10 @@ angular.module('syncthing.core')
             };
             p.copiedFromOriginShifted = denominator > 0 ?
                 Math.min(p.copiedFromOrigin, 100 * count(exact ? sources.finderShifted.bytes : s.copiedFromOriginShifted) / denominator) : 0;
+            // The striped segment sits inside the origin bar, so its denominator is
+            // the width of that bar. It must never add to the completed total.
+            p.shiftedWithinOrigin = p.copiedFromOrigin > 0 ?
+                Math.min(100, 100 * p.copiedFromOriginShifted / p.copiedFromOrigin) : 0;
             p.donePercent = Math.min(100, p.reused + p.copiedFromOrigin + p.copiedFromElsewhere + p.pulled);
             return p;
         }

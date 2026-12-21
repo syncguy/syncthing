@@ -1,5 +1,8 @@
 {
     "Default Shifted Block Search": "Стандартный поиск смещённых блоков",
+    "Shifted Block Search": "Поиск смещённых блоков",
+    "From {%size%} GiB": "от {{size}} ГиБ",
+    "From {%size%} MiB": "от {{size}} МиБ",
     "Eligible remainder threshold, % of new file size": "Порог пригодного остатка, % от размера нового файла",
     "Maximum simultaneously processed images": "Максимальное количество одновременно обрабатываемых образов",
     "Maximum old file scan, GiB": "Максимальный объём сканирования старого файла, ГиБ",

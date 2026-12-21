@@ -508,6 +508,17 @@
                             <span ng-if="!folder.blockIndexing" translate>No</span>
                           </td>
                         </tr>
+                        <tr ng-if="(folder.type === 'sendreceive' || folder.type === 'receiveonly') && folder.weakHashMinSizeMiB != null">
+                          <th scope="row" id="shifted-search-{{folder.id}}"><span class="fas fa-fw fa-search" aria-hidden="true"></span>&nbsp;<span translate>Shifted Block Search</span></th>
+                          <td class="text-right no-overflow-ellipse overflow-break-word">
+                            <a href="" ng-click="editShiftedBlockSearch(folder)" aria-haspopup="dialog" aria-controls="editFolder"
+                               aria-describedby="shifted-search-{{folder.id}}" title="{{'Rolling Adler-32 minimum file size' | translate}}">
+                              <span ng-if="folder.weakHashMinSizeMiB <= 0" translate>Disabled</span>
+                              <span ng-if="folder.weakHashMinSizeMiB > 0 && folder.weakHashMinSizeMiB % 1024 === 0" translate translate-value-size="{{folder.weakHashMinSizeMiB / 1024 | localeNumber}}">From {%size%} GiB</span>
+                              <span ng-if="folder.weakHashMinSizeMiB > 0 && folder.weakHashMinSizeMiB % 1024 !== 0" translate translate-value-size="{{folder.weakHashMinSizeMiB | localeNumber}}">From {%size%} MiB</span>
+                            </a>
+                          </td>
+                        </tr>
                         <tr ng-if="folder.ignorePerms">
                           <th><span class="far fa-fw fa-minus-square"></span>&nbsp;<span translate>Ignore Permissions</span></th>
                           <td class="text-right">

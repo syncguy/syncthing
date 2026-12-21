@@ -2554,6 +2554,17 @@ angular.module('syncthing.core')
             editFolder(initialTab);
         };
 
+        $scope.editShiftedBlockSearch = function (folderCfg) {
+            $('#editFolder').one('shown.bs.modal', function () {
+                var field = document.getElementById('weakHashMinSizeMiB');
+                if (field) {
+                    field.focus();
+                    field.scrollIntoView({ block: 'center' });
+                }
+            });
+            $scope.editFolderExisting(folderCfg, '#folder-advanced');
+        };
+
         function editFolderLoadingIgnores() {
             $scope.ignores.text = 'Loading...';
             $scope.ignores.error = null;

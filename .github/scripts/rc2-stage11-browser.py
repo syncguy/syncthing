@@ -304,12 +304,25 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
         form_record = {"case":prefix + "-threshold", "result":"FAIL", "values":[]}
         try:
             before = node.api(f"config/folders/{lab.FOLDER}")
-            page.evaluate("""folder => {const s = angular.element(document.documentElement).scope();
-                s.$apply(() => s.editFolderExisting(s.folders[folder], '#folder-advanced'));}""", lab.FOLDER)
+            panel = page.locator("#folders-0 > .panel").filter(has_text=lab.FOLDER)
+            panel.locator("button.panel-heading").click()
+            expect(panel.locator(".panel-body")).to_be_visible()
+            shortcut = panel.locator('a[ng-click="editShiftedBlockSearch(folder)"]')
+            if old:
+                expect(shortcut).to_have_count(0)
+                page.evaluate("""folder => {const s = angular.element(document.documentElement).scope();
+                    s.$apply(() => s.editFolderExisting(s.folders[folder], '#folder-advanced'));}""", lab.FOLDER)
+            else:
+                expect(panel.locator('th[id^="shifted-search-"]')).to_contain_text(tr("Shifted Block Search"))
+                expect(shortcut).to_have_text(tr("From {%size%} MiB").replace("{{size}}", "1"))
+                shortcut.click()
             editor = page.locator("#editFolder")
             expect(editor).to_be_visible()
             field = editor.locator("#weakHashMinSizeMiB")
             expect(field).to_be_visible()
+            if not old:
+                expect(field).to_be_focused()
+                expect(field).to_be_in_viewport()
             expected = 0 if old else 1
             expect(field).to_have_value(str(expected))
             lab.check(field.get_attribute("aria-required") == "true", "missing required accessibility state")
@@ -331,6 +344,8 @@ def browser_page(browser, node, language, old, inputs, assets, reports, results,
             expect(editor).to_be_hidden()
             after = node.api(f"config/folders/{lab.FOLDER}")
             lab.check(before.get("weakHashMinSizeMiB") == after.get("weakHashMinSizeMiB"), "test modified actual server")
+            if not old:
+                expect(shortcut).to_have_text(tr("From {%size%} MiB").replace("{{size}}", "1"))
             # Check the instance-wide fields against real EN/RU translations,
             # including absence on an older backend and browser validation.
             opts_before = node.api("config/options")

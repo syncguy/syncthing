@@ -1,5 +1,8 @@
 {
     "Default Shifted Block Search": "Default Shifted Block Search",
+    "Shifted Block Search": "Shifted Block Search",
+    "From {%size%} GiB": "From {{size}} GiB",
+    "From {%size%} MiB": "From {{size}} MiB",
     "Eligible remainder threshold, % of new file size": "Eligible remainder threshold, % of new file size",
     "Maximum simultaneously processed images": "Maximum simultaneously processed images",
     "Maximum old file scan, GiB": "Maximum old file scan, GiB",

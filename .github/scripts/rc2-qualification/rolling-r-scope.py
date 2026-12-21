@@ -9,6 +9,7 @@ PATTERNS = [
     ".github/workflows/rc2-qualification.yaml",
     ".github/scripts/rc2-qualification/**",
     ".github/scripts/rc2-stage11-*",
+    "lib/model/rc2_stage10_windows_test.go",
     "lib/model/rc2_stage11_cost_test.go",
     "internal/db/sqlite/rc2_stage11_cost_test.go",
     "gui/default/syncthing/transfer/neededFilesModalView.html",

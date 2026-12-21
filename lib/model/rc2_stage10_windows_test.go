@@ -107,6 +107,7 @@ func stage10NativeFolder(t *testing.T, root string) (*sendReceiveFolder, db.DB) 
 	cfg.WeakHashMinSizeMiB = 0
 	must(t, os.MkdirAll(cfg.Path, 0o700))
 	f.FolderConfiguration = cfg
+	f.fs = cfg.Filesystem() // Keep native operations on the relocated test root.
 	f.ignores = ignore.New(cfg.Filesystem())
 	dbPath := filepath.Join(root, "db")
 	must(t, os.MkdirAll(dbPath, 0o700))

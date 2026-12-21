@@ -330,6 +330,92 @@ func TestNativeCopyBufferOnCandidate(t *testing.T) {
 	}
 }
 
+func TestHandleFileRejectsInvalidEncryptedHash(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	f.Type = config.FolderTypeReceiveEncrypted
+	file := setupFile("invalid-hash", []int{1})
+	file.RawBlockSize += 40 // Correct encrypted width, but the hash is still plaintext.
+	in := make(chan copyBlocksState, 1)
+	if err := f.handleFile(t.Context(), file, in); err == nil || !strings.Contains(err.Error(), "invalid target block hash length") {
+		t.Fatalf("expected descriptor rejection, got %v", err)
+	}
+	if len(in) != 0 {
+		t.Fatal("invalid descriptor reached the copier")
+	}
+}
+
+func TestCopierRejectsInvalidEncryptedHash(t *testing.T) {
+	_, f := setupSendReceiveFolder(t)
+	f.Type = config.FolderTypeReceiveEncrypted
+	file := setupFile("copier-hash", []int{1})
+	file.RawBlockSize += 40 // Encrypted block overhead, as in TestRequestReceiveEncrypted.
+	file.Blocks[0].Hash = make([]byte, protocol.EncryptedBlockHashSize)
+
+	// Start with a valid descriptor. Exercise the independent copier guard
+	// by shortening only the queued copy after the initial validation.
+	in := make(chan copyBlocksState, 1)
+	must(t, f.handleFile(t.Context(), file, in))
+	if len(in) != 1 {
+		t.Fatal("expected one queued copy")
+	}
+	state := <-in
+	defer state.stopFileContext()
+	if len(state.blocks) != 1 || len(state.blocks[0].Hash) != protocol.EncryptedBlockHashSize {
+		t.Fatal("expected one block with an encrypted hash")
+	}
+	state.blocks[0].Hash = state.blocks[0].Hash[:protocol.BlockHashSize]
+	in <- state
+	close(in)
+
+	pulls := make(chan pullBlockState, 1)
+	out := make(chan *sharedPullerState, 2)
+	f.copierRoutine(t.Context(), in, pulls, out)
+	if len(pulls) != 0 || len(out) != 1 {
+		t.Fatalf("expected no pulls and one completion, got %d and %d", len(pulls), len(out))
+	}
+	got := <-out
+	if got != state.sharedPullerState {
+		t.Fatal("unexpected completion")
+	}
+	if err := got.failed(); err == nil || !strings.Contains(err.Error(), "encrypted hash") {
+		t.Fatalf("expected encrypted hash error, got %v", err)
+	}
+	if closed, err := got.finalClose(); !closed || err == nil {
+		t.Fatalf("expected failed file to close, got closed=%t err=%v", closed, err)
+	}
+}
+
+func TestRC2CrossFolderReuseSelection(t *testing.T) {
+	receiver := config.FolderConfiguration{
+		ID:                    "receiver",
+		Type:                  config.FolderTypeReceiveOnly,
+		Path:                  t.TempDir(),
+		BlockIndexing:         true,
+		CrossFolderBlockReuse: true,
+		WeakHashMinSizeMiB:    10240,
+	}
+	cfg := config.Configuration{Folders: []config.FolderConfiguration{
+		receiver,
+		{ID: "enabled", Path: t.TempDir(), BlockIndexing: true, CrossFolderBlockReuse: true},
+		{ID: "disabled", Path: t.TempDir(), BlockIndexing: true, CrossFolderBlockReuse: false},
+		{ID: "unindexed", Path: t.TempDir(), BlockIndexing: false, CrossFolderBlockReuse: true},
+	}}
+	w := config.Wrap("", cfg, protocol.LocalDeviceID, events.NoopLogger)
+	f := &sendReceiveFolder{folder: &folder{FolderConfiguration: receiver, model: &model{cfg: w}}}
+	if got := f.blockReuseFilesystems(); len(got) != 1 || got["enabled"] == nil {
+		t.Fatalf("expected only the enabled, indexed source, got %v", got)
+	}
+
+	f.CrossFolderBlockReuse = false
+	if got := f.blockReuseFilesystems(); len(got) != 0 {
+		t.Fatalf("disabled receiver selected other folders: %v", got)
+	}
+	const threshold = 10 << 30
+	if !f.BlockIndexing || !f.WeakHashEnabled(threshold) || f.WeakHashEnabled(threshold-1) {
+		t.Fatal("cross-folder setting affected block indexing or shifted search")
+	}
+}
+
 func TestCopierFinder(t *testing.T) {
 	// After diff between required and existing we should:
 	// Copy: 1, 2, 3, 4, 6, 7, 8
@@ -1317,8 +1403,7 @@ func TestPullCaseOnlyPerformFinish(t *testing.T) {
 	default:
 	}
 
-	var caseErr *fs.CaseConflictError
-	if !errors.As(err, &caseErr) {
+	if _, ok := errors.AsType[*fs.CaseConflictError](err); !ok {
 		t.Error("Expected case conflict error, got", err)
 	}
 }

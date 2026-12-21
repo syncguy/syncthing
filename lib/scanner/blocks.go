@@ -32,8 +32,6 @@ var bufPool = sync.Pool{
 	},
 }
 
-const hashLength = sha256.Size
-
 var hashPool = sync.Pool{
 	New: func() any {
 		return sha256.New()
@@ -71,7 +69,7 @@ func blocksWithWeakHashSelection(ctx context.Context, r io.Reader, blocksize int
 			numBlocks++
 		}
 		blocks = make([]protocol.BlockInfo, 0, numBlocks)
-		hashes = make([]byte, 0, hashLength*numBlocks)
+		hashes = make([]byte, 0, protocol.BlockHashSize*numBlocks)
 	}
 
 	hf := hashPool.Get().(hash.Hash) //nolint:forcetypeassert
@@ -118,7 +116,7 @@ func blocksWithWeakHashSelection(ctx context.Context, r io.Reader, blocksize int
 		// Carve out a hash-sized chunk of "hashes" to store the hash for this
 		// block.
 		hashes = hf.Sum(hashes)
-		thisHash, hashes = hashes[:hashLength], hashes[hashLength:]
+		thisHash, hashes = hashes[:protocol.BlockHashSize], hashes[protocol.BlockHashSize:]
 
 		b := protocol.BlockInfo{
 			Size:   int(n),

@@ -1345,6 +1345,19 @@ func TestRequestReceiveEncrypted(t *testing.T) {
 	data := make([]byte, 2000)
 	rand.Read(data)
 	fc.addFile(name, 0o664, protocol.FileInfoTypeFile, data)
+
+	// The index must reject a plaintext hash even with the correct wire width.
+	fc.mut.Lock()
+	invalid := fc.files[len(fc.files)-1]
+	invalid.Blocks = append([]protocol.BlockInfo(nil), invalid.Blocks...)
+	fc.mut.Unlock()
+	invalid.RawBlockSize += 40
+	if err := m.IndexUpdate(fc, &protocol.IndexUpdate{Folder: fcfg.ID, Files: []protocol.FileInfo{invalid}}); err == nil {
+		t.Fatal("accepted plaintext block hash in receive-encrypted index")
+	} else if !strings.Contains(err.Error(), "encrypted hash") {
+		t.Fatal("failed for the wrong reason:", err)
+	}
+
 	// The fake peer supplies opaque ciphertext, not plaintext. Match the
 	// receive-encrypted wire geometry: 40 bytes of block overhead and
 	// a 48-byte AES-SIV hash token. Real encryption is exercised by

@@ -113,6 +113,18 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: bash .github/scripts/rc2-qualification/stage10-three-folders.sh
+      - name: RC4 actual cross-folder block copy matrix, real TCP
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        timeout-minutes: 15
+        run: bash .github/scripts/rc2-qualification/stage10-rc4-crossfolder.sh
+      - name: RC4 direct RC2 upgrade and safe RC2 rollback on same index
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        timeout-minutes: 18
+        run: bash .github/scripts/rc2-qualification/stage10-rc4-rollback.sh
       - name: Preserve competition evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

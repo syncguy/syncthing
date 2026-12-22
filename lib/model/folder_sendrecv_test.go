@@ -416,10 +416,10 @@ func TestRC2CrossFolderReuseSelection(t *testing.T) {
 	}
 }
 
-
 func TestRC4CrossFolderReuseGateMatrix(t *testing.T) {
 	for _, tc := range []struct {
 		name string
+
 		receiverON, donorON, donorIndex, wantReuse bool
 	}{
 		{"ON_ON", true, true, true, true},
@@ -442,7 +442,11 @@ func TestRC4CrossFolderReuseGateMatrix(t *testing.T) {
 			f := &sendReceiveFolder{folder: &folder{FolderConfiguration: receiver, model: &model{cfg: w}}}
 			candidates := f.blockReuseFilesystems()
 			_, found := candidates["donor"]
-			if found != tc.wantReuse || len(candidates) != func() int { if tc.wantReuse { return 1 }; return 0 }() {
+			expectedCount := 0
+			if tc.wantReuse {
+				expectedCount = 1
+			}
+			if found != tc.wantReuse || len(candidates) != expectedCount {
 				t.Fatalf("candidate gate: found=%t count=%d, want=%t", found, len(candidates), tc.wantReuse)
 			}
 			const threshold = int64(10 << 30)

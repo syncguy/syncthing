@@ -246,12 +246,13 @@ func TestDeviceConfig(t *testing.T) {
 	}
 }
 
-
 func TestRC4CrossFolderReuseXMLDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		name, folders, defaults string
-		want                   map[string]bool
-		wantDefault            bool
+
+		want map[string]bool
+
+		wantDefault bool
 	}{
 		{name: "missing", folders: `<folder id="missing" path="missing"/>`, want: map[string]bool{"missing": false}},
 		{name: "explicit and missing", folders: `<folder id="on" path="on"><crossFolderBlockReuse>true</crossFolderBlockReuse></folder><folder id="off" path="off"><crossFolderBlockReuse>false</crossFolderBlockReuse></folder><folder id="missing" path="missing"/>`, want: map[string]bool{"on": true, "off": false, "missing": false}},
@@ -260,11 +261,15 @@ func TestRC4CrossFolderReuseXMLDefaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			data := fmt.Sprintf(`<configuration version="%d">%s%s</configuration>`, CurrentVersion, tc.folders, tc.defaults)
 			cfg, _, err := ReadXML(strings.NewReader(data), device1)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			if cfg.Defaults.Folder.CrossFolderBlockReuse != tc.wantDefault {
 				t.Fatalf("default cross-folder reuse = %t, want %t", cfg.Defaults.Folder.CrossFolderBlockReuse, tc.wantDefault)
 			}
-			if len(cfg.Folders) != len(tc.want) { t.Fatalf("folders = %d, want %d", len(cfg.Folders), len(tc.want)) }
+			if len(cfg.Folders) != len(tc.want) {
+				t.Fatalf("folders = %d, want %d", len(cfg.Folders), len(tc.want))
+			}
 			for _, folder := range cfg.Folders {
 				want, ok := tc.want[folder.ID]
 				if !ok || folder.CrossFolderBlockReuse != want {
@@ -272,19 +277,26 @@ func TestRC4CrossFolderReuseXMLDefaults(t *testing.T) {
 				}
 			}
 			var saved bytes.Buffer
-			if err := cfg.WriteXML(&saved); err != nil { t.Fatal(err) }
+			if err := cfg.WriteXML(&saved); err != nil {
+				t.Fatal(err)
+			}
 			reloaded, _, err := ReadXML(&saved, device1)
-			if err != nil { t.Fatal(err) }
-			if !reflect.DeepEqual(cfg, reloaded) { t.Fatal("XML save/reload changed configuration") }
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg, reloaded) {
+				t.Fatal("XML save/reload changed configuration")
+			}
 		})
 	}
 }
-
 func TestRC4CrossFolderReuseJSONTemplate(t *testing.T) {
 	for _, tc := range []struct {
 		name, defaults, folders string
-		want                   map[string]bool
-		wantDefault            bool
+
+		want map[string]bool
+
+		wantDefault bool
 	}{
 		{name: "new defaults", folders: `[{"id":"missing","path":"missing"}]`, want: map[string]bool{"missing": false}},
 		{name: "template ON", defaults: `"defaults":{"folder":{"crossFolderBlockReuse":true}},`, folders: `[{"id":"missing","path":"missing"},{"id":"off","path":"off","crossFolderBlockReuse":false}]`, want: map[string]bool{"missing": true, "off": false}, wantDefault: true},
@@ -293,18 +305,32 @@ func TestRC4CrossFolderReuseJSONTemplate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			data := fmt.Sprintf(`{%s"folders":%s}`, tc.defaults, tc.folders)
 			cfg, err := ReadJSON(strings.NewReader(data), device1)
-			if err != nil { t.Fatal(err) }
-			if cfg.Defaults.Folder.CrossFolderBlockReuse != tc.wantDefault { t.Fatalf("template cross-folder reuse = %t, want %t", cfg.Defaults.Folder.CrossFolderBlockReuse, tc.wantDefault) }
-			if len(cfg.Folders) != len(tc.want) { t.Fatalf("folders = %d, want %d", len(cfg.Folders), len(tc.want)) }
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Defaults.Folder.CrossFolderBlockReuse != tc.wantDefault {
+				t.Fatalf("template cross-folder reuse = %t, want %t", cfg.Defaults.Folder.CrossFolderBlockReuse, tc.wantDefault)
+			}
+			if len(cfg.Folders) != len(tc.want) {
+				t.Fatalf("folders = %d, want %d", len(cfg.Folders), len(tc.want))
+			}
 			for _, folder := range cfg.Folders {
 				want, ok := tc.want[folder.ID]
-				if !ok || folder.CrossFolderBlockReuse != want { t.Errorf("folder %s: cross-folder reuse = %t, want %t (present=%t)", folder.ID, folder.CrossFolderBlockReuse, want, ok) }
+				if !ok || folder.CrossFolderBlockReuse != want {
+					t.Errorf("folder %s: cross-folder reuse = %t, want %t (present=%t)", folder.ID, folder.CrossFolderBlockReuse, want, ok)
+				}
 			}
 			buf, err := json.Marshal(cfg)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			reloaded, err := ReadJSON(bytes.NewReader(buf), device1)
-			if err != nil { t.Fatal(err) }
-			if !reflect.DeepEqual(cfg, reloaded) { t.Fatal("JSON save/reload changed configuration") }
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(cfg, reloaded) {
+				t.Fatal("JSON save/reload changed configuration")
+			}
 		})
 	}
 }

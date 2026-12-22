@@ -87,7 +87,7 @@ type FolderConfiguration struct {
 	SyncXattrs              bool                        `json:"syncXattrs" xml:"syncXattrs"`
 	SendXattrs              bool                        `json:"sendXattrs" xml:"sendXattrs"`
 	BlockIndexing           bool                        `json:"blockIndexing" xml:"blockIndexing" default:"true"`
-	CrossFolderBlockReuse   bool                        `json:"crossFolderBlockReuse" xml:"crossFolderBlockReuse" default:"true"`
+	CrossFolderBlockReuse   bool                        `json:"crossFolderBlockReuse" xml:"crossFolderBlockReuse" default:"false"`
 	WeakHashMinSizeMiB      int64                       `json:"weakHashMinSizeMiB" xml:"weakHashMinSizeMiB"`
 	XattrFilter             XattrFilter                 `json:"xattrFilter" xml:"xattrFilter"`
 	// Legacy deprecated

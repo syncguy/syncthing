@@ -416,6 +416,43 @@ func TestRC2CrossFolderReuseSelection(t *testing.T) {
 	}
 }
 
+
+func TestRC4CrossFolderReuseGateMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		receiverON, donorON, donorIndex, wantReuse bool
+	}{
+		{"ON_ON", true, true, true, true},
+		{"ON_OFF", true, false, true, false},
+		{"OFF_ON", false, true, true, false},
+		{"OFF_OFF", false, false, true, false},
+		{"ON_ON_unindexed_donor", true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receiver := config.FolderConfiguration{
+				ID: "receiver", Type: config.FolderTypeReceiveOnly, Path: t.TempDir(),
+				BlockIndexing: true, CrossFolderBlockReuse: tc.receiverON, WeakHashMinSizeMiB: 10240,
+			}
+			donor := config.FolderConfiguration{
+				ID: "donor", Type: config.FolderTypeSendOnly, Path: t.TempDir(),
+				BlockIndexing: tc.donorIndex, CrossFolderBlockReuse: tc.donorON,
+			}
+			cfg := config.Configuration{Folders: []config.FolderConfiguration{receiver, donor}}
+			w := config.Wrap("", cfg, protocol.LocalDeviceID, events.NoopLogger)
+			f := &sendReceiveFolder{folder: &folder{FolderConfiguration: receiver, model: &model{cfg: w}}}
+			candidates := f.blockReuseFilesystems()
+			_, found := candidates["donor"]
+			if found != tc.wantReuse || len(candidates) != func() int { if tc.wantReuse { return 1 }; return 0 }() {
+				t.Fatalf("candidate gate: found=%t count=%d, want=%t", found, len(candidates), tc.wantReuse)
+			}
+			const threshold = int64(10 << 30)
+			if !f.BlockIndexing || !f.WeakHashEnabled(threshold) || f.WeakHashEnabled(threshold-1) {
+				t.Fatal("cross-folder gate affected own-folder indexing or Rolling Finder threshold")
+			}
+		})
+	}
+}
+
 func TestCopierFinder(t *testing.T) {
 	// After diff between required and existing we should:
 	// Copy: 1, 2, 3, 4, 6, 7, 8

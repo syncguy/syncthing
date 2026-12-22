@@ -26,6 +26,8 @@ PATTERNS = [
     "lib/model/rollingpolicy*.go",
     "lib/model/queue.go",
     "lib/config/optionsconfiguration.go",
+    "lib/config/folderconfiguration.go",
+    "lib/config/config_test.go",
     "gui/default/syncthing/settings/advancedSettingsModalView.html",
     "gui/default/syncthing/core/syncthingController.js",
     "lib/model/rollingtarget.go",

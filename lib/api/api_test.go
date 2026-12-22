@@ -1905,6 +1905,82 @@ func TestConfigChanges(t *testing.T) {
 	}
 }
 
+
+func TestRC4CrossFolderReuseREST(t *testing.T) {
+	cfg := config.New(protocol.LocalDeviceID)
+	cfg.GUI = config.GUIConfiguration{RawAddress: "127.0.0.1:0", RawUseTLS: false, APIKey: "rc4-key"}
+	path := filepath.Join(t.TempDir(), "config.xml")
+	w := config.Wrap(path, cfg, protocol.LocalDeviceID, events.NoopLogger)
+	ctx, cancel := context.WithCancel(context.Background())
+	go w.Serve(ctx)
+	defer cancel()
+	baseURL := startHTTP(t, w)
+	client := &http.Client{Timeout: time.Minute}
+	request := func(method, endpoint string, body any, result any) {
+		t.Helper()
+		var payload io.Reader
+		if body != nil {
+			buf, err := json.Marshal(body)
+			if err != nil { t.Fatal(err) }
+			payload = bytes.NewReader(buf)
+		}
+		req, err := http.NewRequest(method, baseURL+endpoint, payload)
+		if err != nil { t.Fatal(err) }
+		req.Header.Set("X-API-Key", "rc4-key")
+		resp, err := client.Do(req)
+		if err != nil { t.Fatal(err) }
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("%s %s: %d %s", method, endpoint, resp.StatusCode, b)
+		}
+		if result != nil {
+			if err := json.NewDecoder(resp.Body).Decode(result); err != nil { t.Fatal(err) }
+		}
+	}
+	readFolder := func(id string, want bool) {
+		t.Helper()
+		var folder config.FolderConfiguration
+		request(http.MethodGet, "/rest/config/folders/"+id, nil, &folder)
+		if folder.CrossFolderBlockReuse != want { t.Fatalf("%s: reuse=%t, want %t", id, folder.CrossFolderBlockReuse, want) }
+	}
+	var template config.FolderConfiguration
+	request(http.MethodGet, "/rest/config/defaults/folder", nil, &template)
+	if template.CrossFolderBlockReuse { t.Fatal("new template must be OFF") }
+
+	request(http.MethodPut, "/rest/config/folders/off", map[string]any{"id": "off", "path": t.TempDir()}, nil)
+	readFolder("off", false)
+	request(http.MethodPatch, "/rest/config/folders/off", map[string]any{"crossFolderBlockReuse": true}, nil)
+	readFolder("off", true)
+	request(http.MethodPatch, "/rest/config/folders/off", map[string]any{"paused": true}, nil)
+	readFolder("off", true)
+	request(http.MethodPut, "/rest/config/folders/off", map[string]any{"id": "off", "path": t.TempDir(), "crossFolderBlockReuse": false}, nil)
+	readFolder("off", false)
+
+	request(http.MethodPatch, "/rest/config/defaults/folder", map[string]any{"crossFolderBlockReuse": true}, nil)
+	request(http.MethodGet, "/rest/config/defaults/folder", nil, &template)
+	if !template.CrossFolderBlockReuse { t.Fatal("PATCH template ON failed") }
+	request(http.MethodPut, "/rest/config/folders/on", map[string]any{"id": "on", "path": t.TempDir()}, nil)
+	readFolder("on", true)
+	readFolder("off", false)
+	request(http.MethodPut, "/rest/config/defaults/folder", map[string]any{"crossFolderBlockReuse": false}, nil)
+	request(http.MethodGet, "/rest/config/defaults/folder", nil, &template)
+	if template.CrossFolderBlockReuse { t.Fatal("PUT template OFF failed") }
+	readFolder("on", true)
+
+	var folders []config.FolderConfiguration
+	request(http.MethodGet, "/rest/config/folders", nil, &folders)
+	if len(folders) != 2 { t.Fatalf("GET folders: got %d, want 2", len(folders)) }
+	if err := w.Save(); err != nil { t.Fatal(err) }
+	reloaded, _, err := config.Load(path, protocol.LocalDeviceID, events.NoopLogger)
+	if err != nil { t.Fatal(err) }
+	if reloaded.DefaultFolder().CrossFolderBlockReuse { t.Fatal("reloaded template was not OFF") }
+	folderOn, ok := reloaded.Folder("on")
+	if !ok || !folderOn.CrossFolderBlockReuse { t.Fatal("reloaded explicit ON lost") }
+	folderOff, ok := reloaded.Folder("off")
+	if !ok || folderOff.CrossFolderBlockReuse { t.Fatal("reloaded explicit OFF lost") }
+}
+
 func TestSanitizedHostname(t *testing.T) {
 	cases := []struct {
 		in, out string

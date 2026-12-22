@@ -23,7 +23,7 @@ if ($LASTEXITCODE -ne 0) { throw "go list failed" }
 if ($env:CGO_ENABLED -eq '1' -and ($files -notmatch 'db_open_cgo.go' -or $files -match 'db_open_nocgo.go')) { throw "CGO backend not selected" }
 if ($env:CGO_ENABLED -eq '0' -and ($files -notmatch 'db_open_nocgo.go' -or $files -match 'db_open_cgo.go')) { throw "modernc backend not selected" }
 $files | Tee-Object -Append "$reports/environment.txt"
-go test -p 2 -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore 2>&1 | Tee-Object "$reports/tests.log"
+go test -p 2 -count=1 -timeout=15m ./lib/protocol ./lib/scanner ./internal/db/sqlite ./lib/model ./lib/config ./lib/api ./lib/weakhash ./lib/versioner ./lib/fs ./lib/semaphore 2>&1 | Tee-Object "$reports/tests.log"
 if ($LASTEXITCODE -ne 0) { throw "Windows regressions failed" }
 go test -p 2 -count=3 -v -timeout=5m -run '^Test(ProgressEmitterBlockedSendDisable|RC2Stage10CancelOwnership|RC2Stage10SaturatedRemainderChannel|RollingFinderVolumeKey|RC2Stage10FinderMeasuredIO)$' ./lib/model 2>&1 | Tee-Object "$reports/targeted.log"
 if ($LASTEXITCODE -ne 0) { throw "Windows targeted tests failed" }

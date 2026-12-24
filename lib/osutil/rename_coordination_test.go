@@ -643,3 +643,59 @@ func TestRenameCoordinationUnknownExclusive(t *testing.T) {
 	checkCoordinationFile(t, bDst, "archive", "B")
 	checkCoordinationMissing(t, bSrc, "source")
 }
+
+
+type replaceDestinationFS struct {
+	fs.Filesystem
+}
+
+func (f *replaceDestinationFS) OpenFile(name string, flags int, mode fs.FileMode) (fs.File, error) {
+	fd, err := f.Filesystem.OpenFile(name, flags, mode)
+	if err != nil {
+		return nil, err
+	}
+	if flags&fs.OptExclusive == 0 {
+		return fd, nil
+	}
+	return &replaceDestinationFile{File: fd, replace: func(fi fs.FileInfo) error {
+		if err := f.Filesystem.Rename(name, "held-archive"); err != nil {
+			return err
+		}
+		if err := fs.WriteFile(f.Filesystem, name, []byte("replacement"), 0o600); err != nil {
+			return err
+		}
+		return f.Filesystem.Chtimes(name, fi.ModTime(), fi.ModTime())
+	}}, nil
+}
+
+type replaceDestinationFile struct {
+	fs.File
+	replace func(fs.FileInfo) error
+}
+
+func (f *replaceDestinationFile) Close() error {
+	fi, err := f.File.Stat()
+	if err != nil {
+		_ = f.File.Close()
+		return err
+	}
+	if err := f.File.Close(); err != nil {
+		return err
+	}
+	if err := f.replace(fi); err != nil {
+		return err
+	}
+	return errCoordinationInjected
+}
+
+func TestRenameCoordinationDestinationReplacement(t *testing.T) {
+	src, dst := coordinationFS(), basicCoordinationFS(t)
+	putCoordinationFile(t, src, "source", "old content")
+	err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, src, &replaceDestinationFS{dst}, "source", "archive")
+	if !errors.Is(err, errCoordinationInjected) || !strings.Contains(err.Error(), "replaced during copy") {
+		t.Fatalf("expected close fault and identity mismatch, got %v", err)
+	}
+	checkCoordinationFile(t, src, "source", "old content")
+	checkCoordinationFile(t, dst, "archive", "replacement")
+	checkCoordinationFile(t, dst, "held-archive", "old content")
+}

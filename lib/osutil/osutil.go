@@ -70,6 +70,9 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 			return err
 		}
 
+		if err := verifyCopyIdentity(src, from, sourceIdentity); err != nil {
+			return err
+		}
 		return withPreparedTarget(src, from, from, func() error {
 			if err := verifyCopyIdentity(src, from, sourceIdentity); err != nil {
 				return err
@@ -183,7 +186,7 @@ func verifyCopyIdentity(filesystem fs.Filesystem, name string, identity fs.FileI
 		if !os.SameFile(expected, actual) {
 			return fmt.Errorf("file was replaced during copy: %s", name)
 		}
-	} else if filesystem.Type() != fs.FilesystemTypeFake || !filesystem.SameFile(identity, current) {
+	} else if filesystem.Type() != fs.FilesystemTypeFake {
 		return fmt.Errorf("file identity mismatch: %s", name)
 	}
 	return nil

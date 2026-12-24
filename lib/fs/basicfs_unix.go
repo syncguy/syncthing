@@ -18,6 +18,10 @@ import (
 
 const optNoFollow = syscall.O_NOFOLLOW
 
+func openMetadataFile(name string) (*os.File, error) {
+	return os.Open(name)
+}
+
 func (f *BasicFilesystem) CreateSymlink(target, name string) error {
 	name, err := f.rooted(name)
 	if err != nil {

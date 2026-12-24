@@ -33,6 +33,12 @@ func (f *destinationAfterCloseFS) wrap(name string, fd fs.File, err error) (fs.F
 		switch f.action {
 		case "vanish":
 			return f.Filesystem.Remove(name)
+		case "shorten":
+			fd, err := f.Filesystem.OpenFile(name, fs.OptReadWrite, 0)
+			if err != nil {
+				return err
+			}
+			return errors.Join(fd.Truncate(1), fd.Close())
 		case "replace":
 			if err := f.Filesystem.Rename(name, "held-copy"); err != nil {
 				return err
@@ -85,7 +91,7 @@ func (f *destinationAfterCloseFile) Close() error {
 }
 
 func TestRenameCoordinationSuccessfulCloseDestinationChange(t *testing.T) {
-	for _, action := range []string{"replace", "vanish"} {
+	for _, action := range []string{"replace", "vanish", "shorten"} {
 		t.Run(action, func(t *testing.T) {
 			src, dst := coordinationFS(), basicCoordinationFS(t)
 			putCoordinationFile(t, src, "source", "old content")
@@ -99,8 +105,10 @@ func TestRenameCoordinationSuccessfulCloseDestinationChange(t *testing.T) {
 			if action == "replace" {
 				checkCoordinationFile(t, dst, "archive", "replacement")
 				checkCoordinationFile(t, dst, "held-copy", "old content")
-			} else {
+			} else if action == "vanish" {
 				checkCoordinationMissing(t, dst, "archive")
+			} else {
+				checkCoordinationFile(t, dst, "archive", "o")
 			}
 		})
 	}
@@ -421,4 +429,112 @@ func TestRenameCoordinationSnapshotChangeConflict(t *testing.T) {
 	checkCoordinationFile(t, bDst, "archive", "new file")
 	checkCoordinationMissing(t, aSrc, "source")
 	checkCoordinationMissing(t, bSrc, "source")
+}
+
+func TestRenameCoordinationPublicCopySuccessfulCloseReplacement(t *testing.T) {
+	src, dst := basicCoordinationFS(t), basicCoordinationFS(t)
+	putCoordinationFile(t, src, "source", "old content")
+	err := osutil.Copy(fs.CopyRangeMethodStandard, src, &destinationAfterCloseFS{Filesystem: dst, action: "replace"}, "source", "archive")
+	if err == nil {
+		t.Fatal("public Copy reported success for a replaced destination")
+	}
+	checkCoordinationFile(t, src, "source", "old content")
+	checkCoordinationFile(t, dst, "archive", "replacement")
+	checkCoordinationFile(t, dst, "held-copy", "old content")
+}
+
+func TestRenameCoordinationPublicCopyExistingFailure(t *testing.T) {
+	src, dst := basicCoordinationFS(t), basicCoordinationFS(t)
+	putCoordinationFile(t, src, "source", "new data")
+	putCoordinationFile(t, dst, "archive", "existing data")
+	err := osutil.Copy(fs.CopyRangeMethodStandard, src, &publicCopyFaultFS{dst}, "source", "archive")
+	if !errors.Is(err, errCoordinationInjected) {
+		t.Fatalf("write failure not propagated: %v", err)
+	}
+	checkCoordinationFile(t, src, "source", "new data")
+	// Windows has always removed an existing destination during
+	// preparation. On Unix, where the existing inode is overwritten,
+	// don't additionally unlink that pre-existing file on failure.
+	if runtime.GOOS == "windows" {
+		checkCoordinationMissing(t, dst, "archive")
+	} else {
+		checkCoordinationFile(t, dst, "archive", "n")
+	}
+}
+
+type swapBeforeCopyOpenFS struct {
+	fs.Filesystem
+	once sync.Once
+}
+
+func (f *swapBeforeCopyOpenFS) OpenFile(name string, flags int, mode fs.FileMode) (fs.File, error) {
+	if name == "archive" && flags&(fs.OptCreate|fs.OptReadWrite|fs.OptWriteOnly) != 0 {
+		var swapErr error
+		f.once.Do(func() {
+			if _, err := f.Filesystem.Lstat(name); err == nil {
+				swapErr = f.Filesystem.Rename(name, "held-existing")
+			} else if !fs.IsNotExist(err) {
+				swapErr = err
+			}
+			if swapErr == nil {
+				swapErr = fs.WriteFile(f.Filesystem, name, []byte("replacement"), 0o600)
+			}
+		})
+		if swapErr != nil {
+			return nil, swapErr
+		}
+	}
+	return f.Filesystem.OpenFile(name, flags, mode)
+}
+
+func TestRenameCoordinationPublicCopyBeforeOpenReplacement(t *testing.T) {
+	src, dst := basicCoordinationFS(t), basicCoordinationFS(t)
+	putCoordinationFile(t, src, "source", "new data")
+	putCoordinationFile(t, dst, "archive", "existing data")
+	err := osutil.Copy(fs.CopyRangeMethodStandard, src, &swapBeforeCopyOpenFS{Filesystem: dst}, "source", "archive")
+	if err == nil {
+		t.Fatal("public Copy must refuse to truncate the replaced destination")
+	}
+	checkCoordinationFile(t, src, "source", "new data")
+	checkCoordinationFile(t, dst, "archive", "replacement")
+	if runtime.GOOS != "windows" {
+		checkCoordinationFile(t, dst, "held-existing", "existing data")
+	}
+}
+
+var errCoordinationRestoreMode = errors.New("injected restore mode fault")
+
+type restoreModeCoordinationFS struct {
+	fs.Filesystem
+	prepared bool
+}
+
+func (f *restoreModeCoordinationFS) Chmod(name string, mode fs.FileMode) error {
+	if name == "." {
+		if mode&0o200 != 0 {
+			f.prepared = true
+		} else if f.prepared {
+			return errCoordinationRestoreMode
+		}
+	}
+	return f.Filesystem.Chmod(name, mode)
+}
+
+func (f *restoreModeCoordinationFS) Rename(_, _ string) error {
+	return errCoordinationInjected
+}
+
+func TestRenameCoordinationOperationAndRestoreErrors(t *testing.T) {
+	filesystem := coordinationFS()
+	putCoordinationFile(t, filesystem, "source", "preserve")
+	if err := filesystem.Chmod(".", 0o555); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &restoreModeCoordinationFS{Filesystem: filesystem}
+	err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, wrapped, wrapped, "source", "archive")
+	if !errors.Is(err, errCoordinationInjected) || !errors.Is(err, errCoordinationRestoreMode) {
+		t.Fatalf("operation and restoration errors must both be reported: %v", err)
+	}
+	checkCoordinationFile(t, filesystem, "source", "preserve")
+	checkCoordinationMissing(t, filesystem, "archive")
 }

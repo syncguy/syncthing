@@ -8,25 +8,25 @@
 package osutil
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/fs"
 )
 
-// Try to keep this entire operation atomic-like. We shouldn't be doing this
-// often enough that there is any contention on this lock.
-var renameLock sync.Mutex
-
 // RenameOrCopy renames a file, leaving source file intact in case of failure.
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
 func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) error {
-	renameLock.Lock()
-	defer renameLock.Unlock()
+	resources, release := renameCoordination.acquire(src, dst, from, to)
+	defer release()
+	if err := validateRenameEndpoints(resources, src, dst, from, to, false); err != nil {
+		return err
+	}
 
 	return withPreparedTarget(dst, from, to, func() error {
 		// Optimisation 1
@@ -37,7 +37,7 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 		// "Optimisation" 2
 		// Try to find a common prefix between the two filesystems, use that as the base for the new one
 		// and try a rename.
-		if src.Type() == dst.Type() {
+		if src.Type() == fs.FilesystemTypeBasic && dst.Type() == fs.FilesystemTypeBasic {
 			commonPrefix := fs.CommonPrefix(src.URI(), dst.URI())
 			if len(commonPrefix) > 0 {
 				commonFs := fs.NewFilesystem(src.Type(), commonPrefix)
@@ -52,16 +52,21 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 		}
 
 		// Everything is sad, do a copy and delete.
-		if _, err := dst.Stat(to); !fs.IsNotExist(err) {
-			err := dst.Remove(to)
-			if err != nil {
+		if _, err := dst.Lstat(to); err == nil {
+			if err := dst.Remove(to); err != nil {
 				return err
 			}
+		} else if !fs.IsNotExist(err) {
+			return err
 		}
 
-		err := copyFileContents(method, src, dst, from, to)
+		created, identity, err := copyFileContents(method, src, dst, from, to, true)
 		if err != nil {
-			_ = dst.Remove(to)
+			if created {
+				if cleanupErr := removePartialCopy(dst, to, identity); cleanupErr != nil {
+					err = errors.Join(err, cleanupErr)
+				}
+			}
 			return err
 		}
 
@@ -75,8 +80,14 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
 func Copy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) error {
+	resources, release := renameCoordination.acquire(src, dst, from, to)
+	defer release()
+	if err := validateRenameEndpoints(resources, src, dst, from, to, true); err != nil {
+		return err
+	}
 	return withPreparedTarget(dst, from, to, func() error {
-		return copyFileContents(method, src, dst, from, to)
+		_, _, err := copyFileContents(method, src, dst, from, to, false)
+		return err
 	})
 }
 
@@ -107,20 +118,36 @@ func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() erro
 // by dst. The file will be created if it does not already exist. If the
 // destination file exists, all its contents will be replaced by the contents
 // of the source file.
-func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string) (err error) {
+func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string, exclusive bool) (created bool, identity fs.FileInfo, err error) {
 	in, err := srcFs.Open(src)
 	if err != nil {
 		return
 	}
-	defer in.Close()
-	out, err := dstFs.Create(dst)
+	defer func() {
+		if closeErr := in.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	var out fs.File
+	if exclusive {
+		out, err = dstFs.OpenFile(dst, fs.OptReadWrite|fs.OptCreate|fs.OptExclusive, 0o666)
+	} else {
+		out, err = dstFs.Create(dst)
+	}
 	if err != nil {
 		return
 	}
+	created = true
 	defer func() {
-		cerr := out.Close()
-		if err == nil {
-			err = cerr
+		if exclusive {
+			var statErr error
+			identity, statErr = out.Stat()
+			if statErr != nil {
+				err = errors.Join(err, statErr)
+			}
+		}
+		if closeErr := out.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 	}()
 	inFi, err := in.Stat()
@@ -129,6 +156,39 @@ func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src
 	}
 	err = fs.CopyRange(method, in, out, 0, 0, inFi.Size())
 	return
+}
+
+// Only clean up a destination created by this attempt, and only while the
+// object still matches. This is not an atomic compare-and-unlink against
+// external processes.
+func removePartialCopy(dst fs.Filesystem, name string, identity fs.FileInfo) error {
+	if identity == nil {
+		return fmt.Errorf("partial copy identity unavailable: %s", name)
+	}
+	if expected, ok := fs.PhysicalFileInfo(identity); ok {
+		actual, err := openPhysicalIdentity(dst, name)
+		if fs.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(expected, actual) {
+			return fmt.Errorf("partial copy was replaced: %s", name)
+		}
+	} else {
+		actual, err := dst.Lstat(name)
+		if fs.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !dst.SameFile(identity, actual) {
+			return fmt.Errorf("partial copy identity mismatch: %s", name)
+		}
+	}
+	return dst.Remove(name)
 }
 
 func IsDeleted(ffs fs.Filesystem, name string) bool {

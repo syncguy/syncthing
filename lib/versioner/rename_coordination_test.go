@@ -32,6 +32,16 @@ func (f *heldArchiveOpen) Open(name string) (fs.File, error) {
 }
 
 func TestRenameCoordinationVersionerIndependent(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		name := "trash"
+		if tagged {
+			name = "tagged"
+		}
+		t.Run(name, func(t *testing.T) { testRenameCoordinationVersionerIndependent(t, tagged) })
+	}
+}
+
+func testRenameCoordinationVersionerIndependent(t *testing.T, tagged bool) {
 	srcA := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
 	srcB := fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
 	archiveA := fs.NewFilesystem(fs.FilesystemTypeFake, rand.String(32)+"?content=true")
@@ -42,7 +52,11 @@ func TestRenameCoordinationVersionerIndependent(t *testing.T) {
 	if err := fs.WriteFile(srcB, "source", []byte("old image B"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tag := func(name, _ string) string { return name }
+	archiveName := "source"
+	if tagged {
+		archiveName = "source~20261224-120000"
+	}
+	tag := func(_, _ string) string { return archiveName }
 	held := &heldArchiveOpen{Filesystem: srcA, entered: make(chan struct{}), release: make(chan struct{})}
 	var released sync.Once
 	release := func() { released.Do(func() { close(held.release) }) }
@@ -89,7 +103,7 @@ func TestRenameCoordinationVersionerIndependent(t *testing.T) {
 		if _, err := tc.source.Lstat("source"); !fs.IsNotExist(err) {
 			t.Fatalf("source still exists: %v", err)
 		}
-		fd, err := tc.archive.Open("source")
+		fd, err := tc.archive.Open(archiveName)
 		if err != nil {
 			t.Fatal(err)
 		}

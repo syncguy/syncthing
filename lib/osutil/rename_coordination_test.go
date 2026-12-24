@@ -615,3 +615,31 @@ func TestRenameCoordinationParallel(t *testing.T) {
 		checkCoordinationMissing(t, item.src, "source")
 	}
 }
+
+
+type unknownCoordinationFS struct{ fs.Filesystem }
+
+func (*unknownCoordinationFS) Type() fs.FilesystemType {
+	return fs.FilesystemType("unknown-for-test")
+}
+
+func TestRenameCoordinationUnknownExclusive(t *testing.T) {
+	src, dst, bSrc, bDst := coordinationFS(), coordinationFS(), coordinationFS(), coordinationFS()
+	putCoordinationFile(t, src, "source", "A")
+	putCoordinationFile(t, bSrc, "source", "B")
+	a := &unknownCoordinationFS{src}
+	release, aDone := startCoordinationHold(t, a, dst, true)
+	bDone := startCoordinationB(bSrc, bDst)
+	waitCoordinationBlocked(t, bDone)
+	release()
+	if err := waitCoordinationResult(t, aDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitCoordinationResult(t, bDone); err != nil {
+		t.Fatal(err)
+	}
+	checkCoordinationFile(t, src, "source", "A")
+	checkCoordinationFile(t, dst, "archive", "A")
+	checkCoordinationFile(t, bDst, "archive", "B")
+	checkCoordinationMissing(t, bSrc, "source")
+}

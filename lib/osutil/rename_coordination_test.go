@@ -7,7 +7,10 @@
 package osutil_test
 
 import (
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -65,9 +68,9 @@ func checkCoordinationMissing(t *testing.T, f fs.Filesystem, name string) {
 	}
 }
 
-func runRenameCoordinationB(src, dst fs.Filesystem, started chan<- struct{}, done chan<- error) {
+func runRenameCoordinationB(src, dst fs.Filesystem, to string, started chan<- struct{}, done chan<- error) {
 	close(started)
-	done <- osutil.RenameOrCopy(fs.CopyRangeMethodStandard, src, dst, "source", "archive")
+	done <- osutil.RenameOrCopy(fs.CopyRangeMethodStandard, src, dst, "source", to)
 }
 
 func TestRenameCoordinationIndependent(t *testing.T) {
@@ -101,7 +104,7 @@ func TestRenameCoordinationIndependent(t *testing.T) {
 				t.Fatal("A did not reach copy barrier")
 			}
 			started := make(chan struct{})
-			go runRenameCoordinationB(bSrc, bDst, started, bDone)
+			go runRenameCoordinationB(bSrc, bDst, "archive", started, bDone)
 			<-started
 
 			// A is held at Open, after the fast rename paths have failed.
@@ -164,5 +167,451 @@ func TestRenameCoordinationIndependent(t *testing.T) {
 			}
 			t.Log("B completed before A's copy barrier was released")
 		})
+	}
+}
+
+
+func basicCoordinationFS(t *testing.T) fs.Filesystem {
+	t.Helper()
+	return fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
+}
+
+func waitCoordinationResult(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("operation did not finish")
+		return nil
+	}
+}
+
+func startCoordinationHold(t *testing.T, src, dst fs.Filesystem, copying bool) (func(), <-chan error) {
+	t.Helper()
+	held := &heldOpenFS{Filesystem: src, entered: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(held.release) }) }
+	t.Cleanup(release)
+	done := make(chan error, 1)
+	go func() {
+		if copying {
+			done <- osutil.Copy(fs.CopyRangeMethodStandard, held, dst, "source", "archive")
+		} else {
+			done <- osutil.RenameOrCopy(fs.CopyRangeMethodStandard, held, dst, "source", "archive")
+		}
+	}()
+	select {
+	case <-held.entered:
+	case err := <-done:
+		t.Fatalf("A did not enter copy: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("A did not reach copy barrier")
+	}
+	return release, done
+}
+
+func startCoordinationB(src, dst fs.Filesystem) <-chan error {
+	return startCoordinationBTo(src, dst, "archive")
+}
+
+func startCoordinationBTo(src, dst fs.Filesystem, to string) <-chan error {
+	started, done := make(chan struct{}), make(chan error, 1)
+	go runRenameCoordinationB(src, dst, to, started, done)
+	<-started
+	return done
+}
+
+func waitCoordinationBlocked(t *testing.T, done <-chan error) {
+	t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("conflicting operation finished before A released: %v", err)
+		case <-poll.C:
+			buf := make([]byte, 256<<10)
+			n := runtime.Stack(buf, true)
+			for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+				if strings.Contains(stack, "runRenameCoordinationB(") &&
+					strings.Contains(stack, "renameCoordinator).") &&
+					strings.Contains(stack, "sync.(*Cond).Wait(") {
+					t.Log("conflicting B is waiting in the resource coordinator")
+					return
+				}
+			}
+		case <-deadline.C:
+			t.Fatal("could not observe a coordinator wait")
+		}
+	}
+}
+
+func TestRenameCoordinationBasicIndependent(t *testing.T) {
+	for _, cross := range []bool{false, true} {
+		name := "same-volume-rename"
+		if cross {
+			name = "independent-archive-copy"
+		}
+		t.Run(name, func(t *testing.T) {
+			aSrc, aDst := basicCoordinationFS(t), coordinationFS()
+			bSrc := basicCoordinationFS(t)
+			bDst := bSrc
+			if cross {
+				bDst = coordinationFS()
+			}
+			putCoordinationFile(t, aSrc, "source", "physical A")
+			putCoordinationFile(t, bSrc, "source", "physical B")
+			release, aDone := startCoordinationHold(t, aSrc, aDst, false)
+			if err := waitCoordinationResult(t, startCoordinationB(bSrc, bDst)); err != nil {
+				t.Fatal(err)
+			}
+			t.Log("B completed before A released, with handle-backed basic FS identities")
+			release()
+			if err := waitCoordinationResult(t, aDone); err != nil {
+				t.Fatal(err)
+			}
+			checkCoordinationFile(t, aDst, "archive", "physical A")
+			checkCoordinationFile(t, bDst, "archive", "physical B")
+			checkCoordinationMissing(t, aSrc, "source")
+			checkCoordinationMissing(t, bSrc, "source")
+		})
+	}
+}
+
+func TestRenameCoordinationConflict(t *testing.T) {
+	t.Run("source", func(t *testing.T) {
+		aSrc, aDst, bDst := basicCoordinationFS(t), coordinationFS(), coordinationFS()
+		putCoordinationFile(t, aSrc, "source", "same source")
+		release, aDone := startCoordinationHold(t, aSrc, aDst, false)
+		bDone := startCoordinationB(aSrc, bDst)
+		waitCoordinationBlocked(t, bDone)
+		release()
+		if err := waitCoordinationResult(t, aDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitCoordinationResult(t, bDone); err == nil {
+			t.Fatal("B should fail because A consumed the shared source")
+		}
+		checkCoordinationFile(t, aDst, "archive", "same source")
+		checkCoordinationMissing(t, bDst, "archive")
+	})
+	t.Run("destination", func(t *testing.T) {
+		aSrc, bSrc, shared := basicCoordinationFS(t), basicCoordinationFS(t), coordinationFS()
+		putCoordinationFile(t, aSrc, "source", "A")
+		putCoordinationFile(t, bSrc, "source", "B")
+		release, aDone := startCoordinationHold(t, aSrc, shared, false)
+		bDone := startCoordinationB(bSrc, shared)
+		waitCoordinationBlocked(t, bDone)
+		release()
+		if err := waitCoordinationResult(t, aDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitCoordinationResult(t, bDone); err != nil {
+			t.Fatal(err)
+		}
+		checkCoordinationFile(t, shared, "archive", "B")
+		checkCoordinationMissing(t, aSrc, "source")
+		checkCoordinationMissing(t, bSrc, "source")
+	})
+	t.Run("opposite-order", func(t *testing.T) {
+		x, y := coordinationFS(), coordinationFS()
+		putCoordinationFile(t, x, "source", "X")
+		putCoordinationFile(t, y, "source", "Y")
+		release, aDone := startCoordinationHold(t, x, y, false)
+		bDone := startCoordinationB(y, x)
+		waitCoordinationBlocked(t, bDone)
+		release()
+		if err := waitCoordinationResult(t, aDone); err != nil {
+			t.Fatal(err)
+		}
+		if err := waitCoordinationResult(t, bDone); err != nil {
+			t.Fatal(err)
+		}
+		checkCoordinationFile(t, y, "archive", "X")
+		checkCoordinationFile(t, x, "archive", "Y")
+		checkCoordinationMissing(t, x, "source")
+		checkCoordinationMissing(t, y, "source")
+	})
+}
+
+func TestRenameCoordinationParentPermissions(t *testing.T) {
+	aSrc, bSrc, dst := basicCoordinationFS(t), basicCoordinationFS(t), basicCoordinationFS(t)
+	putCoordinationFile(t, aSrc, "source", "copy")
+	putCoordinationFile(t, bSrc, "source", "rename")
+	if err := dst.Chmod(".", 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dst.Chmod(".", 0o700) })
+	before, err := dst.Stat(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, aDone := startCoordinationHold(t, aSrc, dst, true)
+	// A holds the shared destination directory while Copy prepares it.
+	// For B, use another filename in that directory, not a shared file.
+	bDone := startCoordinationBTo(bSrc, dst, "other")
+	waitCoordinationBlocked(t, bDone)
+	release()
+	if err := waitCoordinationResult(t, aDone); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitCoordinationResult(t, bDone); err != nil {
+		t.Fatal(err)
+	}
+	after, err := dst.Stat(".")
+	if err != nil || after.Mode() != before.Mode() {
+		t.Fatalf("parent permissions changed: before %v after %v err %v", before.Mode(), after, err)
+	}
+	checkCoordinationFile(t, dst, "archive", "copy")
+	checkCoordinationFile(t, dst, "other", "rename")
+	checkCoordinationFile(t, aSrc, "source", "copy")
+	checkCoordinationMissing(t, bSrc, "source")
+}
+
+func TestRenameCoordinationHardlinkAlias(t *testing.T) {
+	src, dst := basicCoordinationFS(t), basicCoordinationFS(t)
+	putCoordinationFile(t, src, "source", "do not truncate")
+	if err := os.Link(filepath.Join(src.URI(), "source"), filepath.Join(dst.URI(), "archive")); err != nil {
+		t.Skipf("hard link unavailable: %v", err)
+	}
+	for _, copying := range []bool{false, true} {
+		var err error
+		if copying {
+			err = osutil.Copy(fs.CopyRangeMethodStandard, src, dst, "source", "archive")
+		} else {
+			err = osutil.RenameOrCopy(fs.CopyRangeMethodStandard, src, dst, "source", "archive")
+		}
+		if err == nil {
+			t.Fatal("hardlink alias should be refused before destructive preparation")
+		}
+		checkCoordinationFile(t, src, "source", "do not truncate")
+		checkCoordinationFile(t, dst, "archive", "do not truncate")
+	}
+}
+
+func TestRenameCoordinationParentAlias(t *testing.T) {
+	for _, kind := range []string{"symlink", "case"} {
+		t.Run(kind, func(t *testing.T) {
+			src, dst, secondDst := basicCoordinationFS(t), coordinationFS(), coordinationFS()
+			putCoordinationFile(t, src, "source", "source via alias")
+			var aliasPath string
+			switch kind {
+			case "symlink":
+				aliasPath = filepath.Join(t.TempDir(), "alias")
+				if err := os.Symlink(src.URI(), aliasPath); err != nil {
+					t.Skipf("directory symlink unavailable: %v", err)
+				}
+			case "case":
+				if runtime.GOOS != "windows" {
+					t.Skip("Windows case variant")
+				}
+				aliasPath = strings.ToUpper(src.URI())
+				if _, err := os.Stat(aliasPath); err != nil {
+					t.Skipf("case-insensitive alias unavailable: %v", err)
+				}
+			}
+			alias := fs.NewFilesystem(fs.FilesystemTypeBasic, aliasPath)
+			release, aDone := startCoordinationHold(t, src, dst, false)
+			bDone := startCoordinationB(alias, secondDst)
+			waitCoordinationBlocked(t, bDone)
+			release()
+			if err := waitCoordinationResult(t, aDone); err != nil {
+				t.Fatal(err)
+			}
+			if err := waitCoordinationResult(t, bDone); err == nil {
+				t.Fatal("alias source was already consumed")
+			}
+			checkCoordinationFile(t, dst, "archive", "source via alias")
+			checkCoordinationMissing(t, secondDst, "archive")
+		})
+	}
+}
+
+var errCoordinationInjected = errors.New("injected copy fault")
+
+type faultCoordinationFS struct {
+	fs.Filesystem
+	fault string
+}
+
+func (f *faultCoordinationFS) Open(name string) (fs.File, error) {
+	if f.fault == "open" {
+		return nil, errCoordinationInjected
+	}
+	fd, err := f.Filesystem.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &faultCoordinationFile{File: fd, fault: f.fault}, nil
+}
+
+func (f *faultCoordinationFS) OpenFile(name string, flags int, mode fs.FileMode) (fs.File, error) {
+	if flags&fs.OptExclusive != 0 && f.fault == "create" {
+		return nil, errCoordinationInjected
+	}
+	fd, err := f.Filesystem.OpenFile(name, flags, mode)
+	if err != nil {
+		return nil, err
+	}
+	return &faultCoordinationFile{File: fd, fault: f.fault}, nil
+}
+
+func (f *faultCoordinationFS) Remove(name string) error {
+	if f.fault == "remove" && name == "source" {
+		return errCoordinationInjected
+	}
+	return f.Filesystem.Remove(name)
+}
+
+type faultCoordinationFile struct {
+	fs.File
+	fault string
+}
+
+func (f *faultCoordinationFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fault == "read" {
+		return 0, errCoordinationInjected
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func (f *faultCoordinationFile) WriteAt(p []byte, off int64) (int, error) {
+	switch f.fault {
+	case "write":
+		n, err := f.File.WriteAt(p[:1], off)
+		return n, errors.Join(err, errCoordinationInjected)
+	case "short":
+		return f.File.WriteAt(p[:1], off)
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f *faultCoordinationFile) Close() error {
+	err := f.File.Close()
+	if f.fault == "close" {
+		return errors.Join(err, errCoordinationInjected)
+	}
+	return err
+}
+
+func TestRenameCoordinationCopyFailures(t *testing.T) {
+	for _, fault := range []string{"open", "read", "source-close", "create", "write", "short", "destination-close", "remove"} {
+		t.Run(fault, func(t *testing.T) {
+			src, dst := coordinationFS(), coordinationFS()
+			putCoordinationFile(t, src, "source", "preserve me")
+			putCoordinationFile(t, dst, "unrelated", "untouched")
+			var a, b fs.Filesystem = src, dst
+			switch fault {
+			case "open", "read", "remove":
+				a = &faultCoordinationFS{Filesystem: src, fault: fault}
+			case "source-close":
+				a = &faultCoordinationFS{Filesystem: src, fault: "close"}
+			case "destination-close":
+				b = &faultCoordinationFS{Filesystem: dst, fault: "close"}
+			default:
+				b = &faultCoordinationFS{Filesystem: dst, fault: fault}
+			}
+			err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, a, b, "source", "archive")
+			if fault == "short" {
+				if !errors.Is(err, io.ErrShortWrite) {
+					t.Fatalf("short write not detected, err=%v", err)
+				}
+			} else if !errors.Is(err, errCoordinationInjected) {
+				t.Fatalf("fault %q not propagated: %v", fault, err)
+			}
+			checkCoordinationFile(t, src, "source", "preserve me")
+			checkCoordinationFile(t, dst, "unrelated", "untouched")
+			if fault == "remove" {
+				checkCoordinationFile(t, dst, "archive", "preserve me")
+			} else {
+				checkCoordinationMissing(t, dst, "archive")
+			}
+			// Reusing the same endpoints proves the lease was released.
+			if err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, src, dst, "source", "archive"); err != nil {
+				t.Fatal(err)
+			}
+			checkCoordinationFile(t, dst, "archive", "preserve me")
+			checkCoordinationMissing(t, src, "source")
+		})
+	}
+}
+
+type replaceSourceFS struct {
+	fs.Filesystem
+}
+
+func (f *replaceSourceFS) Open(name string) (fs.File, error) {
+	fd, err := f.Filesystem.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := fd.Stat()
+	if err != nil {
+		_ = fd.Close()
+		return nil, err
+	}
+	return &replaceOnCloseFile{File: fd, replace: func() error {
+		if err := f.Filesystem.Rename(name, "held-original"); err != nil {
+			return err
+		}
+		if err := fs.WriteFile(f.Filesystem, name, []byte("replacement"), 0o600); err != nil {
+			return err
+		}
+		return f.Filesystem.Chtimes(name, fi.ModTime(), fi.ModTime())
+	}}, nil
+}
+
+type replaceOnCloseFile struct {
+	fs.File
+	replace func() error
+}
+
+func (f *replaceOnCloseFile) Close() error {
+	if err := f.File.Close(); err != nil {
+		return err
+	}
+	return f.replace()
+}
+
+func TestRenameCoordinationSourceReplacement(t *testing.T) {
+	src, dst := basicCoordinationFS(t), coordinationFS()
+	putCoordinationFile(t, src, "source", "old content")
+	err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, &replaceSourceFS{src}, dst, "source", "archive")
+	if err == nil || !strings.Contains(err.Error(), "replaced during copy") {
+		t.Fatalf("expected identity mismatch, got %v", err)
+	}
+	checkCoordinationFile(t, src, "source", "replacement")
+	checkCoordinationFile(t, src, "held-original", "old content")
+	checkCoordinationFile(t, dst, "archive", "old content")
+}
+
+func TestRenameCoordinationParallel(t *testing.T) {
+	const count = 16
+	type work struct {
+		src, dst fs.Filesystem
+		data     string
+	}
+	batch := make([]work, count)
+	done := make(chan error, count)
+	for i := range batch {
+		batch[i] = work{coordinationFS(), coordinationFS(), rand.String(16)}
+		putCoordinationFile(t, batch[i].src, "source", batch[i].data)
+	}
+	for _, item := range batch {
+		go func() {
+			done <- osutil.RenameOrCopy(fs.CopyRangeMethodStandard, item.src, item.dst, "source", "archive")
+		}()
+	}
+	for range batch {
+		if err := waitCoordinationResult(t, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range batch {
+		checkCoordinationFile(t, item.dst, "archive", item.data)
+		checkCoordinationMissing(t, item.src, "source")
 	}
 }

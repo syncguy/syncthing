@@ -175,10 +175,11 @@ const (
 	OptTruncate   = os.O_TRUNC
 	OptWriteOnly  = os.O_WRONLY
 	OptFollow     = 1 << (bits.UintSize - 2)
-	// OptMetadata opens only for identity observation, sharing deletion
-	// on Windows. Combine only with OptReadOnly and OptFollow.
-	OptMetadata = 1 << (bits.UintSize - 3)
 )
+
+// OptMetadata opens only for identity observation, sharing deletion
+// on Windows. Combine only with OptReadOnly and OptFollow.
+const OptMetadata = 1 << (bits.UintSize - 3)
 
 func init() {
 	// Ensure synthetic flags don't clash with any OS flag.

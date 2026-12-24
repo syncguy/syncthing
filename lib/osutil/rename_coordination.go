@@ -9,6 +9,7 @@ package osutil
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,6 +213,11 @@ func sameRenamePath(src, dst fs.Filesystem, from, to string) bool {
 	if build.IsWindows {
 		return strings.EqualFold(from, to)
 	}
+	if src.Type() == fs.FilesystemTypeFake {
+		if uri, err := url.Parse(src.URI()); err == nil && uri.Query().Get("insens") == "true" {
+			return strings.EqualFold(from, to)
+		}
+	}
 	return from == to
 }
 
@@ -226,7 +232,12 @@ func validateRenameEndpoints(r renameResources, src, dst fs.Filesystem, from, to
 	if samePath && !copying {
 		return nil
 	}
-	if samePath || (r.src.file != nil && r.dst.file != nil && os.SameFile(r.src.file, r.dst.file)) {
+	samePhysicalFile := r.src.file != nil && r.dst.file != nil && os.SameFile(r.src.file, r.dst.file)
+	if samePhysicalFile && !copying && src.Type() == dst.Type() && src.URI() == dst.URI() && strings.EqualFold(filepath.Clean(from), filepath.Clean(to)) {
+		// Allow a native case-only rename on case-insensitive Unix volumes.
+		return nil
+	}
+	if samePath || samePhysicalFile {
 		return fmt.Errorf("source and destination refer to the same file: %s -> %s", from, to)
 	}
 	// A basic destination that exists but whose identity could not be

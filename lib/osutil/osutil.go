@@ -145,7 +145,7 @@ func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src
 		return
 	}
 	if expectedSource != nil {
-		actual, ok := fs.PhysicalFileInfo(sourceIdentity)
+		actual, ok := fs.NativeFileInfoFromHandle(sourceIdentity)
 		if !ok || !os.SameFile(expectedSource, actual) {
 			err = fmt.Errorf("source was replaced before copy: %s", src)
 			return
@@ -191,7 +191,7 @@ func verifyCopyIdentity(filesystem fs.Filesystem, name string, identity fs.FileI
 	if !current.IsRegular() || current.Size() != identity.Size() || !current.ModTime().Equal(identity.ModTime()) {
 		return fmt.Errorf("file changed during copy: %s", name)
 	}
-	if expected, ok := fs.PhysicalFileInfo(identity); ok {
+	if expected, ok := fs.NativeFileInfoFromHandle(identity); ok {
 		actual, err := openPhysicalIdentity(filesystem, name)
 		if err != nil {
 			return err

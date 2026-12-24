@@ -9,7 +9,9 @@ $volC = Get-Volume -DriveLetter C
 $volD = Get-Volume -DriveLetter D
 if ($volC.FileSystem -ne 'NTFS' -or $volD.FileSystem -ne 'NTFS' -or $volC.UniqueId -eq $volD.UniqueId -or -not $volC.UniqueId -or -not $volD.UniqueId) { throw 'Two distinct native NTFS volumes required' }
 Write-Host "C: $($volC.FileSystem), D: $($volD.FileSystem); distinct volume identities confirmed"
-Get-Partition -DriveLetter C,D | Select-Object DriveLetter,DiskNumber,PartitionNumber | Format-Table -AutoSize
+$partitions = @(Get-Partition -DriveLetter C,D)
+$partitions | Select-Object DriveLetter,DiskNumber,PartitionNumber | Format-Table -AutoSize
+if ($partitions.Count -ne 2 -or @($partitions.DiskNumber | Sort-Object -Unique).Count -ne 2) { throw 'Expected two distinct Windows disk numbers' }
 if ($volC.SizeRemaining -lt 128MB -or $volD.SizeRemaining -lt 128MB) { throw 'Insufficient disposable test space' }
 $token = [guid]::NewGuid().ToString('N')
 $src = "C:\rc5-native-$token"
@@ -383,7 +385,10 @@ func rc5NativeMust(t *testing.T, err error) {
 
 func TestRC5NativeWindowsInstallDuringArchive(t *testing.T) {
     srcPath, dstPath := rc5NativeRoots(t)
-    folderPath, _ := rc5NativeRoots(t)
+    // The model fixture can retain a directory handle after its background runner stops.
+    // Like a service shutdown, delete this dedicated folder after the test process exits.
+    folderPath, err := os.MkdirTemp(os.Getenv("ST_RC5_NATIVE_SOURCE"), "model-")
+    rc5NativeMust(t, err)
     src := fs.NewFilesystem(fs.FilesystemTypeBasic, srcPath)
     dst := fs.NewFilesystem(fs.FilesystemTypeBasic, dstPath)
     payload := bytes.Repeat([]byte("native archival payload ABCD."), 400000)
@@ -397,6 +402,7 @@ func TestRC5NativeWindowsInstallDuringArchive(t *testing.T) {
     fcfg.DisableFsync = false
     setFolder(t, w, fcfg)
     m := setupModel(t, w)
+    t.Cleanup(m.evCancel)
     m.cancel()
     <-m.stopped
     r, ok := m.folderRunners.Get(fcfg.ID)
@@ -491,5 +497,14 @@ func TestRC5NativeWindowsInstallDuringArchive(t *testing.T) {
     }
 } finally {
     Remove-Item -LiteralPath $vAdapter,$mAdapter -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $src,$dst -Recurse -Force -ErrorAction SilentlyContinue
+    # Both Go test processes have exited. Require real cleanup of the disposable roots;
+    # transient external sharing errors may be retried, never ignored.
+    foreach ($root in @($src,$dst)) {
+        for ($retry=0; $retry -lt 10 -and (Test-Path -LiteralPath $root); $retry++) {
+            try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }
+            catch { if ($retry -eq 9) { throw }; Start-Sleep -Milliseconds 500 }
+        }
+        if (Test-Path -LiteralPath $root) { throw 'Native test root was not cleaned up' }
+    }
+    Write-Host 'Disposable native source and archive roots removed after process exit'
 }

@@ -28,12 +28,11 @@ func copyRangeStandard(src, dst File, srcOffset, dstOffset, size int64) error {
 			buf = buf[:size]
 		}
 		n, err := src.ReadAt(buf, srcOffset)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return io.ErrUnexpectedEOF
-			}
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
+		// ReaderAt may return n == len(p) with EOF at the end of the
+		// input; only a short read is a failure.
 		if n != len(buf) {
 			return io.ErrUnexpectedEOF
 		}

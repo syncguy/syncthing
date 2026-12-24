@@ -170,7 +170,6 @@ func TestRenameCoordinationIndependent(t *testing.T) {
 	}
 }
 
-
 func basicCoordinationFS(t *testing.T) fs.Filesystem {
 	t.Helper()
 	return fs.NewFilesystem(fs.FilesystemTypeBasic, t.TempDir())
@@ -472,8 +471,17 @@ type faultCoordinationFile struct {
 }
 
 func (f *faultCoordinationFile) ReadAt(p []byte, off int64) (int, error) {
-	if f.fault == "read" {
+	switch f.fault {
+	case "read":
 		return 0, errCoordinationInjected
+	case "short-read":
+		return f.File.ReadAt(p[:1], off)
+	case "full-eof":
+		n, err := f.File.ReadAt(p, off)
+		if err == nil {
+			err = io.EOF
+		}
+		return n, err
 	}
 	return f.File.ReadAt(p, off)
 }
@@ -498,14 +506,14 @@ func (f *faultCoordinationFile) Close() error {
 }
 
 func TestRenameCoordinationCopyFailures(t *testing.T) {
-	for _, fault := range []string{"open", "read", "source-close", "create", "write", "short", "destination-close", "remove"} {
+	for _, fault := range []string{"open", "read", "short-read", "source-close", "create", "write", "short", "destination-close", "remove"} {
 		t.Run(fault, func(t *testing.T) {
 			src, dst := coordinationFS(), coordinationFS()
 			putCoordinationFile(t, src, "source", "preserve me")
 			putCoordinationFile(t, dst, "unrelated", "untouched")
 			var a, b fs.Filesystem = src, dst
 			switch fault {
-			case "open", "read", "remove":
+			case "open", "read", "short-read", "remove":
 				a = &faultCoordinationFS{Filesystem: src, fault: fault}
 			case "source-close":
 				a = &faultCoordinationFS{Filesystem: src, fault: "close"}
@@ -515,7 +523,11 @@ func TestRenameCoordinationCopyFailures(t *testing.T) {
 				b = &faultCoordinationFS{Filesystem: dst, fault: fault}
 			}
 			err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, a, b, "source", "archive")
-			if fault == "short" {
+			if fault == "short-read" {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("short read not detected, err=%v", err)
+				}
+			} else if fault == "short" {
 				if !errors.Is(err, io.ErrShortWrite) {
 					t.Fatalf("short write not detected, err=%v", err)
 				}
@@ -589,7 +601,10 @@ func TestRenameCoordinationSourceReplacement(t *testing.T) {
 }
 
 func TestRenameCoordinationParallel(t *testing.T) {
-	const count = 16
+	const count = 24
+	aSrc, aDst := basicCoordinationFS(t), coordinationFS()
+	putCoordinationFile(t, aSrc, "source", "held A")
+	release, aDone := startCoordinationHold(t, aSrc, aDst, false)
 	type work struct {
 		src, dst fs.Filesystem
 		data     string
@@ -610,12 +625,18 @@ func TestRenameCoordinationParallel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	t.Log("all 24 independent operations completed with A still held")
+	release()
+	if err := waitCoordinationResult(t, aDone); err != nil {
+		t.Fatal(err)
+	}
+	checkCoordinationFile(t, aDst, "archive", "held A")
+	checkCoordinationMissing(t, aSrc, "source")
 	for _, item := range batch {
 		checkCoordinationFile(t, item.dst, "archive", item.data)
 		checkCoordinationMissing(t, item.src, "source")
 	}
 }
-
 
 type unknownCoordinationFS struct{ fs.Filesystem }
 
@@ -643,7 +664,6 @@ func TestRenameCoordinationUnknownExclusive(t *testing.T) {
 	checkCoordinationFile(t, bDst, "archive", "B")
 	checkCoordinationMissing(t, bSrc, "source")
 }
-
 
 type replaceDestinationFS struct {
 	fs.Filesystem
@@ -698,4 +718,15 @@ func TestRenameCoordinationDestinationReplacement(t *testing.T) {
 	checkCoordinationFile(t, src, "source", "old content")
 	checkCoordinationFile(t, dst, "archive", "replacement")
 	checkCoordinationFile(t, dst, "held-archive", "old content")
+}
+
+func TestRenameCoordinationFullEOF(t *testing.T) {
+	src, dst := coordinationFS(), coordinationFS()
+	putCoordinationFile(t, src, "source", "entire read with EOF")
+	f := &faultCoordinationFS{Filesystem: src, fault: "full-eof"}
+	if err := osutil.RenameOrCopy(fs.CopyRangeMethodStandard, f, dst, "source", "archive"); err != nil {
+		t.Fatal(err)
+	}
+	checkCoordinationFile(t, dst, "archive", "entire read with EOF")
+	checkCoordinationMissing(t, src, "source")
 }

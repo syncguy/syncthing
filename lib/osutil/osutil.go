@@ -159,7 +159,7 @@ func checkExistingCopyTarget(filesystem fs.Filesystem, name string, expected os.
 func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() error, beforeOverwrite ...func() error) (err error) {
 	// Make sure the destination directory is writeable
 	toDir := filepath.Dir(to)
-	if info, err := filesystem.Stat(toDir); err == nil && info.IsDir() && info.Mode()&0o200 == 0 {
+	if info, statErr := filesystem.Stat(toDir); statErr == nil && info.IsDir() && info.Mode()&0o200 == 0 {
 		if err := filesystem.Chmod(toDir, info.Mode()|0o200); err != nil {
 			return err
 		}

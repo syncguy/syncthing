@@ -40,6 +40,9 @@ PATTERNS = [
     "lib/model/rename_guard*.go",
     "lib/model/folder.go",
     "lib/versioner/*.go",
+    "lib/osutil/*.go",
+    "lib/fs/*.go",
+    "lib/model/rename_coordination*.go",
     "lib/model/folder_sendrecv.go",
     "lib/model/rename_verified_fallback_test.go"
 ]

@@ -75,7 +75,7 @@ func openPhysicalIdentity(filesystem fs.Filesystem, name string) (os.FileInfo, e
 	if err := errors.Join(err, closeErr); err != nil {
 		return nil, err
 	}
-	physical, ok := fs.PhysicalFileInfo(info)
+	physical, ok := fs.NativeFileInfoFromHandle(info)
 	if !ok || !os.SameFile(physical, physical) {
 		return nil, fmt.Errorf("unknown file identity: %s", name)
 	}
@@ -165,7 +165,7 @@ func (c *renameCoordinator) exclusive(src, dst fs.Filesystem, from, to string) (
 }
 
 func (c *renameCoordinator) acquire(src, dst fs.Filesystem, from, to string) (renameResources, func()) {
-	for attempt := 0; ; attempt++ {
+	for {
 		c.mu.Lock()
 		for c.exclusiveWaiters != 0 {
 			c.changed.Wait()
@@ -174,9 +174,10 @@ func (c *renameCoordinator) acquire(src, dst fs.Filesystem, from, to string) (re
 		c.mu.Unlock()
 
 		r := collectRenameResources(src, dst, from, to)
-		if r.unknown() || attempt >= 8 {
-			// Avoid unbounded optimistic retries if identities cannot be
-			// resolved or the coordinator is extremely busy.
+		if r.unknown() {
+			// Only unknown identities require an exclusive lease. A
+			// busy known-resource path must never turn into a barrier
+			// for unrelated long copies merely because it retried.
 			return c.exclusive(src, dst, from, to)
 		}
 		c.mu.Lock()

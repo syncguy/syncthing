@@ -99,12 +99,18 @@ func Copy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) er
 
 // Tries hard to succeed on various systems by temporarily tweaking directory
 // permissions and removing the destination file when necessary.
-func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() error) error {
+func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() error) (err error) {
 	// Make sure the destination directory is writeable
 	toDir := filepath.Dir(to)
 	if info, err := filesystem.Stat(toDir); err == nil && info.IsDir() && info.Mode()&0o200 == 0 {
-		filesystem.Chmod(toDir, 0o755)
-		defer filesystem.Chmod(toDir, info.Mode())
+		if err := filesystem.Chmod(toDir, info.Mode()|0o200); err != nil {
+			return err
+		}
+		defer func() {
+			if restoreErr := filesystem.Chmod(toDir, info.Mode()); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}()
 	}
 
 	// On Windows, make sure the destination file is writeable (or we can't delete it)

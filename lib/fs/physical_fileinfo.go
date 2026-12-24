@@ -8,11 +8,11 @@ package fs
 
 import "os"
 
-// PhysicalFileInfo returns the operating system's identity information when
+// NativeFileInfoFromHandle returns the operating system's identity information when
 // available. For locking comparisons use info from File.Stat on an open
 // handle, not a path Stat: on Windows the latter may resolve identity lazily
 // by reopening the path. Virtual mtimes are irrelevant to physical identity.
-func PhysicalFileInfo(info FileInfo) (os.FileInfo, bool) {
+func NativeFileInfoFromHandle(info FileInfo) (os.FileInfo, bool) {
 	for {
 		switch fi := info.(type) {
 		case basicFileInfo:

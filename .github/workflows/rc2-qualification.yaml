@@ -679,6 +679,14 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: pwsh
         run: '& ./.github/scripts/rc2-qualification/stage11-windows.ps1'
+      - name: Rename coordination and filesystem regression (both SQLite profiles)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          go test -count=1 -timeout=8m ./lib/osutil ./lib/fs
+          if ($LASTEXITCODE -ne 0) { throw "Filesystem regression failed" }
+          go test -count=1 -v -timeout=8m -run '^TestRenameCoordination' ./lib/osutil ./lib/versioner ./lib/model
+          if ($LASTEXITCODE -ne 0) { throw "Rename coordination failed" }
       - name: Stage 11 / Preserve Windows backend evidence
         id: q_29
         if: ${{ always() }}

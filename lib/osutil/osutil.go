@@ -60,7 +60,7 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 			return err
 		}
 
-		created, identity, err := copyFileContents(method, src, dst, from, to, true)
+		created, identity, sourceIdentity, err := copyFileContents(method, src, dst, from, to, true)
 		if err != nil {
 			if created {
 				if cleanupErr := removePartialCopy(dst, to, identity); cleanupErr != nil {
@@ -71,6 +71,9 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 		}
 
 		return withPreparedTarget(src, from, from, func() error {
+			if err := verifyCopyIdentity(src, from, sourceIdentity); err != nil {
+				return err
+			}
 			return src.Remove(from)
 		})
 	})
@@ -86,7 +89,7 @@ func Copy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) er
 		return err
 	}
 	return withPreparedTarget(dst, from, to, func() error {
-		_, _, err := copyFileContents(method, src, dst, from, to, false)
+		_, _, _, err := copyFileContents(method, src, dst, from, to, false)
 		return err
 	})
 }
@@ -118,7 +121,7 @@ func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() erro
 // by dst. The file will be created if it does not already exist. If the
 // destination file exists, all its contents will be replaced by the contents
 // of the source file.
-func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string, exclusive bool) (created bool, identity fs.FileInfo, err error) {
+func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string, exclusive bool) (created bool, identity, sourceIdentity fs.FileInfo, err error) {
 	in, err := srcFs.Open(src)
 	if err != nil {
 		return
@@ -128,6 +131,10 @@ func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	sourceIdentity, err = in.Stat()
+	if err != nil {
+		return
+	}
 	var out fs.File
 	if exclusive {
 		out, err = dstFs.OpenFile(dst, fs.OptReadWrite|fs.OptCreate|fs.OptExclusive, 0o666)
@@ -150,43 +157,47 @@ func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src
 			err = errors.Join(err, closeErr)
 		}
 	}()
-	inFi, err := in.Stat()
-	if err != nil {
-		return
-	}
-	err = fs.CopyRange(method, in, out, 0, 0, inFi.Size())
+	err = fs.CopyRange(method, in, out, 0, 0, sourceIdentity.Size())
 	return
+}
+
+// Check an identity immediately before removal. Source replacement or an
+// unidentifiable destination is an error, not permission to delete by name.
+// External processes can still race a name-based check and removal.
+func verifyCopyIdentity(filesystem fs.Filesystem, name string, identity fs.FileInfo) error {
+	if identity == nil {
+		return fmt.Errorf("file identity unavailable: %s", name)
+	}
+	current, err := filesystem.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !current.IsRegular() || current.Size() != identity.Size() || !current.ModTime().Equal(identity.ModTime()) {
+		return fmt.Errorf("file changed during copy: %s", name)
+	}
+	if expected, ok := fs.PhysicalFileInfo(identity); ok {
+		actual, err := openPhysicalIdentity(filesystem, name)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(expected, actual) {
+			return fmt.Errorf("file was replaced during copy: %s", name)
+		}
+	} else if filesystem.Type() != fs.FilesystemTypeFake || !filesystem.SameFile(identity, current) {
+		return fmt.Errorf("file identity mismatch: %s", name)
+	}
+	return nil
 }
 
 // Only clean up a destination created by this attempt, and only while the
 // object still matches. This is not an atomic compare-and-unlink against
 // external processes.
 func removePartialCopy(dst fs.Filesystem, name string, identity fs.FileInfo) error {
-	if identity == nil {
-		return fmt.Errorf("partial copy identity unavailable: %s", name)
-	}
-	if expected, ok := fs.PhysicalFileInfo(identity); ok {
-		actual, err := openPhysicalIdentity(dst, name)
+	if err := verifyCopyIdentity(dst, name, identity); err != nil {
 		if fs.IsNotExist(err) {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(expected, actual) {
-			return fmt.Errorf("partial copy was replaced: %s", name)
-		}
-	} else {
-		actual, err := dst.Lstat(name)
-		if fs.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !dst.SameFile(identity, actual) {
-			return fmt.Errorf("partial copy identity mismatch: %s", name)
-		}
+		return err
 	}
 	return dst.Remove(name)
 }

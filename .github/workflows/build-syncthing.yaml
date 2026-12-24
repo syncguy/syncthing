@@ -143,11 +143,11 @@ jobs:
 
       - name: RenameOrCopy qualification
         if: github.ref_name == 'fix/rename-or-copy-lock' && matrix.go == '~1.26.0' && matrix.runner != 'macos-latest'
-        run: go test -count=1 -v ./lib/osutil -run TestRenameCoordination
+        run: go test -count=1 -v ./lib/osutil ./lib/versioner -run TestRenameCoordination
 
       - name: RenameOrCopy race qualification
         if: github.ref_name == 'fix/rename-or-copy-lock' && matrix.go == '~1.26.0' && matrix.runner == 'ubuntu-latest'
-        run: go test -race -count=3 -v ./lib/osutil -run TestRenameCoordination
+        run: go test -race -count=3 -v ./lib/osutil ./lib/versioner -run TestRenameCoordination
 
       - name: Test
         run: |

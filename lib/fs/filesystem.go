@@ -177,10 +177,14 @@ const (
 	OptFollow     = 1 << (bits.UintSize - 2)
 )
 
+// OptMetadata opens only for identity observation, sharing deletion
+// on Windows. Combine only with OptReadOnly and OptFollow.
+const OptMetadata = 1 << (bits.UintSize - 3)
+
 func init() {
-	// Ensure OptFollow doesn't clash with any other flag.
+	// Ensure synthetic flags don't clash with any OS flag.
 	flags := OptAppend | OptCreate | OptExclusive | OptReadOnly | OptReadWrite | OptSync | OptTruncate | OptWriteOnly
-	flags &= OptFollow
+	flags &= OptFollow | OptMetadata
 	if flags != 0 {
 		panic("bug: flag clash")
 	}

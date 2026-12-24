@@ -253,6 +253,16 @@ func (f *BasicFilesystem) OpenFile(name string, flags int, mode FileMode) (File,
 	if err != nil {
 		return nil, err
 	}
+	if flags&OptMetadata != 0 {
+		if flags != OptMetadata|OptFollow|OptReadOnly {
+			return nil, os.ErrInvalid
+		}
+		fd, err := openMetadataFile(rootedName)
+		if err != nil {
+			return nil, err
+		}
+		return basicFile{fd, name}, nil
+	}
 	if flags&OptFollow != 0 {
 		flags &^= OptFollow // unset the synthetic OptFollow bit
 	} else {

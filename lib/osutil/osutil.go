@@ -60,7 +60,7 @@ func RenameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 			return err
 		}
 
-		created, identity, sourceIdentity, err := copyFileContents(method, src, dst, from, to, true)
+		created, identity, sourceIdentity, err := copyFileContents(method, src, dst, from, to, true, resources.src.file)
 		if err != nil {
 			if created {
 				if cleanupErr := removePartialCopy(dst, to, identity); cleanupErr != nil {
@@ -92,7 +92,7 @@ func Copy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to string) er
 		return err
 	}
 	return withPreparedTarget(dst, from, to, func() error {
-		_, _, _, err := copyFileContents(method, src, dst, from, to, false)
+		_, _, _, err := copyFileContents(method, src, dst, from, to, false, resources.src.file)
 		return err
 	})
 }
@@ -124,7 +124,7 @@ func withPreparedTarget(filesystem fs.Filesystem, from, to string, f func() erro
 // by dst. The file will be created if it does not already exist. If the
 // destination file exists, all its contents will be replaced by the contents
 // of the source file.
-func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string, exclusive bool) (created bool, identity, sourceIdentity fs.FileInfo, err error) {
+func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src, dst string, exclusive bool, expectedSource os.FileInfo) (created bool, identity, sourceIdentity fs.FileInfo, err error) {
 	in, err := srcFs.Open(src)
 	if err != nil {
 		return
@@ -137,6 +137,13 @@ func copyFileContents(method fs.CopyRangeMethod, srcFs, dstFs fs.Filesystem, src
 	sourceIdentity, err = in.Stat()
 	if err != nil {
 		return
+	}
+	if expectedSource != nil {
+		actual, ok := fs.PhysicalFileInfo(sourceIdentity)
+		if !ok || !os.SameFile(expectedSource, actual) {
+			err = fmt.Errorf("source was replaced before copy: %s", src)
+			return
+		}
 	}
 	var out fs.File
 	if exclusive {

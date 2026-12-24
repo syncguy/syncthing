@@ -22,6 +22,22 @@ import (
 
 const optNoFollow = 0 // not defined for Windows
 
+// Metadata identity probes must not impose a delete-sharing restriction
+// on concurrent rename/remove. Keep normal BasicFilesystem opens unchanged.
+func openMetadataFile(name string) (*os.File, error) {
+	path, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(path, windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open metadata", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(handle), name), nil
+}
+
 var errNotSupported = errors.New("symlinks not supported")
 
 func (BasicFilesystem) ReadSymlink(path string) (string, error) {

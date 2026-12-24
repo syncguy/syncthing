@@ -42,6 +42,26 @@ func (r renameResources) unknown() bool {
 	return r.src.unknown || r.dst.unknown
 }
 
+// Compare two snapshots of the same names. A missing leaf is represented
+// by nil and remains protected by the known parent directory. A changed or
+// unknown identity must never be used with a lease for the old objects.
+func (r renameResources) same(other renameResources) bool {
+	if r.unknown() || other.unknown() {
+		return false
+	}
+	return r.src.same(other.src) && r.dst.same(other.dst)
+}
+
+func (e renameEndpoint) same(other renameEndpoint) bool {
+	sameFile := func(a, b os.FileInfo) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+		return os.SameFile(a, b)
+	}
+	return e.fakeRoot == other.fakeRoot && sameFile(e.parent, other.parent) && sameFile(e.file, other.file)
+}
+
 func (r renameResources) conflicts(other renameResources) bool {
 	if r.unknown() || other.unknown() {
 		return true
@@ -66,7 +86,7 @@ func (r renameResources) conflicts(other renameResources) bool {
 // Stat through an open handle so the identity comparison won't perform
 // filesystem I/O while holding the coordinator mutex (notably on Windows).
 func openPhysicalIdentity(filesystem fs.Filesystem, name string) (os.FileInfo, error) {
-	fd, err := filesystem.OpenFile(name, fs.OptReadOnly|fs.OptFollow, 0)
+	fd, err := filesystem.OpenFile(name, fs.OptReadOnly|fs.OptFollow|fs.OptMetadata, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +149,6 @@ type renameCoordinator struct {
 	mu               sync.Mutex
 	changed          *sync.Cond
 	active           map[*renameResources]struct{}
-	generation       uint64
 	exclusiveWaiters int
 }
 
@@ -144,7 +163,6 @@ var renameCoordination = newRenameCoordinator()
 func (c *renameCoordinator) release(r *renameResources) {
 	c.mu.Lock()
 	delete(c.active, r)
-	c.generation++
 	c.changed.Broadcast()
 	c.mu.Unlock()
 }
@@ -158,7 +176,6 @@ func (c *renameCoordinator) exclusive(src, dst fs.Filesystem, from, to string) (
 	}
 	c.exclusiveWaiters--
 	c.active[r] = struct{}{}
-	c.generation++
 	c.mu.Unlock()
 	// Once the exclusive lease is held we may take a fresh snapshot.
 	return collectRenameResources(src, dst, from, to), func() { c.release(r) }
@@ -166,13 +183,6 @@ func (c *renameCoordinator) exclusive(src, dst fs.Filesystem, from, to string) (
 
 func (c *renameCoordinator) acquire(src, dst fs.Filesystem, from, to string) (renameResources, func()) {
 	for {
-		c.mu.Lock()
-		for c.exclusiveWaiters != 0 {
-			c.changed.Wait()
-		}
-		generation := c.generation
-		c.mu.Unlock()
-
 		r := collectRenameResources(src, dst, from, to)
 		if r.unknown() {
 			// Only unknown identities require an exclusive lease. A
@@ -181,7 +191,8 @@ func (c *renameCoordinator) acquire(src, dst fs.Filesystem, from, to string) (re
 			return c.exclusive(src, dst, from, to)
 		}
 		c.mu.Lock()
-		if generation != c.generation || c.exclusiveWaiters != 0 {
+		if c.exclusiveWaiters != 0 {
+			c.changed.Wait()
 			c.mu.Unlock()
 			continue
 		}
@@ -200,9 +211,22 @@ func (c *renameCoordinator) acquire(src, dst fs.Filesystem, from, to string) (re
 			continue
 		}
 		c.active[&r] = struct{}{}
-		c.generation++
 		c.mu.Unlock()
-		return r, func() { c.release(&r) }
+
+		// The lease is provisional until a fresh snapshot confirms that
+		// it covers the actual paths. A slow metadata probe is unaffected
+		// by operations on independent resources. Related operations
+		// cannot enter the provisional set before validation completes.
+		// If a path has changed or become unknown, release and acquire
+		// again; never mutate under a stale set.
+		current := collectRenameResources(src, dst, from, to)
+		if r.same(current) {
+			return current, func() { c.release(&r) }
+		}
+		c.release(&r)
+		if current.unknown() {
+			return c.exclusive(src, dst, from, to)
+		}
 	}
 }
 

@@ -121,6 +121,9 @@ func newBasicFilesystem(root string, opts ...Option) *BasicFilesystem {
 	// Close roots immediately in tests so they don't outlive temporary directories.
 	if testing.Testing() {
 		fs.rootCloseDelay = testingRootCloseDelay
+		if delay, err := time.ParseDuration(os.Getenv("ST_TEST_ROOT_CLOSE_DELAY")); err == nil {
+			fs.rootCloseDelay = delay
+		}
 	} else {
 		fs.rootCloseDelay = 15 * time.Second
 	}

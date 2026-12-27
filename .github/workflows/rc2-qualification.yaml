@@ -52,6 +52,8 @@ jobs:
           name: rolling-adler32-generated
           path: internal/gen/bep/bep.pb.go
           if-no-files-found: error
+      - name: Audit 136 root rotation and descriptor regression
+        run: go test -count=1 -v -run '^TestAudit136' ./lib/versioner ./lib/osutil
       - name: Check Go formatting
         id: gofmt
         shell: bash

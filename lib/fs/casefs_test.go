@@ -162,10 +162,6 @@ func BenchmarkWalkCaseFS(b *testing.B) {
 	var paths []string
 	var err error
 	if path := os.Getenv("BENCH_FS_PATH"); path != "" {
-		testingRootCloseDelay = 15 * time.Second
-		b.Cleanup(func() {
-			testingRootCloseDelay = 0
-		})
 		fsys, paths, err = realfsForTest(path)
 	} else {
 		fsys, paths, err = fakefsForTest(100_000, 0)

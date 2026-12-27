@@ -30,6 +30,7 @@ func TestAudit136TrashcanRootRotation(t *testing.T) {
 		{"unchanged-root-control", "15s", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Retain the exact baseline stimuli; fixed code has no cached mode.
 			t.Setenv("ST_TEST_ROOT_CLOSE_DELAY", tc.delay)
 			base := t.TempDir()
 			path := filepath.Join(base, "archive")
@@ -80,6 +81,8 @@ func TestAudit136TrashcanRootRotation(t *testing.T) {
 				}
 			} else if !tc.rotate {
 				t.Fatal(err)
+			} else if b, readErr := os.ReadFile(target); readErr != nil || string(b) != "expired B" {
+				t.Errorf("failed cleanup mutated B: %q %v", b, readErr)
 			}
 		})
 	}
@@ -115,7 +118,7 @@ func TestAudit136ArchiveRootDescriptors(t *testing.T) {
 		}
 	}
 	t.Logf("root descriptors after 64 archives: %d", count)
-	if count > 2 {
+	if count != 0 {
 		t.Errorf("idle per-archive roots retained: %d", count)
 	}
 }

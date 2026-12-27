@@ -55,6 +55,14 @@ func TestAudit136NoReplaceRootRotation(t *testing.T) {
 		if err != nil || string(b) != "source B" {
 			t.Fatalf("B not moved: %q %v", b, err)
 		}
+	} else {
+		b, readErr := os.ReadFile(filepath.Join(path, "source"))
+		if readErr != nil || string(b) != "source B" {
+			t.Fatalf("failed rename changed B/source: %q %v", b, readErr)
+		}
+		if _, err := os.Stat(filepath.Join(path, "archive")); !os.IsNotExist(err) {
+			t.Fatalf("failed rename created B/archive: %v", err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(path, "source"), []byte("new source B"), 0o600); err != nil {
 		t.Fatal(err)

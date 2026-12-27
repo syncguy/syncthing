@@ -53,7 +53,9 @@ jobs:
           path: internal/gen/bep/bep.pb.go
           if-no-files-found: error
       - name: Audit 136 root rotation and descriptor regression
-        run: go test -count=1 -v -run '^TestAudit136' ./lib/versioner ./lib/osutil
+        run: go test -race -count=3 -v -run '^TestAudit136' ./lib/fs ./lib/versioner ./lib/osutil
+      - name: Root operation cost (diagnostic, not a threshold)
+        run: go test -run '^$' -bench '^BenchmarkAudit136RootOperation$' -benchtime=1s ./lib/fs
       - name: Check Go formatting
         id: gofmt
         shell: bash

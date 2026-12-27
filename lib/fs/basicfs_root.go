@@ -27,72 +27,16 @@ type filesystemRoot interface {
 	Symlink(string, string) error
 }
 
+// Each operation resolves the configured root independently. In particular,
+// no idle or concurrently borrowed descriptor can refer to a previous
+// directory after the configured path has been replaced. os.Root still
+// confines the actual operation to the directory opened for that call.
+// External mutations during an operation are not an atomic transaction.
 func (f *BasicFilesystem) withOSRoot(fn func(filesystemRoot) error) error {
-	root, err := f.takeOSRoot()
+	root, err := os.OpenRoot(f.rootPath)
 	if err != nil {
 		return err
 	}
-	defer f.returnOSRoot()
+	defer root.Close()
 	return fn(root)
-}
-
-func (f *BasicFilesystem) takeOSRoot() (filesystemRoot, error) {
-	f.rootMut.Lock()
-	defer f.rootMut.Unlock()
-
-	if f.rootCloseTimer != nil {
-		// Cancel any pending close timer now that we're live again.
-		f.rootCloseTimer.Stop()
-		f.rootCloseTimer = nil
-	}
-
-	if f.root != nil {
-		// Use the existing root.
-		f.rootUsage++
-		return f.root, nil
-	}
-
-	// Create a new root. The usage count is one.
-
-	root, err := os.OpenRoot(f.rootPath)
-	if err != nil {
-		return nil, err
-	}
-	f.root = root
-	f.rootUsage = 1
-
-	return root, nil
-}
-
-func (f *BasicFilesystem) returnOSRoot() {
-	f.rootMut.Lock()
-	defer f.rootMut.Unlock()
-
-	f.rootUsage--
-	if f.rootUsage > 0 {
-		// Use remains; no closing.
-		return
-	}
-
-	if f.rootCloseDelay == 0 {
-		// We should close immediately; no timer juggling.
-		f.root.Close()
-		f.root = nil
-		return
-	}
-
-	// Schedule closing the root in the future.
-
-	var timer *time.Timer
-	timer = time.AfterFunc(f.rootCloseDelay, func() {
-		f.rootMut.Lock()
-		defer f.rootMut.Unlock()
-		if f.rootCloseTimer != timer {
-			return
-		}
-		f.root.Close()
-		f.root = nil
-		f.rootCloseTimer = nil
-	})
-	f.rootCloseTimer = timer
 }

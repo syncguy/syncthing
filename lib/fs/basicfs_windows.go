@@ -22,9 +22,9 @@ import (
 
 // Metadata identity probes must not impose a delete-sharing restriction
 // on concurrent rename/remove. Keep normal BasicFilesystem opens unchanged.
-// Like Stat/Lstat this is a lexical, read-only metadata exception to os.Root.
 // The handle requests FILE_READ_ATTRIBUTES only: it cannot read or write file
-// contents. All normal reads and mutations still use the upstream root path.
+// contents. In normal rooted mode independently resolve the name with os.Root
+// and require the same physical identity before returning the handle.
 func (f *BasicFilesystem) openMetadataFile(name string) (File, error) {
 	rootedName, err := f.rooted(name)
 	if err != nil {
@@ -40,7 +40,26 @@ func (f *BasicFilesystem) openMetadataFile(name string) (File, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open metadata", Path: rootedName, Err: err}
 	}
-	return basicFile{os.NewFile(uintptr(handle), rootedName), name}, nil
+	fd := os.NewFile(uintptr(handle), rootedName)
+	if !f.junctionsAsDirs {
+		root, err := os.OpenRoot(f.rootPath)
+		if err != nil {
+			fd.Close()
+			return nil, err
+		}
+		expected, err := root.Stat(name)
+		root.Close()
+		actual, statErr := fd.Stat()
+		if err != nil || statErr != nil {
+			fd.Close()
+			return nil, errors.Join(err, statErr)
+		}
+		if !os.SameFile(expected, actual) {
+			fd.Close()
+			return nil, errTraversingSymlink
+		}
+	}
+	return basicFile{fd, name}, nil
 }
 
 var errNotSupported = errors.New("symlinks not supported")

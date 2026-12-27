@@ -14,8 +14,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
-	"sync"
-	"testing"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
@@ -30,8 +28,6 @@ var (
 	errInvalidFilenameWindowsReservedChar = errors.New("name is invalid, contains Windows reserved character")
 	errTraversingSymlink                  = errors.New("traversing symlink")
 )
-
-var testingRootCloseDelay time.Duration = 0
 
 type OptionJunctionsAsDirs struct{}
 
@@ -57,12 +53,6 @@ type BasicFilesystem struct {
 	options         []Option
 	userCache       *userCache
 	groupCache      *groupCache
-
-	rootMut        sync.Mutex
-	root           *os.Root
-	rootUsage      int
-	rootCloseDelay time.Duration
-	rootCloseTimer *time.Timer
 }
 
 type (
@@ -116,16 +106,6 @@ func newBasicFilesystem(root string, opts ...Option) *BasicFilesystem {
 		options:    opts,
 		userCache:  newValueCache(time.Hour, user.LookupId),
 		groupCache: newValueCache(time.Hour, user.LookupGroupId),
-	}
-
-	// Close roots immediately in tests so they don't outlive temporary directories.
-	if testing.Testing() {
-		fs.rootCloseDelay = testingRootCloseDelay
-		if delay, err := time.ParseDuration(os.Getenv("ST_TEST_ROOT_CLOSE_DELAY")); err == nil {
-			fs.rootCloseDelay = delay
-		}
-	} else {
-		fs.rootCloseDelay = 15 * time.Second
 	}
 
 	for _, opt := range opts {
@@ -324,11 +304,31 @@ func (*BasicFilesystem) Walk(_ string, _ WalkFunc) error {
 // Usage reports capacity at the requested path, not just at the folder
 // root: a destination can be on a different mounted volume.
 func (f *BasicFilesystem) Usage(name string) (Usage, error) {
-	name, err := f.rooted(name)
+	path, err := f.rooted(name)
 	if err != nil {
 		return Usage{}, err
 	}
-	u, err := disk.Usage(name)
+	if build.IsWindows && !f.junctionsAsDirs {
+		// Capacity must refer to a destination allowed by the same root
+		// as the actual write, not an otherwise forbidden mount/junction.
+		root, err := os.OpenRoot(f.rootPath)
+		if err != nil {
+			return Usage{}, err
+		}
+		expected, err := root.Stat(name)
+		root.Close()
+		if err != nil {
+			return Usage{}, err
+		}
+		actual, err := os.Stat(path)
+		if err != nil {
+			return Usage{}, err
+		}
+		if !os.SameFile(expected, actual) {
+			return Usage{}, errTraversingSymlink
+		}
+	}
+	u, err := disk.Usage(path)
 	if err != nil {
 		return Usage{}, err
 	}

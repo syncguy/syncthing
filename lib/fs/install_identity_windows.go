@@ -11,6 +11,7 @@ package fs
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"syscall"
 )
@@ -38,7 +39,16 @@ func nativeInstallObjectIdentity(filesystem Filesystem, name string, info FileIn
 	if err != nil {
 		return "", err
 	}
-	defer syscall.CloseHandle(h)
+	fd := os.NewFile(uintptr(h), path)
+	defer fd.Close()
+	actual, err := fd.Stat()
+	if err != nil {
+		return "", err
+	}
+	expected, ok := info.(basicFileInfo)
+	if !ok || !os.SameFile(expected.osFileInfo(), actual) {
+		return "", errors.New("native install identity changed during open")
+	}
 	var data syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(h, &data); err != nil {
 		return "", err

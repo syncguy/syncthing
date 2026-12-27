@@ -53,7 +53,6 @@ type Filesystem interface {
 	Watch(path string, ignore Matcher, ctx context.Context, ignorePerms bool) (<-chan Event, <-chan error, error)
 	Hide(name string) error
 	Unhide(name string) error
-	Glob(pattern string) ([]string, error)
 	Roots() ([]string, error)
 	Usage(name string) (Usage, error)
 	Type() FilesystemType
@@ -327,9 +326,7 @@ var (
 // - /foo/bar -> foo/bar
 // - / -> "."
 func Canonicalize(file string) (string, error) {
-	const pathSep = string(PathSeparator)
-
-	if strings.HasPrefix(file, pathSep+pathSep) {
+	if strings.HasPrefix(file, pathSeparatorString+pathSeparatorString) {
 		// The relative path may pretend to be an absolute path within
 		// the root, but the double path separator on Windows implies
 		// something else and is out of spec.
@@ -344,12 +341,12 @@ func Canonicalize(file string) (string, error) {
 	if file == ".." {
 		return "", errPathTraversingUpwards
 	}
-	if strings.HasPrefix(file, ".."+pathSep) {
+	if strings.HasPrefix(file, ".."+pathSeparatorString) {
 		return "", errPathTraversingUpwards
 	}
 
-	if strings.HasPrefix(file, pathSep) {
-		if file == pathSep {
+	if strings.HasPrefix(file, pathSeparatorString) {
+		if file == pathSeparatorString {
 			return ".", nil
 		}
 		return file[1:], nil

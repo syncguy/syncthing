@@ -151,12 +151,6 @@ func (fs *logFilesystem) Hide(name string) error {
 	return err
 }
 
-func (fs *logFilesystem) Glob(name string) ([]string, error) {
-	names, err := fs.Filesystem.Glob(name)
-	l.Debugln(fs.getCaller(), fs.Type(), fs.URI(), "Glob", name, names, err)
-	return names, err
-}
-
 func (fs *logFilesystem) Roots() ([]string, error) {
 	roots, err := fs.Filesystem.Roots()
 	l.Debugln(fs.getCaller(), fs.Type(), fs.URI(), "Roots", roots, err)

@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/rc5-native-cross-volume.yaml'
       - '.github/scripts/rc5-cross-volume-windows.ps1'
+      - 'lib/fs/**'
+      - 'lib/osutil/**'
+      - 'lib/versioner/**'
+      - 'lib/model/folder_sendrecv.go'
   workflow_dispatch:
 
 permissions:

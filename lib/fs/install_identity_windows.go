@@ -18,7 +18,7 @@ import (
 func nativeInstallObjectIdentity(filesystem Filesystem, name string, info FileInfo) (string, error) {
 	root := filesystem.URI()
 	if basic, ok := unwrapFilesystem[*BasicFilesystem](filesystem); ok {
-		root = basic.root
+		root = basic.rootPath
 	} else {
 		if !filepath.IsAbs(root) {
 			return "", errors.New("missing native filesystem root")

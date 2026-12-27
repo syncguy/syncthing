@@ -58,7 +58,6 @@ const (
 	metricOpWatch         = "watch"
 	metricOpHide          = "hide"
 	metricOpUnhide        = "unhide"
-	metricOpGlob          = "glob"
 	metricOpRoots         = "roots"
 	metricOpUsage         = "usage"
 	metricOpType          = "type"
@@ -211,11 +210,6 @@ func (m *metricsFS) Hide(name string) error {
 func (m *metricsFS) Unhide(name string) error {
 	defer m.account(metricOpUnhide)(-1)
 	return m.next.Unhide(name)
-}
-
-func (m *metricsFS) Glob(pattern string) ([]string, error) {
-	defer m.account(metricOpGlob)(-1)
-	return m.next.Glob(pattern)
 }
 
 func (m *metricsFS) Roots() ([]string, error) {

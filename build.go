@@ -507,6 +507,11 @@ func build(target target, tags []string) {
 		args = append(args, "-o", buildOut)
 	}
 	args = appendParameters(args, tags, target.buildPkgs...)
+	// The fork's CI can capture the exact Git state after generating Windows
+	// resources, immediately before invoking the compiler.
+	if provenance := os.Getenv("ST_BUILD_PROVENANCE_DIR"); provenance != "" {
+		runPrint("python", ".github/scripts/build-provenance.py", "compile", provenance)
+	}
 	runPrint(goCmd, args...)
 }
 

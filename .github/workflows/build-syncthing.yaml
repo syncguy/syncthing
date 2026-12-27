@@ -70,6 +70,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Record clean checkout provenance
+        shell: pwsh
+        run: |
+          python .github/scripts/test-build-provenance.py
+          if ($LASTEXITCODE -ne 0) { throw "Build provenance regression test failed" }
+          python .github/scripts/build-provenance.py checkout (Join-Path $env:RUNNER_TEMP 'syncthing-build-provenance')
+          if ($LASTEXITCODE -ne 0) { throw "Checkout provenance failed" }
+
       - name: Install pinned Go legacy Windows toolchain
         shell: pwsh
         run: |
@@ -181,6 +189,8 @@ jobs:
           Write-Host "Source package: $archive"
           Write-Host "Bytes: $((Get-Item -LiteralPath $archive).Length)"
           Write-Host "SHA256: $($hash.Hash)"
+          python .github/scripts/build-provenance.py prepared (Join-Path $env:RUNNER_TEMP 'syncthing-build-provenance')
+          if ($LASTEXITCODE -ne 0) { throw "Prepared source provenance failed" }
 
       - name: Archive complete source package before binary compilation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -193,12 +203,31 @@ jobs:
       - name: Build Windows x64 ZIP using upstream build script
         shell: pwsh
         run: |
+          $provenance = Join-Path $env:RUNNER_TEMP 'syncthing-build-provenance'
+          python .github/scripts/build-provenance.py before-build $provenance
+          if ($LASTEXITCODE -ne 0) { throw "Pre-build provenance failed" }
+          $env:ST_BUILD_PROVENANCE_DIR = $provenance
           $buildArgs = @('-no-upgrade', '-goos', 'windows', '-goarch', 'amd64')
           if ($env:TAGS) { $buildArgs += @('-tags', $env:TAGS) }
           if ($env:CGO_ENABLED -eq '1') { $buildArgs += @('-cc', 'gcc') }
           go run build.go @buildArgs zip syncthing
           if ($LASTEXITCODE -ne 0) { throw "Syncthing build failed" }
           if (-not (Test-Path syncthing.exe)) { throw "Missing executable" }
+          if (-not (Test-Path (Join-Path $provenance 'compile.json'))) { throw "Missing compiler-entry provenance" }
+          $buildInfo = @(go version -m syncthing.exe)
+          if ($LASTEXITCODE -ne 0) { throw "Cannot read embedded Go build identity" }
+          $buildInfo | Tee-Object (Join-Path $provenance 'go-build-info.txt')
+          $identity = $buildInfo -join [Environment]::NewLine
+          if ($identity -cnotmatch "(?m)^\s*build\s+vcs\.revision=$($env:GITHUB_SHA)\s*$") { throw "Embedded revision differs from checkout" }
+          $modified = [regex]::Match($identity, '(?m)^\s*build\s+vcs\.modified=(true|false)\s*$')
+          if (-not $modified.Success) { throw "Embedded vcs.modified is missing" }
+          $compilerState = Get-Content -Raw (Join-Path $provenance 'compile.json') | ConvertFrom-Json
+          if ($compilerState.revision -cne $env:GITHUB_SHA) { throw "Compiler-entry revision differs from checkout" }
+          $expectedModified = (@($compilerState.gitStatusPorcelain).Count -gt 0).ToString().ToLowerInvariant()
+          if ($modified.Groups[1].Value -cne $expectedModified) { throw "Embedded vcs.modified disagrees with compiler-entry Git status" }
+          Write-Host "Verified embedded vcs.modified=$expectedModified against compiler-entry Git status"
+          python .github/scripts/build-provenance.py after-build $provenance
+          if ($LASTEXITCODE -ne 0) { throw "Post-build provenance failed" }
           $packages = @(Get-ChildItem -File -Filter 'syncthing-windows-amd64-*.zip')
           if ($packages.Count -ne 1 -or $packages[0].Name -cne "syncthing-windows-amd64-$env:VERSION.zip") { throw "Expected exactly one Windows x64 ZIP with requested version $env:VERSION" }
           $version = & .\syncthing.exe --version
@@ -241,6 +270,27 @@ jobs:
           $tags = "$env:TAGS noupgrade".Trim()
           go test -count=1 -timeout=5m -v -tags $tags ./lib/weakhash ./lib/semaphore ./lib/fs ./lib/model
           if ($LASTEXITCODE -ne 0) { throw "Rolling Adler-32 regression tests failed" }
+
+      - name: Record final build provenance
+        shell: pwsh
+        run: |
+          $provenance = Join-Path $env:RUNNER_TEMP 'syncthing-build-provenance'
+          python .github/scripts/build-provenance.py after-tests $provenance
+          if ($LASTEXITCODE -ne 0) { throw "Final provenance failed" }
+          Copy-Item -LiteralPath SHA256SUMS.txt -Destination $provenance
+          Copy-Item -LiteralPath source-commit.txt -Destination $provenance
+          Copy-Item -LiteralPath version.txt -Destination $provenance
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'syncthing-source-package/source-tree-verification.txt') -Destination $provenance
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'syncthing-source-package/SHA256SUMS.txt') -Destination (Join-Path $provenance 'source-SHA256SUMS.txt')
+
+      - name: Archive build provenance
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-provenance-${{ github.sha }}
+          path: ${{ runner.temp }}/syncthing-build-provenance/
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          retention-days: 14
 
       - name: Archive Windows x64 package and build identity
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

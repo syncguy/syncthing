@@ -309,7 +309,7 @@ func TestNames(t *testing.T) {
 
 func TestUsage(t *testing.T) {
 	fs, _ := setup(t)
-	usage, err := fs.Usage()
+	usage, err := fs.Usage(".")
 	if err != nil {
 		if build.IsNetBSD || build.IsOpenBSD || build.IsSolaris || build.IsIllumos {
 			t.Skip()

@@ -1,6 +1,6 @@
 # RC5 native Windows two-volume investigation. All data is disposable.
 $ErrorActionPreference = 'Stop'
-$expected = '5566d1c0901f4a50eafa6efcc667aa1fef0d56bb'
+$expected = '8ec17ce80e271b387adaa21fdbe950a29b89492d'
 # Pin the exact integrated RC5 candidate product and test tree.
 git diff --quiet $expected HEAD -- lib cmd internal gui
 if ($LASTEXITCODE -ne 0) { throw 'Working product differs from the pinned integrated RC5 candidate' }
@@ -19,6 +19,8 @@ $dst = "D:\rc5-native-$token"
 $vAdapter = 'lib/versioner/rc5_native_cross_volume_windows_test.go'
 $mAdapter = 'lib/model/rc5_native_cross_volume_windows_test.go'
 if ((Test-Path $vAdapter) -or (Test-Path $mAdapter)) { throw 'Test adapter unexpectedly exists' }
+$mount = $null
+$mountAttached = $false
 $report = Join-Path $env:RUNNER_TEMP 'rc5-native-cross-volume'
 New-Item -ItemType Directory -Force -Path $report | Out-Null
 try {
@@ -495,10 +497,35 @@ func TestRC5NativeWindowsInstallDuringArchive(t *testing.T) {
     )) {
         if (-not (Select-String -Path $check.Log -Pattern $check.Pattern -SimpleMatch)) { throw "Explicit test PASS missing: $($check.Pattern)" }
     }
+    # Exercise a genuine nested NTFS mount without modifying any production data.
+    $mount = Join-Path $src 'nested-volume'
+    New-Item -ItemType Directory -Path $mount | Out-Null
+    $volumePath = $volD.Path
+    if (-not $volumePath) { throw 'D: volume path unavailable' }
+    $mountAttached = $true # fail closed even if mounting reports an error
+    mountvol.exe $mount $volumePath
+    if ($LASTEXITCODE -ne 0) { throw 'Creating disposable native nested mount failed' }
+    try {
+        $env:ST_AUDIT136_MOUNT = $mount
+        $logFS = Join-Path $report 'mount-identity.log'
+        go test -count=1 -v -timeout=4m -run '^TestAudit136(NativeMount|MetadataConfinement)$' ./lib/fs 2>&1 | Tee-Object -FilePath $logFS
+        if ($LASTEXITCODE -ne 0) { throw 'Nested mount and metadata tests failed' }
+        foreach ($name in @('TestAudit136NativeMount','TestAudit136MetadataConfinement')) {
+            if (-not (Select-String -Path $logFS -Pattern "--- PASS: $name" -SimpleMatch)) { throw "Explicit PASS missing: $name" }
+        }
+    } finally {
+        Remove-Item Env:ST_AUDIT136_MOUNT -ErrorAction SilentlyContinue
+        mountvol.exe $mount /D
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to detach disposable mount; do not descend into it' }
+        $mountAttached = $false
+        Remove-Item -LiteralPath $mount -Force
+    }
 } finally {
     Remove-Item -LiteralPath $vAdapter,$mAdapter -Force -ErrorAction SilentlyContinue
     # Both Go test processes have exited. Require real cleanup of the disposable roots;
     # transient external sharing errors may be retried, never ignored.
+    if ($mountAttached) { throw 'Nested mount not confirmed detached; refusing recursive cleanup' }
+    if ($mount -and (Test-Path -LiteralPath $mount) -and ((Get-Item -LiteralPath $mount -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Nested mount still attached; refusing recursive cleanup' }
     foreach ($root in @($src,$dst)) {
         for ($retry=0; $retry -lt 10 -and (Test-Path -LiteralPath $root); $retry++) {
             try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }

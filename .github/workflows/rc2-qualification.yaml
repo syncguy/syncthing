@@ -52,6 +52,8 @@ jobs:
           name: rolling-adler32-generated
           path: internal/gen/bep/bep.pb.go
           if-no-files-found: error
+      - name: Audit 138 common root incomplete identity regression
+        run: go test -race -count=3 -v -run '^TestAudit138CommonRootIncompleteIdentity$' ./lib/osutil
       - name: Audit 136 root rotation and descriptor regression
         run: go test -race -count=3 -v -run '^TestAudit136' ./lib/fs ./lib/versioner ./lib/osutil
       - name: Root operation cost (diagnostic, not a threshold)

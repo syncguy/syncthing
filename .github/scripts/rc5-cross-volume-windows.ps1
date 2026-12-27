@@ -1,6 +1,6 @@
 # RC5 native Windows two-volume investigation. All data is disposable.
 $ErrorActionPreference = 'Stop'
-$expected = 'c3ac9df566e98537b2a92a625c6237955a7b574d'
+$expected = '0d19199b55386a4bd2a4337b6b7a26c5a6b2805c'
 # Pin the exact integrated RC5 candidate product and test tree.
 git diff --quiet $expected HEAD -- lib cmd internal gui
 if ($LASTEXITCODE -ne 0) { throw 'Working product differs from the pinned integrated RC5 candidate' }

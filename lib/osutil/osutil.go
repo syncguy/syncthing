@@ -68,8 +68,41 @@ func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 				dstDir, dstErr := filepath.Rel(commonPrefix, dst.URI())
 				if srcErr == nil && dstErr == nil {
 					commonFs := fs.NewFilesystem(src.Type(), commonPrefix)
-					if err := commonFs.Rename(filepath.Join(srcDir, from), filepath.Join(dstDir, to)); err == nil {
-						return nil
+					commonFrom, commonTo := filepath.Join(srcDir, from), filepath.Join(dstDir, to)
+					// A wider common root must resolve the same resources as
+					// the leased endpoints, or we must not rename through it.
+					// An unavailable probe may use the original copy path;
+					// an observed identity mismatch is a hard failure.
+					usable := true
+					for _, item := range []struct {
+						name     string
+						expected os.FileInfo
+					}{
+						{filepath.Dir(commonFrom), resources.src.parent},
+						{filepath.Dir(commonTo), resources.dst.parent},
+						{commonFrom, resources.src.file},
+					} {
+						if item.expected == nil {
+							continue
+						}
+						actual, err := openPhysicalIdentity(commonFs, item.name)
+						if err != nil {
+							usable = false
+							continue
+						}
+						if !os.SameFile(item.expected, actual) {
+							return fmt.Errorf("common-root rename identity changed: %s", item.name)
+						}
+					}
+					if usable {
+						if noReplace {
+							if err := requireAbsent(commonFs, commonTo); err != nil {
+								return err
+							}
+						}
+						if err := commonFs.Rename(commonFrom, commonTo); err == nil {
+							return nil
+						}
 					}
 				}
 			}

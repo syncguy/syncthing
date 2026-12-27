@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/syncthing/syncthing/lib/config"
-	"github.com/syncthing/syncthing/lib/fs"
 )
 
 func TestAudit136TrashcanRootRotation(t *testing.T) {
@@ -91,7 +90,7 @@ func TestAudit136ArchiveRootDescriptors(t *testing.T) {
 	base := t.TempDir()
 	v := newTrashcan(config.FolderConfiguration{
 		FilesystemType: config.FilesystemTypeBasic,
-		Path: base,
+		Path:           base,
 		Versioning: config.VersioningConfiguration{
 			FSType: config.FilesystemTypeBasic,
 			FSPath: filepath.Join(base, ".stversions"),

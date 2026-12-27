@@ -56,6 +56,7 @@ type Finder struct {
 	size           int64
 	window         int
 	offsets        map[uint32][]int64
+	filter         [1024]uint64
 	limits         Limits
 	stats          Stats
 	scanChunk      int
@@ -97,6 +98,8 @@ func newFinderWithChunks(ctx context.Context, r io.ReaderAt, size int64, window 
 	for _, h := range hashes {
 		if h != 0 {
 			f.offsets[h] = nil
+			idx := uint16(h ^ (h >> 16))
+			f.filter[idx>>6] |= uint64(1) << (idx & 63)
 		}
 	}
 	end := min(size, limits.ScanBytes, limits.ReadBytes)
@@ -144,6 +147,10 @@ func newFinderWithChunks(ctx context.Context, r io.ReaderAt, size int64, window 
 
 func (f *Finder) record(hash uint32, offset int64) {
 	f.stats.Windows++
+	idx := uint16(hash ^ (hash >> 16))
+	if f.filter[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+		return
+	}
 	if hits, ok := f.offsets[hash]; ok {
 		if len(hits) < maxHits {
 			f.offsets[hash] = append(hits, offset)

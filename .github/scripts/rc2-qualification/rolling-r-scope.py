@@ -35,6 +35,7 @@ PATTERNS = [
     "lib/model/metrics.go",
     "lib/model/indexreceipt*.go",
     "lib/model/rollingfinder*.go",
+    "lib/weakhash/*.go",
     "lib/model/install_recovery*.go",
     "lib/model/install_dependency*.go",
     "lib/model/rename_guard*.go",

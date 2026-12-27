@@ -52,6 +52,13 @@ jobs:
           name: rolling-adler32-generated
           path: internal/gen/bep/bep.pb.go
           if-no-files-found: error
+      - name: RC6 Finder construction inventory and filter qualification
+        shell: bash
+        run: |
+          git grep -n -E '(^|[^[:alnum:]_])Finder[[:space:]]*\{' -- '*.go'
+          go test -race -count=3 -v -timeout=8m ./lib/weakhash
+      - name: RC6 paired Finder benchmark (diagnostic)
+        run: go test -run '^$' -bench '^BenchmarkRC6FilterPaired$' -benchtime=100ms -count=3 ./lib/weakhash
       - name: Audit 138 common root incomplete identity regression
         run: go test -race -count=3 -v -run '^TestAudit138CommonRootIncompleteIdentity$' ./lib/osutil
       - name: Audit 136 root rotation and descriptor regression
@@ -685,6 +692,17 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: pwsh
         run: '& ./.github/scripts/rc2-qualification/stage11-windows.ps1'
+      - name: RC6 Finder filter qualification (both Windows profiles)
+        shell: pwsh
+        run: |
+          go test -count=1 -v -timeout=8m ./lib/weakhash
+          if ($LASTEXITCODE -ne 0) { throw "Finder filter qualification failed" }
+      - name: RC6 paired Finder benchmark (Windows diagnostic)
+        if: ${{ matrix.cgo == '0' }}
+        shell: pwsh
+        run: |
+          go test -run '^$' -bench '^BenchmarkRC6FilterPaired$' -benchtime=100ms -count=3 ./lib/weakhash
+          if ($LASTEXITCODE -ne 0) { throw "Finder filter benchmark failed" }
       - name: Rename coordination and filesystem regression (both SQLite profiles)
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.go_setup.outcome == 'success' }}
         shell: pwsh

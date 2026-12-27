@@ -1,9 +1,9 @@
 # RC5 native Windows two-volume investigation. All data is disposable.
 $ErrorActionPreference = 'Stop'
-$expected = '1a39c371c90470387297adcca9bf95fdf2691d5d'
-# Ensure specifically the accepted product tree, except test-only files.
+$expected = '5566d1c0901f4a50eafa6efcc667aa1fef0d56bb'
+# Pin the exact integrated RC5 candidate product and test tree.
 git diff --quiet $expected HEAD -- lib cmd internal gui
-if ($LASTEXITCODE -ne 0) { throw 'Working product differs from the accepted RC5 source' }
+if ($LASTEXITCODE -ne 0) { throw 'Working product differs from the pinned integrated RC5 candidate' }
 if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Unexpected source revision' }
 $volC = Get-Volume -DriveLetter C
 $volD = Get-Volume -DriveLetter D

@@ -110,6 +110,7 @@ func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 						{commonFrom, resources.src.file},
 					} {
 						if item.expected == nil {
+							usable = false
 							continue
 						}
 						actual, err := openPhysicalIdentity(commonFs, item.name)

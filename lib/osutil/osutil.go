@@ -53,6 +53,33 @@ func renameOrCopy(method fs.CopyRangeMethod, src, dst fs.Filesystem, from, to st
 		return err
 	}
 	return prepare(dst, from, to, func() error {
+		// The directory preparation may have taken time. Compare the
+		// identities that must still be present before a native move.
+		for _, item := range []struct {
+			filesystem fs.Filesystem
+			name       string
+			expected   os.FileInfo
+		}{
+			{src, filepath.Dir(from), resources.src.parent},
+			{dst, filepath.Dir(to), resources.dst.parent},
+			{src, from, resources.src.file},
+		} {
+			if item.expected == nil {
+				continue
+			}
+			actual, err := openPhysicalIdentity(item.filesystem, item.name)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(item.expected, actual) {
+				return fmt.Errorf("rename identity changed after preparation: %s", item.name)
+			}
+		}
+		if noReplace {
+			if err := requireAbsent(dst, to); err != nil {
+				return err
+			}
+		}
 		// Optimisation 1
 		if src.Type() == dst.Type() && src.URI() == dst.URI() {
 			return src.Rename(from, to)

@@ -10,6 +10,7 @@ package osutil_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -78,5 +79,64 @@ func TestAudit136NoReplaceRootRotation(t *testing.T) {
 		if err != nil || string(b) != expected {
 			t.Errorf("B/%s changed: %q %v", name, b, err)
 		}
+	}
+}
+
+type rotateOnStatFS struct {
+	fs.Filesystem
+	rotate func() error
+}
+
+func (f *rotateOnStatFS) Stat(name string) (fs.FileInfo, error) {
+	if f.rotate != nil {
+		rotate := f.rotate
+		f.rotate = nil
+		if err := rotate(); err != nil {
+			return nil, err
+		}
+	}
+	return f.Filesystem.Stat(name)
+}
+
+func TestAudit136RotationAfterLease(t *testing.T) {
+	for _, sameRoot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-root=%t", sameRoot), func(t *testing.T) {
+			base := t.TempDir()
+			srcPath := filepath.Join(base, "source")
+			oldPath := filepath.Join(base, "old")
+			dstPath := filepath.Join(base, "destination")
+			if sameRoot {
+				dstPath = srcPath
+			}
+			for _, path := range []string{srcPath, dstPath} {
+				if err := os.MkdirAll(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			src := fs.NewFilesystem(fs.FilesystemTypeBasic, srcPath)
+			dst := fs.NewFilesystem(fs.FilesystemTypeBasic, dstPath)
+			putCoordinationFile(t, src, "file", "source A")
+			wrapped := &rotateOnStatFS{Filesystem: dst, rotate: func() error {
+				if err := os.Rename(srcPath, oldPath); err != nil {
+					return err
+				}
+				if err := os.Mkdir(srcPath, 0o755); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(srcPath, "file"), []byte("source B"), 0o600)
+			}}
+			if err := osutil.RenameOrCopyNoReplace(fs.CopyRangeMethodStandard, src, wrapped, "file", "archive"); err == nil {
+				t.Fatal("rename under a stale lease reported success")
+			}
+			for path, expected := range map[string]string{oldPath: "source A", srcPath: "source B"} {
+				b, err := os.ReadFile(filepath.Join(path, "file"))
+				if err != nil || string(b) != expected {
+					t.Errorf("source changed: %q %v", b, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dstPath, "archive")); !os.IsNotExist(err) {
+				t.Fatalf("destination changed: %v", err)
+			}
+		})
 	}
 }

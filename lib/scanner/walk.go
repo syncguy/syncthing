@@ -71,6 +71,12 @@ type Config struct {
 	ScanXattrs bool
 	// Filter for extended attributes
 	XattrFilter XattrFilter
+
+	// Optional explicit outcomes for callers tracking paths after a transient
+	// sharing violation. These are not file updates and are never emitted by
+	// default. The caller owns an immutable snapshot of OutcomePaths.
+	OutcomePaths   map[string]struct{}
+	ReportFullWalk bool
 }
 
 type CurrentFiler interface {
@@ -84,10 +90,23 @@ type XattrFilter interface {
 	GetMaxTotalSize() int
 }
 
+type ScanOutcome uint8
+
+const (
+	ScanOutcomeNone ScanOutcome = iota
+	// The path was unchanged or intentionally excluded by the scanner.
+	ScanOutcomeResolved
+	// The path was not present; the caller must confirm deletion/absence.
+	ScanOutcomeMissing
+	// The full walk reached its end; hashing and index commits may still fail.
+	ScanOutcomeFullWalk
+)
+
 type ScanResult struct {
-	File protocol.FileInfo
-	Err  error
-	Path string // to be set in case Err != nil and File == nil
+	File    protocol.FileInfo
+	Err     error
+	Path    string // set for errors and explicit outcomes
+	Outcome ScanOutcome
 }
 
 func Walk(ctx context.Context, cfg Config) chan ScanResult {
@@ -248,24 +267,65 @@ const walkFailureEventDesc = "Unexpected error while walking the filesystem duri
 
 func (w *walker) scan(ctx context.Context, toHashChan chan<- protocol.FileInfo, finishedChan chan<- ScanResult) {
 	hashFiles := w.walkAndHashFiles(ctx, toHashChan, finishedChan)
-	if len(w.Subs) == 0 {
-		if err := w.Filesystem.Walk(".", hashFiles); isWarnableError(err) {
-			w.EventLogger.Log(events.Failure, walkFailureEventDesc)
-			slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.Error(err))
-		}
-	} else {
-		for _, sub := range w.Subs {
-			if err := osutil.TraversesSymlink(w.Filesystem, filepath.Dir(sub)); err != nil {
-				l.Debugf("%v: Skip walking %v as it is below a symlink", w, sub)
-				continue
+	walk := func(sub string, full bool) {
+		seen, rootSeen := false, false
+		err := w.Filesystem.Walk(sub, func(path string, info fs.FileInfo, err error) error {
+			seen = true
+			if full && path == "." && err == nil {
+				rootSeen = true
 			}
-			if err := w.Filesystem.Walk(sub, hashFiles); isWarnableError(err) {
-				w.EventLogger.Log(events.Failure, walkFailureEventDesc)
+			return hashFiles(path, info, err)
+		})
+		// casefs can return a sharing violation before invoking the
+		// walk callback, e.g. when checking the case of a busy file.
+		// Treat this exactly like the ordinary per-file scan error.
+		if !seen && IsSharingViolation(err) {
+			_ = hashFiles(sub, nil, err)
+			return
+		}
+		if isWarnableError(err) {
+			w.EventLogger.Log(events.Failure, walkFailureEventDesc)
+			if full {
+				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.Error(err))
+			} else {
 				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.FilePath(sub), slogutil.Error(err))
 			}
 		}
+		if full && rootSeen && err == nil && w.ReportFullWalk {
+			select {
+			case finishedChan <- ScanResult{Outcome: ScanOutcomeFullWalk}:
+			case <-ctx.Done():
+			}
+		}
+	}
+	if len(w.Subs) == 0 {
+		walk(".", true)
+	} else {
+		for _, sub := range w.Subs {
+			if err := osutil.TraversesSymlink(w.Filesystem, filepath.Dir(sub)); err != nil {
+				if IsSharingViolation(err) {
+					// Do not enter an inaccessible parent. Retry the
+					// requested path after the block clears.
+					_ = hashFiles(sub, nil, err)
+				} else {
+					l.Debugf("%v: Skip walking %v as it is below a symlink", w, sub)
+				}
+				continue
+			}
+			walk(sub, false)
+		}
 	}
 	close(toHashChan)
+}
+
+func (w *walker) reportOutcome(ctx context.Context, path string, outcome ScanOutcome, finishedChan chan<- ScanResult) {
+	if _, ok := w.OutcomePaths[path]; !ok {
+		return
+	}
+	select {
+	case finishedChan <- ScanResult{Path: path, Outcome: outcome}:
+	case <-ctx.Done():
+	}
 }
 
 // isWarnableError returns true if err is a kind of error we should warn
@@ -321,11 +381,13 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 				w.Filesystem.Remove(path)
 				l.Debugln(w, "removing temporary:", path, info.ModTime())
 			}
+			w.reportOutcome(ctx, normalizePath(path), ScanOutcomeResolved, finishedChan)
 			return nil
 		}
 
 		if fs.IsInternal(path) {
 			l.Debugln(w, "ignored (internal):", path)
+			w.reportOutcome(ctx, normalizePath(path), ScanOutcomeResolved, finishedChan)
 			return skip
 		}
 
@@ -336,6 +398,7 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 
 		if m := w.Matcher.Match(path); m.IsIgnored() {
 			l.Debugln(w, "ignored (patterns):", path)
+			w.reportOutcome(ctx, path, ScanOutcomeResolved, finishedChan)
 			// Only descend if matcher says so and the current file is not a symlink.
 			if err != nil || m.CanSkipDir() || info.IsSymlink() {
 				return skip
@@ -352,6 +415,8 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 			// due to filesystem watcher)
 			if !fs.IsNotExist(err) {
 				handleError(ctx, "scan", path, err, finishedChan)
+			} else {
+				w.reportOutcome(ctx, path, ScanOutcomeMissing, finishedChan)
 			}
 			return skip
 		}
@@ -438,16 +503,17 @@ func (w *walker) handleItem(ctx context.Context, path string, info fs.FileInfo, 
 		return w.walkDir(ctx, path, info, finishedChan)
 
 	case info.IsRegular():
-		return w.walkRegular(ctx, path, info, toHashChan)
+		return w.walkRegular(ctx, path, info, toHashChan, finishedChan)
 
 	default:
 		// A special file, socket, fifo, etc. -- do nothing, just skip and continue scanning.
 		l.Debugf("Skipping non-regular file %s (%s)", path, info.Mode())
+		w.reportOutcome(ctx, path, ScanOutcomeResolved, finishedChan)
 		return nil
 	}
 }
 
-func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileInfo, toHashChan chan<- protocol.FileInfo) error {
+func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileInfo, toHashChan chan<- protocol.FileInfo, finishedChan chan<- ScanResult) error {
 	curFile, hasCurFile := w.CurrentFiler.CurrentFile(relPath)
 
 	blockSize := protocol.BlockSize(info.Size())
@@ -487,6 +553,7 @@ func (w *walker) walkRegular(ctx context.Context, relPath string, info fs.FileIn
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
 			l.Debugln(w, "unchanged:", curFile)
+			w.reportOutcome(ctx, relPath, ScanOutcomeResolved, finishedChan)
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {
@@ -536,6 +603,7 @@ func (w *walker) walkDir(ctx context.Context, relPath string, info fs.FileInfo, 
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
 			l.Debugln(w, "unchanged:", curFile)
+			w.reportOutcome(ctx, relPath, ScanOutcomeResolved, finishedChan)
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {
@@ -566,6 +634,7 @@ func (w *walker) walkSymlink(ctx context.Context, relPath string, info fs.FileIn
 	// Symlinks are not supported on Windows. We ignore instead of returning
 	// an error.
 	if build.IsWindows {
+		w.reportOutcome(ctx, relPath, ScanOutcomeResolved, finishedChan)
 		return nil
 	}
 
@@ -590,6 +659,7 @@ func (w *walker) walkSymlink(ctx context.Context, relPath string, info fs.FileIn
 			IgnoreXattrs:    !w.ScanXattrs,
 		}) {
 			l.Debugln(w, "unchanged:", curFile, info.ModTime().Unix(), info.Mode()&fs.ModePerm)
+			w.reportOutcome(ctx, relPath, ScanOutcomeResolved, finishedChan)
 			return nil
 		}
 		if curFile.ShouldConflict() && !f.ShouldConflict() {

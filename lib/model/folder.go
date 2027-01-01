@@ -64,6 +64,7 @@ type folder struct {
 	scanDelay              chan time.Duration
 	initialScanFinished    chan struct{}
 	scanScheduled          chan struct{}
+	sharingRetries         sharingRetryQueue // owned by Serve, like scan scheduling
 	versionCleanupInterval time.Duration
 	versionCleanupTimer    *time.Timer
 
@@ -198,6 +199,10 @@ func (f *folder) Serve(ctx context.Context) error {
 	rescanRetry := time.NewTimer(time.Hour)
 	rescanRetry.Stop()
 	defer rescanRetry.Stop()
+	sharingRetryTimer := time.NewTimer(time.Hour)
+	sharingRetryTimer.Stop()
+	defer sharingRetryTimer.Stop()
+	defer func() { f.sharingRetries = sharingRetryQueue{} }()
 	runForcedRescans := func() error {
 		err := f.handleForcedRescans(ctx)
 		if err != nil {
@@ -212,6 +217,9 @@ func (f *folder) Serve(ctx context.Context) error {
 
 	for {
 		var err error
+		// Separate from the normal periodic scan timer, including when
+		// RescanIntervalS and the watcher are disabled.
+		sharingRetryC := f.sharingRetries.timerChannel(sharingRetryTimer, time.Now())
 
 		select {
 		case <-ctx.Done():
@@ -258,6 +266,9 @@ func (f *folder) Serve(ctx context.Context) error {
 
 		case <-rescanRetry.C:
 			err = runForcedRescans()
+
+		case <-sharingRetryC:
+			err = f.retrySharingViolations(ctx)
 
 		case <-f.scanTimer.C:
 			f.sl.DebugContext(ctx, "Scanning due to timer")
@@ -518,6 +529,7 @@ func (f *folder) pull(ctx context.Context) (success bool, err error) {
 
 func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 	f.sl.DebugContext(ctx, "Scanning")
+	defer f.restoreSharingRetryErrors()
 
 	oldHash := f.ignores.Hash()
 
@@ -583,6 +595,7 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 	f.clearScanErrors(subDirs)
 
 	batch := f.newScanBatch()
+	batch.sharingRetry = f.sharingRetries.snapshot()
 
 	// Schedule a pull after scanning, but only if we actually detected any
 	// changes.
@@ -623,6 +636,11 @@ func (f *folder) scanSubdirs(ctx context.Context, subDirs []string) error {
 		return err
 	}
 
+	// A successful return from the scanner alone is not evidence that
+	// the path was visited, nor that its updates reached the index.
+	if ctx.Err() == nil {
+		f.finishSharingRetryScan(batch.sharingRetry, subDirs)
+	}
 	f.ScanCompleted()
 	return nil
 }
@@ -634,6 +652,7 @@ type scanBatch struct {
 	updateBatch      *FileInfoBatch
 	toRemove         []string
 	skipInFindRename map[string]struct{}
+	sharingRetry     *sharingRetryScan
 }
 
 func (f *folder) newScanBatch() *scanBatch {
@@ -750,6 +769,10 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 		ScanXattrs:            f.SendXattrs || f.SyncXattrs,
 		XattrFilter:           f.XattrFilter,
 	}
+	if retry := batch.sharingRetry; retry != nil {
+		scanConfig.OutcomePaths = retry.outcomePaths()
+		scanConfig.ReportFullWalk = retry.pending["."] != nil
+	}
 	var fchan chan scanner.ScanResult
 	if f.Type == config.FolderTypeReceiveEncrypted {
 		fchan = scanner.WalkWithoutHashing(scanCtx, scanConfig)
@@ -759,7 +782,25 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 
 	for res := range fchan {
 		if res.Err != nil {
-			f.newScanError(res.Path, res.Err)
+			if retry := batch.sharingRetry; retry != nil {
+				retry.failure(res.Path)
+			}
+			if scanner.IsSharingViolation(res.Err) {
+				f.sharingRetries.remember(res.Path, res.Err, time.Now())
+				f.newSharingScanError(res.Path, res.Err)
+			} else if f.sharingRetries.entries[res.Path] != nil {
+				// A different error on a pending path remains an ordinary
+				// visible failure; do not mistake it for recovery.
+				f.newSharingScanError(res.Path, res.Err)
+			} else {
+				f.newScanError(res.Path, res.Err)
+			}
+			continue
+		}
+		if res.Outcome != scanner.ScanOutcomeNone {
+			if retry := batch.sharingRetry; retry != nil {
+				retry.outcome(res.Path, res.Outcome)
+			}
 			continue
 		}
 
@@ -795,6 +836,9 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 					}
 				}
 			}
+		}
+		if retry := batch.sharingRetry; retry != nil {
+			retry.outcome(res.File.Name, scanner.ScanOutcomeResolved)
 		}
 	}
 
@@ -1338,13 +1382,22 @@ func (f *folder) newScanError(path string, err error) {
 func (f *folder) clearScanErrors(subDirs []string) {
 	f.errorsMut.Lock()
 	defer f.errorsMut.Unlock()
-	if len(subDirs) == 0 {
+	if len(subDirs) == 0 && len(f.sharingRetries.entries) == 0 {
 		f.scanErrors = nil
 		return
 	}
 	filtered := f.scanErrors[:0]
 outer:
 	for _, fe := range f.scanErrors {
+		// A sharing error stays visible while we are retrying or an
+		// attempted scan was skipped/aborted. Clear only on resolution.
+		if f.sharingRetries.entries[fe.Path] != nil {
+			filtered = append(filtered, fe)
+			continue
+		}
+		if len(subDirs) == 0 {
+			continue
+		}
 		for _, sub := range subDirs {
 			if fe.Path == sub || fs.IsParent(fe.Path, sub) {
 				continue outer

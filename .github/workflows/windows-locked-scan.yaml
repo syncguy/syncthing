@@ -105,32 +105,14 @@ jobs:
             "Revision=$env:GITHUB_SHA; production SQLite=CGO1 mattn; Go=$env:GO_VERSION" | Set-Content $log
             Push-Location $tree
             try {
-              & $go test -count=1 -v -timeout=10m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^(TestRC6LockedScanRetryWindows|TestSharingRetryQueue.*)          } else { throw "Unknown SCAN_STAGE=$env:SCAN_STAGE" }
-      - name: Preserve exact revision logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: windows-locked-scan-${{ github.sha }}
-          path: ${{ runner.temp }}/locked-scan-results/
-          if-no-files-found: warn
-          retention-days: 14
- ./lib/model 2>&1 | Tee-Object -FilePath $log -Append
+              & $go test -count=1 -v -timeout=10m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^(TestRC6LockedScanRetryWindows|TestSharingRetryQueue.*)$' ./lib/model 2>&1 | Tee-Object -FilePath $log -Append
               if ($LASTEXITCODE -ne 0) { throw 'Model retry qualification failed' }
               if (-not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestRC6LockedScanRetryWindows ')) { throw 'Missing model acceptance' }
               $cases = @(Select-String -LiteralPath $log -Pattern '^\s*--- PASS: TestRC6LockedScanRetryWindows/full=')
               if ($cases.Count -ne 4) { throw "Expected 4 model cases, got $($cases.Count)" }
               $queue = @(Select-String -LiteralPath $log -Pattern '^--- PASS: TestSharingRetryQueue')
               if ($queue.Count -lt 3) { throw 'Missing retry queue unit tests' }
-              & $go test -count=1 -v -timeout=3m -run '^TestScanSharingViolationClassification          } else { throw "Unknown SCAN_STAGE=$env:SCAN_STAGE" }
-      - name: Preserve exact revision logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: windows-locked-scan-${{ github.sha }}
-          path: ${{ runner.temp }}/locked-scan-results/
-          if-no-files-found: warn
-          retention-days: 14
- ./lib/scanner 2>&1 | Tee-Object -FilePath $log -Append
+              & $go test -count=1 -v -timeout=3m -run '^TestScanSharingViolationClassification$' ./lib/scanner 2>&1 | Tee-Object -FilePath $log -Append
               if ($LASTEXITCODE -ne 0 -or -not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestScanSharingViolationClassification ')) { throw 'Windows error classification failed' }
             } finally { Pop-Location }
           } else { throw "Unknown SCAN_STAGE=$env:SCAN_STAGE" }

@@ -109,9 +109,9 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw 'Model retry qualification failed' }
               if (-not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestRC6LockedScanRetryWindows ')) { throw 'Missing model acceptance' }
               $cases = @(Select-String -LiteralPath $log -Pattern '^\s*--- PASS: TestRC6LockedScanRetryWindows/full=')
-              if ($cases.Count -ne 4) { throw "Expected 4 model cases, got $($cases.Count)" }
+              if ($cases.Count -ne 5) { throw "Expected 5 model cases, got $($cases.Count)" }
               $queue = @(Select-String -LiteralPath $log -Pattern '^--- PASS: TestSharingRetryQueue')
-              if ($queue.Count -lt 3) { throw 'Missing retry queue unit tests' }
+              if ($queue.Count -lt 4) { throw 'Missing retry queue unit tests' }
               & $go test -count=1 -v -timeout=3m -run '^TestScanSharingViolationClassification$' ./lib/scanner 2>&1 | Tee-Object -FilePath $log -Append
               if ($LASTEXITCODE -ne 0 -or -not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestScanSharingViolationClassification ')) { throw 'Windows error classification failed' }
             } finally { Pop-Location }

@@ -63,151 +63,161 @@ func lockedScanMatches(fi protocol.FileInfo, want []byte) bool {
 }
 
 func TestRC6LockedScanRetryWindows(t *testing.T) {
-	for _, full := range []bool{false, true} {
-		for _, indexed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("full=%t/indexed=%t", full, indexed), func(t *testing.T) {
-				w, fcfg := newDefaultCfgWrapper(t)
-				fcfg.ID = fmt.Sprintf("locked-scan-%t-%t", full, indexed)
-				fcfg.FilesystemType = config.FilesystemTypeBasic
-				fcfg.Path = t.TempDir()
-				fcfg.Type = config.FolderTypeSendOnly
-				fcfg.FSWatcherEnabled = false
-				fcfg.RescanIntervalS = 0
-				fcfg.CaseSensitiveFS = false
-				fcfg.JunctionsAsDirs = false
-				fcfg.MarkerName = config.DefaultMarkerName
-				must(t, fcfg.CreateMarker())
-				waiter, err := w.Modify(func(c *config.Configuration) { c.Folders = []config.FolderConfiguration{fcfg} })
-				must(t, err)
-				waiter.Wait()
-				dir, id := fcfg.Path, fcfg.ID
-				const name = "locked.TIB"
-				const neighbor = "neighbor.bin"
-				path := filepath.Join(dir, name)
-				next := bytes.Repeat([]byte{1, 2, 3, 4}, 100000)
-				prior := []byte("previous complete file")
-				neighborData := []byte("changed neighbor while TIB was locked")
-				must(t, os.WriteFile(filepath.Join(dir, neighbor), []byte("old neighbor"), 0600))
+	for _, tc := range []struct{ full, indexed, nonNFC bool }{
+		{false, false, false}, {false, true, false}, {true, false, false}, {true, true, false}, {true, false, true},
+	} {
+		full, indexed, nonNFC := tc.full, tc.indexed, tc.nonNFC
+		t.Run(fmt.Sprintf("full=%t/indexed=%t/nfd=%t", full, indexed, nonNFC), func(t *testing.T) {
+			w, fcfg := newDefaultCfgWrapper(t)
+			fcfg.ID = fmt.Sprintf("locked-scan-%t-%t-%t", full, indexed, nonNFC)
+			fcfg.FilesystemType = config.FilesystemTypeBasic
+			fcfg.Path = t.TempDir()
+			fcfg.Type = config.FolderTypeSendOnly
+			fcfg.FSWatcherEnabled = false
+			fcfg.RescanIntervalS = 0
+			fcfg.CaseSensitiveFS = false
+			fcfg.JunctionsAsDirs = false
+			fcfg.AutoNormalize = true
+			fcfg.MarkerName = config.DefaultMarkerName
+			must(t, fcfg.CreateMarker())
+			waiter, err := w.Modify(func(c *config.Configuration) { c.Folders = []config.FolderConfiguration{fcfg} })
+			must(t, err)
+			waiter.Wait()
+			dir, id := fcfg.Path, fcfg.ID
+			name, rawName := "locked.TIB", "locked.TIB"
+			if nonNFC {
+				name, rawName = "é.TIB", "e\u0301.TIB"
+			}
+			const neighbor = "neighbor.bin"
+			path := filepath.Join(dir, rawName)
+			next := bytes.Repeat([]byte{1, 2, 3, 4}, 100000)
+			prior := []byte("previous complete file")
+			neighborData := []byte("changed neighbor while TIB was locked")
+			must(t, os.WriteFile(filepath.Join(dir, neighbor), []byte("old neighbor"), 0600))
+			if indexed {
+				must(t, os.WriteFile(path, prior, 0600))
+			}
+			m := setupModel(t, w)
+			defer cleanupModel(m)
+			old, hadOld := m.testCurrentFolderFile(id, name)
+			if indexed != hadOld || indexed && !lockedScanMatches(old, prior) {
+				t.Fatalf("invalid initial index: %v %v", hadOld, old)
+			}
+			evs := m.evLogger.Subscribe(events.Failure | events.LocalIndexUpdated)
+			defer evs.Unsubscribe()
+			p, err := windows.UTF16PtrFromString(path)
+			must(t, err)
+			h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			must(t, err)
+			locked := os.NewFile(uintptr(h), path)
+			defer locked.Close()
+			write := func(p []byte) {
+				t.Helper()
+				n, e := locked.Write(p)
+				must(t, e)
+				if n != len(p) {
+					t.Fatal("short write")
+				}
+				must(t, locked.Sync())
+			}
+			write(next[:len(next)/2])
+			_, err = fcfg.Filesystem().Lstat(rawName)
+			if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+				t.Fatalf("expected genuine ERROR_SHARING_VIOLATION, got %v", err)
+			}
+			t.Logf("Reproduced native lock: %v", err)
+			must(t, os.WriteFile(filepath.Join(dir, neighbor), neighborData, 0600))
+			if full {
+				must(t, m.ScanFolder(id))
+			} else {
+				must(t, m.ScanFolderSubdirs(id, []string{name, neighbor}))
+			}
+			isIdle := func() bool {
+				s, _, e := m.State(id)
+				return e == nil && s == "idle"
+			}
+			hasError := func() bool {
+				es, e := m.FolderErrors(id)
+				must(t, e)
+				for _, fe := range es {
+					if fe.Path == rawName || nonNFC && fe.Path == "." {
+						return true
+					}
+				}
+				return false
+			}
+			assertHeld := func() {
+				t.Helper()
+				got, ok := m.testCurrentFolderFile(id, name)
 				if indexed {
-					must(t, os.WriteFile(path, prior, 0600))
-				}
-				m := setupModel(t, w)
-				defer cleanupModel(m)
-				old, hadOld := m.testCurrentFolderFile(id, name)
-				if indexed != hadOld || indexed && !lockedScanMatches(old, prior) {
-					t.Fatalf("invalid initial index: %v %v", hadOld, old)
-				}
-				evs := m.evLogger.Subscribe(events.Failure | events.LocalIndexUpdated)
-				defer evs.Unsubscribe()
-				p, err := windows.UTF16PtrFromString(path)
-				must(t, err)
-				h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
-				must(t, err)
-				locked := os.NewFile(uintptr(h), path)
-				defer locked.Close()
-				write := func(p []byte) {
-					t.Helper()
-					n, e := locked.Write(p)
-					must(t, e)
-					if n != len(p) {
-						t.Fatal("short write")
+					if !ok || got.Deleted || !got.Version.Equal(old.Version) || got.Sequence != old.Sequence || !lockedScanMatches(got, prior) {
+						t.Fatalf("existing index changed while locked: %v %v", ok, got)
 					}
-					must(t, locked.Sync())
+				} else if ok {
+					t.Fatalf("new partial file indexed: %v", got)
 				}
-				write(next[:len(next)/2])
-				_, err = fcfg.Filesystem().Lstat(name)
-				if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-					t.Fatalf("expected genuine ERROR_SHARING_VIOLATION, got %v", err)
+				if nonNFC {
+					if rawEntry, ok := m.testCurrentFolderFile(id, rawName); ok && !rawEntry.Deleted {
+						t.Fatalf("new partial NFD file indexed: %v", rawEntry)
+					}
 				}
-				t.Logf("Reproduced native lock: %v", err)
-				must(t, os.WriteFile(filepath.Join(dir, neighbor), neighborData, 0600))
-				if full {
-					must(t, m.ScanFolder(id))
-				} else {
-					must(t, m.ScanFolderSubdirs(id, []string{name, neighbor}))
+				n, ok := m.testCurrentFolderFile(id, neighbor)
+				if !ok || !lockedScanMatches(n, neighborData) {
+					t.Fatalf("neighbor not indexed: %v %v", ok, n)
 				}
-				isIdle := func() bool {
-					s, _, e := m.State(id)
-					return e == nil && s == "idle"
-				}
-				hasError := func() bool {
-					es, e := m.FolderErrors(id)
-					must(t, e)
-					for _, fe := range es {
-						if fe.Path == name {
-							return true
+			}
+			assertHeld()
+			if !hasError() {
+				t.Fatal("missing folder error after locked scan")
+			}
+			first := lockedScanCount(t, id)
+			lockedScanWait(t, 45*time.Second, "automatic retry while lock held", func() bool {
+				return lockedScanCount(t, id) > first && isIdle() && hasError()
+			})
+			assertHeld()
+			t.Log("automatic retry observed; held file not added/changed/deleted")
+			// Reject any public index notification for this path while held,
+			// and global walk failures. Explicit DB checks above establish index data.
+			readEvents := func(held bool) {
+				for {
+					select {
+					case ev := <-evs.C():
+						if ev.Type == events.Failure && strings.Contains(fmt.Sprint(ev.Data), "Unexpected error while walking") {
+							t.Fatalf("global scanner failure: %v", ev.Data)
 						}
-					}
-					return false
-				}
-				assertHeld := func() {
-					t.Helper()
-					got, ok := m.testCurrentFolderFile(id, name)
-					if indexed {
-						if !ok || got.Deleted || !got.Version.Equal(old.Version) || got.Sequence != old.Sequence || !lockedScanMatches(got, prior) {
-							t.Fatalf("existing index changed while locked: %v %v", ok, got)
-						}
-					} else if ok {
-						t.Fatalf("new partial file indexed: %v", got)
-					}
-					n, ok := m.testCurrentFolderFile(id, neighbor)
-					if !ok || !lockedScanMatches(n, neighborData) {
-						t.Fatalf("neighbor not indexed: %v %v", ok, n)
-					}
-				}
-				assertHeld()
-				if !hasError() {
-					t.Fatal("missing folder error after locked scan")
-				}
-				first := lockedScanCount(t, id)
-				lockedScanWait(t, 45*time.Second, "automatic retry while lock held", func() bool {
-					return lockedScanCount(t, id) > first && isIdle() && hasError()
-				})
-				assertHeld()
-				t.Log("automatic retry observed; held file not added/changed/deleted")
-				// Reject any public index notification for this path while held,
-				// and global walk failures. Explicit DB checks above establish index data.
-				readEvents := func(held bool) {
-					for {
-						select {
-						case ev := <-evs.C():
-							if ev.Type == events.Failure && strings.Contains(fmt.Sprint(ev.Data), "Unexpected error while walking") {
-								t.Fatalf("global scanner failure: %v", ev.Data)
-							}
-							if held && ev.Type == events.LocalIndexUpdated {
-								if d, ok := ev.Data.(map[string]any); ok {
-									if names, ok := d["filenames"].([]string); ok {
-										for _, n := range names {
-											if n == name {
-												t.Fatal("held file index notification")
-											}
+						if held && ev.Type == events.LocalIndexUpdated {
+							if d, ok := ev.Data.(map[string]any); ok {
+								if names, ok := d["filenames"].([]string); ok {
+									for _, n := range names {
+										if n == name || n == rawName {
+											t.Fatal("held file index notification")
 										}
 									}
 								}
 							}
-						case <-time.After(100 * time.Millisecond):
-							return
 						}
+					case <-time.After(100 * time.Millisecond):
+						return
 					}
 				}
-				readEvents(true)
-				write(next[len(next)/2:])
-				must(t, locked.Close())
-				lockedScanWait(t, 90*time.Second, "automatic retry after unlock", func() bool {
-					got, ok := m.testCurrentFolderFile(id, name)
-					return ok && lockedScanMatches(got, next) && isIdle() && !hasError()
-				})
-				t.Log("unlocked complete file automatically indexed with exact SHA-256 blocks and no folder error")
-				readEvents(false)
-				if !full && indexed {
-					must(t, os.Remove(path))
-					must(t, m.ScanFolderSubdirs(id, []string{name}))
-					got, ok := m.testCurrentFolderFile(id, name)
-					if !ok || !got.Deleted {
-						t.Fatal("normal deletion control failed")
-					}
-				}
+			}
+			readEvents(true)
+			write(next[len(next)/2:])
+			must(t, locked.Close())
+			lockedScanWait(t, 90*time.Second, "automatic retry after unlock", func() bool {
+				got, ok := m.testCurrentFolderFile(id, name)
+				return ok && lockedScanMatches(got, next) && isIdle() && !hasError()
 			})
-		}
+			t.Log("unlocked complete file automatically indexed with exact SHA-256 blocks and no folder error")
+			readEvents(false)
+			if !full && indexed {
+				must(t, os.Remove(path))
+				must(t, m.ScanFolderSubdirs(id, []string{name}))
+				got, ok := m.testCurrentFolderFile(id, name)
+				if !ok || !got.Deleted {
+					t.Fatal("normal deletion control failed")
+				}
+			}
+		})
 	}
 }

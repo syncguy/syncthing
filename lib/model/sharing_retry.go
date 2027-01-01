@@ -17,6 +17,7 @@ import (
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/scanner"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Most folders have one or two files temporarily held open by an application.
@@ -39,8 +40,10 @@ type sharingRetryQueue struct {
 
 func (q *sharingRetryQueue) remember(path string, err error, now time.Time) {
 	path, canonErr := fs.Canonicalize(osutil.NativeFilename(path))
-	if canonErr != nil || filepath.IsAbs(path) || filepath.VolumeName(path) != "" {
-		// Never schedule a dubious scanner path. A full scan is rooted.
+	if canonErr != nil || filepath.IsAbs(path) || filepath.VolumeName(path) != "" || !norm.NFC.IsNormalString(path) {
+		// A non-NFC path can be renamed by the scanner; a successful
+		// check for its old name is not proof that the new name was indexed.
+		// Use a rooted full scan for this exceptional case.
 		path = "."
 	}
 	if q.entries == nil {
@@ -139,11 +142,11 @@ func (f *folder) retrySharingViolations(ctx context.Context) error {
 // A scan-local snapshot and explicit outcome log. New errors during the scan
 // can add tickets, but cannot be considered successful by the same pass.
 type sharingRetryScan struct {
-	pending     map[string]*sharingRetryTicket
-	resolved    map[string]scanner.ScanOutcome
-	failed      map[string]bool
-	anyError    bool
-	fullWalk    bool
+	pending  map[string]*sharingRetryTicket
+	resolved map[string]scanner.ScanOutcome
+	failed   map[string]bool
+	anyError bool
+	fullWalk bool
 }
 
 func (q *sharingRetryQueue) snapshot() *sharingRetryScan {

@@ -140,3 +140,24 @@ func TestSharingRetryQueueOverflow(t *testing.T) {
 		t.Fatal("empty queue should disable its timer")
 	}
 }
+
+func TestSharingRetryQueueNonNFC(t *testing.T) {
+	var q sharingRetryQueue
+	name := "e\u0301.tib"
+	now := time.Unix(1234, 0)
+	q.remember(name, testSharingErr, now)
+	if q.entries["."] == nil || len(q.entries) != 1 {
+		t.Fatal("non-NFC path requires aggregate retry")
+	}
+	s := q.snapshot()
+	s.outcome("", scanner.ScanOutcomeFullWalk)
+	s.failure("é.tib")
+	if len(q.complete(s, nil, func(string) bool { return true })) != 0 {
+		t.Fatal("normalization alone did not commit the new name")
+	}
+	s = q.snapshot()
+	s.outcome("", scanner.ScanOutcomeFullWalk)
+	if len(q.complete(s, nil, nil)) != 1 {
+		t.Fatal("successful full scan did not resolve aggregate")
+	}
+}

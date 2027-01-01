@@ -414,7 +414,12 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 			// No need reporting errors for files that don't exist (e.g. scan
 			// due to filesystem watcher)
 			if !fs.IsNotExist(err) {
-				handleError(ctx, "scan", path, err, finishedChan)
+				if IsSharingViolation(err) {
+					// Preserve the exact on-disk name for retry planning.
+					handleError(ctx, "scan", nonNormPath, err, finishedChan)
+				} else {
+					handleError(ctx, "scan", path, err, finishedChan)
+				}
 			} else {
 				w.reportOutcome(ctx, path, ScanOutcomeMissing, finishedChan)
 			}

@@ -653,6 +653,7 @@ type scanBatch struct {
 	toRemove         []string
 	skipInFindRename map[string]struct{}
 	sharingRetry     *sharingRetryScan
+	protectedNames   map[string]struct{} // canonical paths blocked by sharing/normalization ambiguity
 }
 
 func (f *folder) newScanBatch() *scanBatch {
@@ -786,6 +787,7 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 				retry.failure(res.Path)
 			}
 			if scanner.IsSharingViolation(res.Err) {
+				batch.protectDeletionPath(res.Path)
 				f.sharingRetries.remember(res.Path, res.Err, time.Now())
 				f.newSharingScanError(res.Path, res.Err)
 			} else if f.sharingRetries.entries[res.Path] != nil {
@@ -852,6 +854,7 @@ func (f *folder) scanSubdirsDeletedAndIgnored(ctx context.Context, subDirs []str
 
 outer:
 	for _, sub := range subDirs {
+		batch.protectMissingScanTarget(sub)
 		for fi, err := range itererr.Zip(f.db.AllLocalFilesWithPrefix(f.folderID, protocol.LocalDeviceID, sub)) {
 			if err != nil {
 				return changes, err
@@ -915,6 +918,13 @@ outer:
 				// the scan, so check whether it is deleted.
 				fallthrough
 			case !fi.IsIgnored() && !fi.IsDeleted() && !fi.IsUnsupported():
+				if batch.deletionProtected(fi.Name) {
+					if ignoredParent != "" {
+						toIgnore = toIgnore[:0]
+						ignoredParent = ""
+					}
+					continue
+				}
 				// The file is not ignored, deleted or unsupported. Lets check if
 				// it's still here. Simply stat:ing it won't do as there are
 				// tons of corner cases (e.g. parent dir->symlink, missing
@@ -1067,7 +1077,7 @@ loop:
 			continue
 		}
 
-		if batch.shouldSkipInFindRenames(fi.Name) {
+		if batch.shouldSkipInFindRenames(fi.Name) || batch.deletionProtected(fi.Name) {
 			continue
 		}
 
@@ -1087,6 +1097,10 @@ loop:
 		}
 
 		if !osutil.IsDeleted(f.fs, fi.Name) {
+			batch.markSkipInFindRename(fi.Name)
+			continue
+		}
+		if batch.normalizationAliasBlocksDeletion(fi.Name) {
 			batch.markSkipInFindRename(fi.Name)
 			continue
 		}

@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     env:
-      SCAN_STAGE: nfd-baseline # ordinary baseline and prior recovery already verified
+      SCAN_STAGE: candidate # both historical baselines preserved in prior CI
       GO_VERSION: '1.27.5'
       GO_LEGACY_RELEASE: 'v1.27.5-1'
       GO_LEGACY_SHA256: '41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2'
@@ -122,6 +122,9 @@ jobs:
             $tree = Join-Path $env:RUNNER_TEMP 'locked-scan-candidate'
             $modelTest = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/locked-scan/locked_scan_model_windows_test.go'
             Copy-Item -LiteralPath $modelTest -Destination (Join-Path $tree 'lib/model/locked_scan_windows_test.go')
+            $nfdTest = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/locked-scan/locked_scan_nfd_model_windows_test.go'
+            Copy-Item -LiteralPath $nfdTest -Destination (Join-Path $tree 'lib/model/locked_scan_nfd_model_windows_test.go')
+            $env:ST_LOCKED_SCAN_NFD_EXPECT = 'fixed'
             $env:CGO_ENABLED = '1'
             $env:CC = 'gcc'
             gcc --version
@@ -132,15 +135,23 @@ jobs:
             "Revision=$env:GITHUB_SHA; production SQLite=CGO1 mattn; Go=$env:GO_VERSION" | Set-Content $log
             Push-Location $tree
             try {
-              & $go test -count=1 -v -timeout=10m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^(TestRC6LockedScanRetryWindows|TestSharingRetryQueue.*)$' ./lib/model 2>&1 | Tee-Object -FilePath $log -Append
+              & $go test -count=1 -v -timeout=10m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^(TestRC6LockedScanRetryWindows|TestRC6NFDRecoveryWindows|TestSharingRetry.*)$' ./lib/model 2>&1 | Tee-Object -FilePath $log -Append
               if ($LASTEXITCODE -ne 0) { throw 'Model retry qualification failed' }
               if (-not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestRC6LockedScanRetryWindows ')) { throw 'Missing model acceptance' }
               $cases = @(Select-String -LiteralPath $log -Pattern '^\s*--- PASS: TestRC6LockedScanRetryWindows/full=')
               if ($cases.Count -ne 5) { throw "Expected 5 model cases, got $($cases.Count)" }
               $queue = @(Select-String -LiteralPath $log -Pattern '^--- PASS: TestSharingRetryQueue')
               if ($queue.Count -lt 4) { throw 'Missing retry queue unit tests' }
-              & $go test -count=1 -v -timeout=3m -run '^TestScanSharingViolationClassification$' ./lib/scanner 2>&1 | Tee-Object -FilePath $log -Append
-              if ($LASTEXITCODE -ne 0 -or -not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestScanSharingViolationClassification ')) { throw 'Windows error classification failed' }
+              foreach ($testName in @('TestSharingRetryCanonicalProtection','TestSharingRetryNormalizationAliasLookup','TestSharingRetryNormalizationAliasUncertainParent','TestSharingRetryFindRenameBeforeScanError')) {
+                if (-not (Select-String -LiteralPath $log -SimpleMatch "--- PASS: $testName ")) { throw "Missing $testName result" }
+              }
+              $nfdCases = @(Select-String -LiteralPath $log -Pattern '^\s*--- PASS: TestRC6NFDRecoveryWindows/')
+              if ($nfdCases.Count -ne 3 -or -not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestRC6NFDRecoveryWindows ')) { throw "Expected 3 fixed NFD cases, got $($nfdCases.Count)" }
+              & $go test -count=1 -v -timeout=3m -run '^(TestScanSharingViolationClassification|TestSharingRetryAggregateDirectoryNormalization|TestSharingRetryRootSharingDiagnostic)$' ./lib/scanner 2>&1 | Tee-Object -FilePath $log -Append
+              if ($LASTEXITCODE -ne 0) { throw 'Scanner supplemental qualification failed' }
+              foreach ($testName in @('TestScanSharingViolationClassification','TestSharingRetryAggregateDirectoryNormalization','TestSharingRetryRootSharingDiagnostic')) {
+                if (-not (Select-String -LiteralPath $log -SimpleMatch "--- PASS: $testName ")) { throw "Missing $testName result" }
+              }
             } finally { Pop-Location }
           } else { throw "Unknown SCAN_STAGE=$env:SCAN_STAGE" }
       - name: Preserve exact revision logs

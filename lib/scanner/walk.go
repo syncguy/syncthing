@@ -118,7 +118,7 @@ func WalkWithoutHashing(ctx context.Context, cfg Config) chan ScanResult {
 }
 
 func newWalker(cfg Config) *walker {
-	w := &walker{cfg}
+	w := &walker{Config: cfg}
 
 	if w.CurrentFiler == nil {
 		w.CurrentFiler = noCurrentFiler{}
@@ -142,6 +142,8 @@ var (
 
 type walker struct {
 	Config
+	// A renamed directory cannot be descended into through its old walk path.
+	renamedDirectoryDuringWalk bool
 }
 
 // Walk returns the list of files found in the local folder by scanning the
@@ -269,29 +271,42 @@ func (w *walker) scan(ctx context.Context, toHashChan chan<- protocol.FileInfo, 
 	hashFiles := w.walkAndHashFiles(ctx, toHashChan, finishedChan)
 	walk := func(sub string, full bool) {
 		seen, rootSeen := false, false
+		var rootSharingErr error
 		err := w.Filesystem.Walk(sub, func(path string, info fs.FileInfo, err error) error {
 			seen = true
-			if full && path == "." && err == nil {
-				rootSeen = true
+			if full && path == "." {
+				if err == nil {
+					rootSeen = true
+				} else if IsSharingViolation(err) {
+					rootSharingErr = err
+				}
 			}
 			return hashFiles(path, info, err)
 		})
 		// casefs can return a sharing violation before invoking the
 		// walk callback, e.g. when checking the case of a busy file.
-		// Treat this exactly like the ordinary per-file scan error.
+		// Treat this exactly like the ordinary per-file scan error, but
+		// also preserve the global diagnosis for an inaccessible root.
 		if !seen && IsSharingViolation(err) {
 			_ = hashFiles(sub, nil, err)
-			return
+			if !full {
+				return
+			}
+			rootSharingErr = err
 		}
-		if isWarnableError(err) {
+		warnErr := err
+		if rootSharingErr != nil && !isWarnableError(warnErr) {
+			warnErr = rootSharingErr
+		}
+		if isWarnableError(warnErr) {
 			w.EventLogger.Log(events.Failure, walkFailureEventDesc)
 			if full {
-				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.Error(err))
+				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.Error(warnErr))
 			} else {
-				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.FilePath(sub), slogutil.Error(err))
+				slog.ErrorContext(ctx, "Aborted scan due to an unexpected error", slogutil.FilePath(sub), slogutil.Error(warnErr))
 			}
 		}
-		if full && rootSeen && err == nil && w.ReportFullWalk {
+		if full && rootSeen && err == nil && rootSharingErr == nil && !w.renamedDirectoryDuringWalk && w.ReportFullWalk {
 			select {
 			case finishedChan <- ScanResult{Outcome: ScanOutcomeFullWalk}:
 			case <-ctx.Done():
@@ -441,6 +456,12 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 			if err != nil {
 				handleError(ctx, "normalizing path", nonNormPath, err, finishedChan)
 				return skip
+			}
+			if info.IsDir() && path != nonNormPath {
+				// The walker still uses nonNormPath to read the directory.
+				// Its descendants may require another full pass. Do not
+				// certify completion of the aggregate retry on this pass.
+				w.renamedDirectoryDuringWalk = true
 			}
 		}
 

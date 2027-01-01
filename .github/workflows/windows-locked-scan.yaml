@@ -7,6 +7,7 @@ on:
       - '.github/workflows/windows-locked-scan.yaml'
       - 'lib/scanner/**'
       - 'lib/model/folder*.go'
+      - 'lib/model/sharing_retry*.go'
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +16,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     env:
-      SCAN_STAGE: candidate # historical baseline verified in run 53142234059
+      SCAN_STAGE: nfd-baseline # ordinary baseline and prior recovery already verified
       GO_VERSION: '1.27.5'
       GO_LEGACY_RELEASE: 'v1.27.5-1'
       GO_LEGACY_SHA256: '41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2'
@@ -90,6 +91,32 @@ jobs:
           if ($env:SCAN_STAGE -eq 'baseline') {
             Run-Case 'rc5' 'cc1d8c6d4b1e392ee68f48ae266644a4877866c4' 'rc5'
             Run-Case 'rc6' '8bf0af3e4dbd063d6f235d2a324a6660aec842a0' 'rc6'
+          } elseif ($env:SCAN_STAGE -eq 'nfd-baseline') {
+            $sha = '2db377ff19aa5500cc2decbdfdd83b6871f1f14e'
+            $tree = Join-Path $env:RUNNER_TEMP 'locked-scan-nfd-baseline'
+            git worktree add --detach $tree $sha
+            if ($LASTEXITCODE -ne 0) { throw 'NFD baseline worktree failed' }
+            $actual = git -C $tree rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $sha) { throw "Wrong baseline revision: $actual" }
+            $fixtureDir = Join-Path $env:GITHUB_WORKSPACE '.github/scripts/locked-scan'
+            Copy-Item -LiteralPath (Join-Path $fixtureDir 'locked_scan_model_windows_test.go') -Destination (Join-Path $tree 'lib/model/locked_scan_windows_test.go')
+            Copy-Item -LiteralPath (Join-Path $fixtureDir 'locked_scan_nfd_model_windows_test.go') -Destination (Join-Path $tree 'lib/model/locked_scan_nfd_model_windows_test.go')
+            $env:ST_LOCKED_SCAN_NFD_EXPECT = 'baseline'
+            $env:CGO_ENABLED = '1'
+            $env:CC = 'gcc'
+            gcc --version
+            if ($LASTEXITCODE -ne 0) { throw 'Native GCC is unavailable' }
+            $target = gcc -dumpmachine
+            if ($LASTEXITCODE -ne 0 -or $target -notmatch '^x86_64.*mingw') { throw "Unexpected GCC target: $target" }
+            $log = Join-Path $out 'nfd-baseline.log'
+            "Revision=$sha; expectation=baseline; production SQLite=CGO1 mattn; Go=$env:GO_VERSION; volume=NTFS" | Set-Content $log
+            Push-Location $tree
+            try {
+              & $go test -count=1 -v -timeout=5m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^TestRC6NFDRecoveryWindows$' ./lib/model 2>&1 | Tee-Object -FilePath $log -Append
+              if ($LASTEXITCODE -ne 0 -or -not (Select-String -LiteralPath $log -SimpleMatch '--- PASS: TestRC6NFDRecoveryWindows ')) { throw 'NFD baseline did not confirm expected behavior' }
+              $cases = @(Select-String -LiteralPath $log -Pattern '^\s*--- PASS: TestRC6NFDRecoveryWindows/')
+              if ($cases.Count -ne 3) { throw "Expected 3 NFD baseline cases, got $($cases.Count)" }
+            } finally { Pop-Location }
           } elseif ($env:SCAN_STAGE -eq 'candidate') {
             Run-Case 'candidate' $env:GITHUB_SHA 'fixed'
             $tree = Join-Path $env:RUNNER_TEMP 'locked-scan-candidate'

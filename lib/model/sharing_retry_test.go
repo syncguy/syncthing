@@ -19,6 +19,47 @@ import (
 
 var testSharingErr = errors.New("test sharing violation")
 
+func TestSharingRetryDeferredPrefix(t *testing.T) {
+	now := time.Unix(1234, 0)
+	var q sharingRetryQueue
+	parent := "parent"
+	prefix := filepath.Join(parent, "dir")
+	descendant := filepath.Join(prefix, "archive.tib")
+	sibling := filepath.Join(parent, "sibling.tib")
+	for _, path := range []string{parent, prefix, descendant, sibling} {
+		q.remember(path, testSharingErr, now)
+	}
+	s := q.snapshot()
+	for path := range s.pending {
+		s.outcome(path, scanner.ScanOutcomeResolved)
+	}
+	s.deferPrefix(prefix)
+	// Even if the directory itself (or a wider parent) emitted metadata
+	// and a child looks absent, the renamed subtree was not completed.
+	if got := q.complete(s, nil, func(string) bool { return true }); !reflect.DeepEqual(got, []string{sibling}) {
+		t.Fatal("deferred prefix cleared an overlapping pending ticket:", got)
+	}
+	if len(q.entries) != 3 {
+		t.Fatal("deferred prefix added or lost tickets:", q.entries)
+	}
+	// Next scan with explicit completed outcomes can resolve the tickets.
+	s = q.snapshot()
+	for path := range s.pending {
+		s.outcome(path, scanner.ScanOutcomeResolved)
+	}
+	if got := q.complete(s, nil, nil); len(got) != 3 || len(q.entries) != 0 {
+		t.Fatal("completed subtree did not clear pending tickets:", got)
+	}
+
+	q.remember(".", testSharingErr, now)
+	s = q.snapshot()
+	s.outcome("", scanner.ScanOutcomeFullWalk)
+	s.deferPrefix(prefix)
+	if got := q.complete(s, nil, nil); len(got) != 0 || len(q.entries) != 1 {
+		t.Fatal("aggregate ticket cleared despite an incomplete subtree:", got)
+	}
+}
+
 func TestSharingRetryQueueBackoff(t *testing.T) {
 	now := time.Unix(1234, 0)
 	var q sharingRetryQueue

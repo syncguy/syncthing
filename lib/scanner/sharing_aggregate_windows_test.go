@@ -58,6 +58,7 @@ type scanAggregateResults struct {
 	errs     map[string]error
 	fullWalk int
 	failures int32
+	renamed  []string
 }
 
 func scanAggregateRun(t *testing.T, ffs fs.Filesystem, current fakeCurrentFiler, reportFull bool) scanAggregateResults {
@@ -76,6 +77,8 @@ func scanAggregateRun(t *testing.T, ffs fs.Filesystem, current fakeCurrentFiler,
 		EventLogger:           logger,
 		ReportFullWalk:        reportFull,
 	}
+	// Intentionally leave OutcomePaths empty, like an aggregate retry.
+	cfg.ReportRenamedDirectories = true
 	for res := range Walk(ctx, cfg) {
 		switch {
 		case res.Err != nil:
@@ -85,6 +88,8 @@ func scanAggregateRun(t *testing.T, ffs fs.Filesystem, current fakeCurrentFiler,
 			got.errs[res.Path] = res.Err
 		case res.Outcome == ScanOutcomeFullWalk:
 			got.fullWalk++
+		case res.Outcome == ScanOutcomeRenamedDirectory:
+			got.renamed = append(got.renamed, res.Path)
 		case res.Outcome != ScanOutcomeNone:
 			t.Errorf("unexpected path outcome: %+v", res)
 		default:
@@ -160,7 +165,7 @@ func TestSharingRetryAggregateDirectoryNormalization(t *testing.T) {
 	current := make(fakeCurrentFiler)
 
 	first := scanAggregateRun(t, walkingFS, current, false)
-	if !injectedFS.injected.Load() || !errors.Is(first.errs[outerRaw], windows.ERROR_SHARING_VIOLATION) || len(first.errs) != 1 || len(first.files) != 0 || first.fullWalk != 0 || first.failures != 0 {
+	if !injectedFS.injected.Load() || !errors.Is(first.errs[outerRaw], windows.ERROR_SHARING_VIOLATION) || len(first.errs) != 1 || len(first.files) != 0 || first.fullWalk != 0 || first.failures != 0 || len(first.renamed) != 0 {
 		t.Fatalf("expected one child directory metadata denial and no global warning: %+v", first)
 	}
 	if _, err := os.Lstat(filepath.Join(root, rawNested, leaf)); err != nil {
@@ -191,10 +196,13 @@ func TestSharingRetryAggregateDirectoryNormalization(t *testing.T) {
 		if got.fullWalk != 0 {
 			t.Fatalf("false FullWalk completion after actual directory rename %q -> %q, descendants unvisited", tc.old, tc.new)
 		}
+		if len(got.renamed) != 1 || got.renamed[0] != tc.new {
+			t.Fatalf("expected canonical rename prefix %q with empty OutcomePaths, got %v", tc.new, got.renamed)
+		}
 		t.Logf("actual directory rename %q -> %q: no FullWalk marker; aggregate retry remains", tc.old, tc.new)
 	}
 	last := scanAggregateRun(t, walkingFS, current, true)
-	if len(last.errs) != 0 || last.failures != 0 || last.fullWalk != 1 {
+	if len(last.errs) != 0 || last.failures != 0 || last.fullWalk != 1 || len(last.renamed) != 0 {
 		t.Fatalf("complete canonical traversal should emit exactly one FullWalk: %+v", last)
 	}
 	fi, ok := last.files[finalLeaf]
@@ -208,7 +216,7 @@ func TestSharingRetryAggregateDirectoryNormalization(t *testing.T) {
 	control := scanAggregateRun(t, walkingFS, current, true)
 	ordinary, ok := control.files["ordinary.TIB"]
 	scanAggregateAssertHash(t, ordinary, ok, data)
-	if len(control.errs) != 0 || control.failures != 0 || control.fullWalk != 1 {
+	if len(control.errs) != 0 || control.failures != 0 || control.fullWalk != 1 || len(control.renamed) != 0 {
 		t.Fatalf("ordinary canonical file should finish in one pass: %+v", control)
 	}
 }

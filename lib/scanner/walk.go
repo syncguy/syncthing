@@ -77,6 +77,9 @@ type Config struct {
 	// default. The caller owns an immutable snapshot of OutcomePaths.
 	OutcomePaths   map[string]struct{}
 	ReportFullWalk bool
+	// Report renamed directories independently of OutcomePaths. Their
+	// descendants may not have been visited through the old walk path.
+	ReportRenamedDirectories bool
 }
 
 type CurrentFiler interface {
@@ -100,6 +103,9 @@ const (
 	ScanOutcomeMissing
 	// The full walk reached its end; hashing and index commits may still fail.
 	ScanOutcomeFullWalk
+	// A directory was actually renamed during normalization. Path is its
+	// intended canonical index prefix, whose descendants may be unvisited.
+	ScanOutcomeRenamedDirectory
 )
 
 type ScanResult struct {
@@ -462,6 +468,15 @@ func (w *walker) walkAndHashFiles(ctx context.Context, toHashChan chan<- protoco
 				// Its descendants may require another full pass. Do not
 				// certify completion of the aggregate retry on this pass.
 				w.renamedDirectoryDuringWalk = true
+				if w.ReportRenamedDirectories {
+					// Even if the final canonical rename failed and the
+					// directory remains at a temporary name, protect the
+					// intended canonical index path for this pass.
+					select {
+					case finishedChan <- ScanResult{Path: normalizePath(nonNormPath), Outcome: ScanOutcomeRenamedDirectory}:
+					case <-ctx.Done():
+					}
+				}
 			}
 		}
 

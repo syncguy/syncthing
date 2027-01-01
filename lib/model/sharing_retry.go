@@ -195,6 +195,18 @@ func (s *sharingRetryScan) failure(path string) {
 	}
 }
 
+// A normalized directory can leave its entire subtree unvisited. Neither a
+// pending descendant nor a pending wider subtree has been fully scanned in
+// this pass. Keep those existing tickets without creating a new one.
+func (s *sharingRetryScan) deferPrefix(path string) {
+	s.anyError = true
+	for pending := range s.pending {
+		if path == pending || fs.IsParent(pending, path) || fs.IsParent(path, pending) {
+			s.failed[pending] = true
+		}
+	}
+}
+
 func sharingRetryCovered(path string, subs []string) bool {
 	if len(subs) == 0 {
 		return true

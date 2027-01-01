@@ -21,6 +21,7 @@ import (
 	"github.com/syncthing/syncthing/internal/db"
 	"github.com/syncthing/syncthing/internal/itererr"
 	"github.com/syncthing/syncthing/internal/slogutil"
+	"github.com/syncthing/syncthing/lib/build"
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/events"
 	"github.com/syncthing/syncthing/lib/fs"
@@ -770,6 +771,10 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 		ScanXattrs:            f.SendXattrs || f.SyncXattrs,
 		XattrFilter:           f.XattrFilter,
 	}
+	// A renamed directory can hide a still non-normalized child from
+	// the current walker. Report its canonical prefix even when no
+	// exact sharing-retry paths are being tracked.
+	scanConfig.ReportRenamedDirectories = build.IsWindows
 	if retry := batch.sharingRetry; retry != nil {
 		scanConfig.OutcomePaths = retry.outcomePaths()
 		scanConfig.ReportFullWalk = retry.pending["."] != nil
@@ -796,6 +801,17 @@ func (f *folder) scanSubdirsChangedAndNew(ctx context.Context, subDirs []string,
 				f.newSharingScanError(res.Path, res.Err)
 			} else {
 				f.newScanError(res.Path, res.Err)
+			}
+			continue
+		}
+		if res.Outcome == scanner.ScanOutcomeRenamedDirectory {
+			// The directory's old walk path may no longer exist, while
+			// non-normalized descendants are still present at the new path.
+			batch.protectDeletionPath(res.Path)
+			if retry := batch.sharingRetry; retry != nil {
+				// Treat unvisited descendants as incomplete, not success
+				// or confirmed absence. Do not create any new tickets.
+				retry.deferPrefix(res.Path)
 			}
 			continue
 		}

@@ -25,6 +25,11 @@ jobs:
       GOARCH: amd64
       CGO_ENABLED: '1'
       CC: gcc
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -51,8 +56,9 @@ jobs:
         run: |
           $paths = @('lib/fs/nfcsend.go','lib/config/folderconfiguration.go','lib/model/folder.go')
           $diff = @(gofmt -d $paths)
-          if ($LASTEXITCODE -ne 0) { throw 'gofmt error' }
+          $formatExit = $LASTEXITCODE
           if ($diff.Count) { $diff | Write-Host; throw 'formatting differs' }
+          if ($formatExit -ne 0) { throw 'gofmt error' }
           go run build.go assets
           if ($LASTEXITCODE -ne 0) { throw 'GUI assets failed' }
           go build -tags 'noupgrade sqlite_omit_load_extension sqlite_dbstat' -o syncthing-candidate.exe ./cmd/syncthing

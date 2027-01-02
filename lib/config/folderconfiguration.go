@@ -60,6 +60,7 @@ type FolderConfiguration struct {
 	FSWatcherTimeoutS       float64                     `json:"fsWatcherTimeoutS" xml:"fsWatcherTimeoutS,attr"`
 	IgnorePerms             bool                        `json:"ignorePerms" xml:"ignorePerms,attr"`
 	AutoNormalize           bool                        `json:"autoNormalize" xml:"autoNormalize,attr" default:"true"`
+	NormalizeNamesOnSend    bool                        `json:"normalizeNamesOnSend" xml:"normalizeNamesOnSend,attr"`
 	MinDiskFree             Size                        `json:"minDiskFree" xml:"minDiskFree" default:"1 %"`
 	Versioning              VersioningConfiguration     `json:"versioning" xml:"versioning"`
 	Copiers                 int                         `json:"copiers" xml:"copiers"`
@@ -139,6 +140,11 @@ func (f FolderConfiguration) Copy() FolderConfiguration {
 	return c
 }
 
+// NormalizeNamesOnSendEnabled limits the opt-in projection to the supported profile.
+func (f FolderConfiguration) NormalizeNamesOnSendEnabled() bool {
+	return build.IsWindows && f.Type == FolderTypeSendOnly && f.FilesystemType == FilesystemTypeBasic && !f.JunctionsAsDirs && f.NormalizeNamesOnSend
+}
+
 // Filesystem creates a filesystem for the path and options of this folder.
 // The fset parameter may be nil, in which case no mtime handling on top of
 // the filesystem is provided.
@@ -153,7 +159,11 @@ func (f FolderConfiguration) Filesystem(extraOpts ...fs.Option) fs.Filesystem {
 		opts = append(opts, new(fs.OptionDetectCaseConflicts))
 	}
 	opts = append(opts, extraOpts...)
-	return fs.NewFilesystem(f.FilesystemType.ToFS(), f.Path, opts...)
+	filesystem := fs.NewFilesystem(f.FilesystemType.ToFS(), f.Path, opts...)
+	if f.NormalizeNamesOnSendEnabled() {
+		filesystem = fs.NewNFCReadView(filesystem)
+	}
+	return filesystem
 }
 
 func (f FolderConfiguration) ModTimeWindow() time.Duration {

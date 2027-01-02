@@ -1,0 +1,165 @@
+name: LAB RC7 send-only Unicode baseline
+on:
+  push:
+    branches: ['lab/nfc-sendonly']
+    paths: ['.github/workflows/lab-nfc-sendonly.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - name: Download previously accepted RC7 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: syncthing-windows-amd64-e3b9f513dd516906bdb5e54cf11da7f705ac53b6
+          run-id: 53152381403
+          github-token: ${{ github.token }}
+          path: package
+      - name: Baseline with real NTFS permissions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert($condition, $message) { if (-not $condition) { throw $message } }
+          $exe = Get-ChildItem package -Filter syncthing.exe -Recurse | Select-Object -First 1
+          if (-not $exe) {
+            foreach ($zip in (Get-ChildItem package -Filter *.zip -Recurse)) {
+              Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $env:RUNNER_TEMP ('rc7-' + [guid]::NewGuid()))
+            }
+            $exe = Get-ChildItem $env:RUNNER_TEMP -Filter syncthing.exe -Recurse | Select-Object -First 1
+          }
+          Assert ($null -ne $exe) 'Accepted EXE missing'
+          Assert ((Get-FileHash $exe.FullName -Algorithm SHA256).Hash -eq 'EC59E087B967AC18F224772A97D2C1FB6C68B13ABA095F5A62C0CA4921600603') 'Incorrect executable delivered to runner'
+          & $exe.FullName --version
+          $base = Join-Path $env:RUNNER_TEMP ('utf8-baseline-' + [guid]::NewGuid())
+          $homeDir = Join-Path $base 'config'
+          New-Item -ItemType Directory -Path $homeDir -Force | Out-Null
+          Assert ((Get-Volume -DriveLetter ([System.IO.Path]::GetPathRoot($base).Substring(0,1))).FileSystem -eq 'NTFS') 'Not NTFS'
+          & $exe.FullName --home $homeDir generate --no-port-probing
+          Assert ($LASTEXITCODE -eq 0) 'generate failed'
+          [xml]$xml = Get-Content -LiteralPath (Join-Path $homeDir 'config.xml') -Raw
+          $cfg = $xml.configuration
+          $template = $cfg.SelectSingleNode('folder')
+          Assert ($null -ne $template) 'default folder missing'
+          $template = $template.CloneNode($true)
+          foreach ($node in @($cfg.SelectNodes('folder'))) { [void]$cfg.RemoveChild($node) }
+          function Set-Value($parent, [string]$name, [string]$value) {
+            $n = $parent.SelectSingleNode($name)
+            if ($null -eq $n) { $n = $xml.CreateElement($name); [void]$parent.AppendChild($n) }
+            $n.InnerText = $value
+          }
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $rawName = 'Онла' + [char]0x0438 + [char]0x0306 + 'н-выписка здание.pdf'
+          $nfc = $rawName.Normalize([Text.NormalizationForm]::FormC)
+          Assert ($rawName -cne $nfc) 'Distinct names required'
+          Assert ($nfc.Contains([char]0x0439)) 'Expected composed letter'
+          Write-Host ('INPUT codepoints ' + (($rawName.ToCharArray() | ForEach-Object { 'U+{0:X4}' -f [int]$_ }) -join ' '))
+          $cases = @(
+            @{ id='off-readonly'; auto='false'; locked=$true },
+            @{ id='on-readonly'; auto='true'; locked=$true },
+            @{ id='on-writable'; auto='true'; locked=$false }
+          )
+          foreach ($case in $cases) {
+            $dir = Join-Path $base $case.id
+            New-Item -ItemType Directory -Path (Join-Path $dir '.stfolder') -Force | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $dir $rawName), [byte[]](0..255))
+            [IO.File]::WriteAllBytes((Join-Path $dir 'control.pdf'), [byte[]](0..31))
+            $case.dir = $dir
+            $case.hash = (Get-FileHash -LiteralPath (Join-Path $dir $rawName)).Hash
+            $case.mtime = [IO.File]::GetLastWriteTimeUtc((Join-Path $dir $rawName))
+            if ($case.locked) {
+              & icacls.exe (Join-Path $dir $rawName) /deny ("*{0}:(D,W)" -f $sid)
+              Assert ($LASTEXITCODE -eq 0) 'file deny ACL failed'
+              & icacls.exe $dir /deny ("*{0}:(DC)" -f $sid)
+              Assert ($LASTEXITCODE -eq 0) 'parent delete-child deny failed'
+              $denied = $false
+              try { Rename-Item -LiteralPath (Join-Path $dir $rawName) -NewName $nfc -ErrorAction Stop } catch { $denied = $true; Write-Host "RENAME NEGATIVE CONTROL $($case.id): $($_.Exception.Message)" }
+              Assert ($denied -and [IO.File]::Exists((Join-Path $dir $rawName)) -and -not [IO.File]::Exists((Join-Path $dir $nfc))) 'Rename must actually be denied'
+              Assert ((Get-FileHash -LiteralPath (Join-Path $dir $rawName)).Hash -eq $case.hash) 'File must remain readable'
+            }
+            $folder = $template.CloneNode($true)
+            $folder.SetAttribute('id',$case.id)
+            $folder.SetAttribute('label',$case.id)
+            $folder.SetAttribute('path',$dir)
+            $folder.SetAttribute('type','sendonly')
+            $folder.SetAttribute('autoNormalize',$case.auto)
+            $folder.SetAttribute('fsWatcherEnabled','false')
+            $folder.SetAttribute('rescanIntervalS','0')
+            [void]$cfg.AppendChild($folder)
+          }
+          $gui = $cfg.SelectSingleNode('gui')
+          $gui.SetAttribute('tls','false')
+          Set-Value $gui 'address' '127.0.0.1:18384'
+          $apiKey = [guid]::NewGuid().ToString('N')
+          Set-Value $gui 'apikey' $apiKey
+          $opts = $cfg.SelectSingleNode('options')
+          foreach ($node in @($opts.SelectNodes('listenAddress'))) { [void]$opts.RemoveChild($node) }
+          Set-Value $opts 'listenAddress' 'tcp://127.0.0.1:18385'
+          foreach ($option in @('globalAnnounceEnabled','localAnnounceEnabled','relaysEnabled','natEnabled','startBrowser','crashReportingEnabled')) { Set-Value $opts $option 'false' }
+          Set-Value $opts 'urAccepted' '-1'
+          Set-Value $opts 'autoUpgradeIntervalH' '0'
+          $xml.Save((Join-Path $homeDir 'config.xml'))
+          $headers = @{ 'X-API-Key' = $apiKey }
+          $url = 'http://127.0.0.1:18384/rest'
+          $proc = $null
+          function Get-Index([string]$id, [string]$name) {
+            $escaped = [Uri]::EscapeDataString($name)
+            try { return (Invoke-RestMethod -Uri "$url/db/file?folder=$id&file=$escaped" -Headers $headers -TimeoutSec 10) }
+            catch { if ($_.Exception.Response.StatusCode.value__ -eq 404) { return $null }; throw }
+          }
+          try {
+            $proc = Start-Process -FilePath $exe.FullName -ArgumentList @('--home',('"' + $homeDir + '"'),'serve','--no-browser','--no-restart','--no-upgrade','--no-port-probing') -PassThru -RedirectStandardOutput (Join-Path $base 'stdout.txt') -RedirectStandardError (Join-Path $base 'stderr.txt')
+            $ready = $false
+            for ($i=0; $i -lt 60; $i++) {
+              try { $ping = Invoke-RestMethod -Uri "$url/system/ping" -Headers $headers -TimeoutSec 2; if ($ping.ping -eq 'pong') { $ready = $true; break } } catch {}
+              Start-Sleep -Seconds 1
+            }
+            Assert $ready 'Syncthing API unavailable'
+            foreach ($case in $cases) {
+              $id = $case.id
+              # Run explicit complete scan, then inspect real local index AND folder errors.
+              $scanned = $false
+              for ($i=0; $i -lt 30; $i++) {
+                try { Invoke-RestMethod -Uri "$url/db/scan?folder=$id" -Method Post -Headers $headers -TimeoutSec 15 | Out-Null; $scanned=$true; break } catch { Start-Sleep -Seconds 1 }
+              }
+              Assert $scanned "Scan failed: $id"
+              $control = Get-Index $id 'control.pdf'
+              Assert ($null -ne $control -and $control.local.name -eq 'control.pdf' -and -not $control.local.deleted -and -not $control.local.invalid) "$id control not indexed"
+              $record = Get-Index $id $nfc
+              $r = Invoke-RestMethod -Uri "$url/folder/errors?folder=$id" -Headers $headers -TimeoutSec 10
+              $raw = Join-Path $case.dir $rawName
+              $canonical = Join-Path $case.dir $nfc
+              $messages = @($r.errors | Where-Object { $_ -ne $null } | ForEach-Object { $_.error })
+              Write-Host "$id errors: $($messages -join '; ')"
+              if ($case.locked) {
+                Assert ($null -eq $record) "$id unexpectedly indexed canonical name"
+                Assert ([IO.File]::Exists($raw) -and -not [IO.File]::Exists($canonical)) "$id changed original spelling"
+                Assert ((Get-FileHash -LiteralPath $raw).Hash -eq $case.hash) "$id changed bytes"
+                Assert ([IO.File]::GetLastWriteTimeUtc($raw) -eq $case.mtime) "$id changed mtime"
+                if ($case.auto -eq 'false') {
+                  Assert (($messages -join '; ') -match 'normalizing path: item is not in the correct UTF8 normalization form') 'Expected original error not reproduced'
+                } else {
+                  Assert (($messages -join '; ') -match 'normalizing path:.*(access is denied|permission denied|access denied)') 'Expected denied rename error not reproduced'
+                }
+              } else {
+                Assert ($null -ne $record -and $record.local.name -ceq $nfc -and -not $record.local.deleted -and -not $record.local.invalid) 'Writable positive control not indexed in NFC'
+                Assert (-not [IO.File]::Exists($raw) -and [IO.File]::Exists($canonical)) 'Writable positive control not renamed'
+                Assert ((Get-FileHash -LiteralPath $canonical).Hash -eq $case.hash) 'Writable control bytes changed'
+                Assert ($messages.Count -eq 0) 'Writable control has folder errors'
+              }
+              Write-Host "BASELINE $id PASS"
+            }
+            Write-Host 'RC7 NFC SEND-ONLY BASELINE 3/3 PASS'
+          } finally {
+            if ($null -ne $proc -and -not $proc.HasExited) {
+              try { Invoke-RestMethod -Uri "$url/system/shutdown" -Method Post -Headers $headers -TimeoutSec 5 | Out-Null } catch {}
+              if (-not $proc.WaitForExit(10000)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+            }
+            foreach ($f in @('stdout.txt','stderr.txt')) {
+              $path = Join-Path $base $f
+              if (Test-Path $path) { Get-Content -LiteralPath $path -Tail 80 }
+            }
+          }

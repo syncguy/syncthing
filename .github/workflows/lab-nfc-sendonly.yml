@@ -43,8 +43,13 @@ jobs:
           [xml]$xml = Get-Content -LiteralPath (Join-Path $homeDir 'config.xml') -Raw
           $cfg = $xml.configuration
           $template = $cfg.SelectSingleNode('folder')
-          Assert ($null -ne $template) 'default folder missing'
+          if ($null -eq $template) { $template = $cfg.SelectSingleNode('defaults/folder') }
+          if ($null -eq $template) { $template = $xml.CreateElement('folder') }
           $template = $template.CloneNode($true)
+          $self = $cfg.SelectSingleNode('device')
+          Assert ($null -ne $self) 'local device missing'
+          foreach ($old in @($template.SelectNodes('device'))) { [void]$template.RemoveChild($old) }
+          $member = $xml.CreateElement('device'); $member.SetAttribute('id',$self.GetAttribute('id')); [void]$template.AppendChild($member)
           foreach ($node in @($cfg.SelectNodes('folder'))) { [void]$cfg.RemoveChild($node) }
           function Set-Value($parent, [string]$name, [string]$value) {
             $n = $parent.SelectSingleNode($name)
@@ -54,7 +59,7 @@ jobs:
           $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           $rawName = 'Онла' + [char]0x0438 + [char]0x0306 + 'н-выписка здание.pdf'
           $nfc = $rawName.Normalize([Text.NormalizationForm]::FormC)
-          Assert ($rawName -cne $nfc) 'Distinct names required'
+          Assert (-not [string]::Equals($rawName,$nfc,[StringComparison]::Ordinal)) 'Distinct names required'
           Assert ($nfc.Contains([char]0x0439)) 'Expected composed letter'
           Write-Host ('INPUT codepoints ' + (($rawName.ToCharArray() | ForEach-Object { 'U+{0:X4}' -f [int]$_ }) -join ' '))
           $cases = @(
@@ -145,7 +150,7 @@ jobs:
                   Assert (($messages -join '; ') -match 'normalizing path:.*(access is denied|permission denied|access denied)') 'Expected denied rename error not reproduced'
                 }
               } else {
-                Assert ($null -ne $record -and $record.local.name -ceq $nfc -and -not $record.local.deleted -and -not $record.local.invalid) 'Writable positive control not indexed in NFC'
+                Assert ($null -ne $record -and [string]::Equals($record.local.name,$nfc,[StringComparison]::Ordinal) -and -not $record.local.deleted -and -not $record.local.invalid) 'Writable positive control not indexed in NFC'
                 Assert (-not [IO.File]::Exists($raw) -and [IO.File]::Exists($canonical)) 'Writable positive control not renamed'
                 Assert ((Get-FileHash -LiteralPath $canonical).Hash -eq $case.hash) 'Writable control bytes changed'
                 Assert ($messages.Count -eq 0) 'Writable control has folder errors'

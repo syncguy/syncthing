@@ -1,0 +1,81 @@
+name: LAB NFC send-only candidate
+on:
+  push:
+    branches: ['lab/nfc-sendonly']
+    paths:
+      - '.github/workflows/lab-nfc-candidate.yml'
+      - '.github/scripts/nfc-sendonly-lab.ps1'
+      - 'lib/fs/nfcsend*.go'
+      - 'lib/config/folderconfiguration.go'
+      - 'lib/model/folder.go'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      GO_VERSION: '1.27.5'
+      GO_LEGACY_RELEASE: 'v1.27.5-1'
+      GO_LEGACY_SHA256: '41fe4b3a2cb85512b78b074b66f40cac5712bc1fa3b37c0cb4c9d371b9416db2'
+      GOTOOLCHAIN: local
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: '1'
+      CC: gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Go Legacy SDK
+        shell: pwsh
+        run: |
+          $asset = "go-legacy-win7-$($env:GO_LEGACY_RELEASE.Substring(1)).windows_amd64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $install = Join-Path $env:RUNNER_TEMP 'go-legacy'
+          Invoke-WebRequest -Uri "https://github.com/thongtech/go-legacy-win7/releases/download/$env:GO_LEGACY_RELEASE/$asset" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $env:GO_LEGACY_SHA256) { throw 'SDK hash mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $install
+          $root = Join-Path $install 'go-legacy-win7'
+          $go = Join-Path $root 'bin/go.exe'
+          $env:GOROOT = $root
+          if ((& $go env GOVERSION) -ne "go$env:GO_VERSION") { throw 'SDK version mismatch' }
+          Add-Content -Path $env:GITHUB_ENV -Value "GOROOT=$root"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $root 'bin')
+          gcc --version
+          if ($LASTEXITCODE -ne 0 -or (gcc -dumpmachine) -notmatch '^x86_64.*mingw') { throw 'GCC mismatch' }
+      - name: Format and compile candidate
+        shell: pwsh
+        run: |
+          $paths = @('lib/fs/nfcsend.go','lib/config/folderconfiguration.go','lib/model/folder.go')
+          $diff = @(gofmt -d $paths)
+          if ($LASTEXITCODE -ne 0) { throw 'gofmt error' }
+          if ($diff.Count) { $diff | Write-Host; throw 'formatting differs' }
+          go run build.go assets
+          if ($LASTEXITCODE -ne 0) { throw 'GUI assets failed' }
+          go build -tags 'noupgrade sqlite_omit_load_extension sqlite_dbstat' -o syncthing-candidate.exe ./cmd/syncthing
+          if ($LASTEXITCODE -ne 0) { throw 'candidate build failed' }
+          go version -m syncthing-candidate.exe
+          go test -count=1 -timeout=5m -tags 'sqlite_omit_load_extension sqlite_dbstat' -run '^TestDefaultValues$' ./lib/config
+          if ($LASTEXITCODE -ne 0) { throw 'config default test failed' }
+      - name: Download accepted RC7 unchanged receiver
+        uses: actions/download-artifact@v4
+        with:
+          name: syncthing-windows-amd64-e3b9f513dd516906bdb5e54cf11da7f705ac53b6
+          run-id: 53152381403
+          github-token: ${{ github.token }}
+          path: rc7-package
+      - name: Real two-instance TCP on NTFS
+        shell: pwsh
+        run: |
+          $rc7 = Get-ChildItem rc7-package -Filter syncthing.exe -Recurse | Select-Object -First 1
+          if (-not $rc7) {
+            foreach ($z in Get-ChildItem rc7-package -Filter *.zip -Recurse) {
+              Expand-Archive -LiteralPath $z.FullName -DestinationPath (Join-Path $env:RUNNER_TEMP ('rc7-' + [guid]::NewGuid()))
+            }
+            $rc7 = Get-ChildItem $env:RUNNER_TEMP -Filter syncthing.exe -Recurse | Select-Object -First 1
+          }
+          if (-not $rc7 -or (Get-FileHash $rc7.FullName -Algorithm SHA256).Hash -ne 'EC59E087B967AC18F224772A97D2C1FB6C68B13ABA095F5A62C0CA4921600603') { throw 'RC7 delivery identity mismatch' }
+          & .github/scripts/nfc-sendonly-lab.ps1 -Candidate (Resolve-Path syncthing-candidate.exe).Path -Receiver $rc7.FullName

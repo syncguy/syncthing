@@ -76,7 +76,7 @@ jobs:
             $case.hash = (Get-FileHash -LiteralPath (Join-Path $dir $rawName)).Hash
             $case.mtime = [IO.File]::GetLastWriteTimeUtc((Join-Path $dir $rawName))
             if ($case.locked) {
-              & icacls.exe (Join-Path $dir $rawName) /deny ("*{0}:(D,W)" -f $sid)
+              & icacls.exe (Join-Path $dir $rawName) /deny ("*{0}:(DE,WD,AD,WEA,WA)" -f $sid)
               Assert ($LASTEXITCODE -eq 0) 'file deny ACL failed'
               & icacls.exe $dir /deny ("*{0}:(DC)" -f $sid)
               Assert ($LASTEXITCODE -eq 0) 'parent delete-child deny failed'
